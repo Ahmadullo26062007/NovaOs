@@ -12,6 +12,7 @@
 #include <arch/x86_64/idt.h>
 #include <arch/x86_64/lapic.h>
 #include <nova/kprintf.h>
+#include <nova/uaccess.h>
 #include <nova/panic.h>
 #include <nova/smp.h>
 #include <nova/timer.h>
@@ -60,6 +61,7 @@ NOVA_NORETURN static void ap_main(uint64_t arg)
     vmm_init_cpu();                       /* first: our tables + PAT */
     gdt_load_cpu(c->arch);
     fpu_init_cpu(false);
+    cpu_security_init();
     idt_load();
     lapic_init_ap();
     bool timer = lapic_timer_start_ap();

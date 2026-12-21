@@ -11,6 +11,7 @@
 #include <nova/timer.h>
 #include <nova/uwin.h>
 #include <nova/wm.h>
+#include <nova/uaccess.h>
 
 #define EVENT_RING 128
 
@@ -110,12 +111,13 @@ int64_t uwin_present(struct process *p, uint32_t handle, const uint32_t *pixels,
         spin_unlock_irqrestore(&lock, f);
         return -E_INVAL;
     }
-    /* The buffer was validated by the caller; copy with the lock held so
-     * the desktop never reads half a frame. */
-    memcpy(u->pending, pixels, (size_t)u->w * (size_t)u->h * 4);
-    u->dirty = true;
+    /* Copy with the lock held so the desktop never reads half a frame.
+     * user_copy is fault-safe (EFAULT instead of a kernel crash). */
+    int64_t r = copy_from_user(u->pending, (uint64_t)pixels, (size_t)u->w * (size_t)u->h * 4);
+    if (!r)
+        u->dirty = true;
     spin_unlock_irqrestore(&lock, f);
-    return 0;
+    return r ? -E_FAULT : 0;
 }
 
 int64_t uwin_poll_event(struct process *p, uint32_t handle, struct nova_event *out)

@@ -75,6 +75,15 @@ void exception_handle(struct interrupt_frame *f)
         }
     }
 
+    /* Fault inside user_copy(): the user pointer was bad — report EFAULT
+     * to the system call instead of crashing. */
+    extern char user_copy_insn[], user_copy_fixup[];
+    if (f->vector == 14 && (f->cs & 3) == 0 && f->rip == (uint64_t)user_copy_insn &&
+        read_cr2() < 0x0000800000000000ull) {
+        f->rip = (uint64_t)user_copy_fixup;
+        return;
+    }
+
     char detail[1024];
     int n = 0;
 

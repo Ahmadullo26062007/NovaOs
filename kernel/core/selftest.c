@@ -394,6 +394,21 @@ void ktest_run(void)
         *(volatile uint8_t *)&data_victim[0] = 0xC3;   /* ret */
         klog("ktest", "jumping to data at %p", (void *)data_victim);
         ((void (*)(void))(uintptr_t)data_victim)();
+    } else if (!strcmp(t, "smap") || !strcmp(t, "smep")) {
+        /* A user page in a fresh address space; the kernel then touches it
+         * directly (SMAP) or jumps into it (SMEP): both must fault. */
+        struct address_space *as = vmm_space_create();
+        uint64_t frame = pmm_alloc_page_zeroed();
+        *(uint8_t *)phys_to_virt(frame) = 0xC3;                  /* ret */
+        vmm_space_map(as, 0x400000, frame, !strcmp(t, "smep") ? VMM_EXEC : VMM_WRITE);
+        vmm_space_activate(as);
+        klog("ktest", "kernel %s user page 0x400000",
+             !strcmp(t, "smap") ? "reads" : "executes");
+        if (!strcmp(t, "smap"))
+            (void)*(volatile uint8_t *)0x400000ull;
+        else
+            ((void (*)(void))0x400000ull)();
+        klog("ktest", "%s did not fault: protection is OFF", t);
     } else if (!strcmp(t, "ud")) {
         __asm__ volatile("ud2");
     } else {

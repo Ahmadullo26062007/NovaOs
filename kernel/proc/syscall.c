@@ -14,6 +14,7 @@
 #include <nova/uwin.h>
 #include <nova/audio.h>
 #include <nova/vfs.h>
+#include <nova/uaccess.h>
 
 #define MSR_STAR   0xC0000081u
 #define MSR_LSTAR  0xC0000082u
@@ -66,14 +67,8 @@ void arch_thread_switch(struct thread *prev, struct thread *next)
 /* Copies a NUL-terminated user string (validated byte by byte). */
 static bool copy_user_string(struct process *p, uint64_t src, char *dst, size_t size)
 {
-    for (size_t n = 0; n < size; n++) {
-        if (!vmm_space_check(p->as, src + n, 1, false))
-            return false;
-        dst[n] = ((const char *)src)[n];
-        if (!dst[n])
-            return true;
-    }
-    return false;                    /* too long */
+    (void)p;
+    return copy_string_from_user(dst, src, size) == 0;
 }
 
 static int64_t sys_file_read(struct process *p, uint64_t name_ptr, uint64_t buf,
@@ -102,7 +97,8 @@ static int64_t sys_file_read(struct process *p, uint64_t name_ptr, uint64_t buf,
             long got = vfs_read(file, tmp, chunk);
             if (got <= 0)
                 break;
-            memcpy((uint8_t *)buf + done, tmp, (size_t)got);
+            if (copy_to_user(buf + done, tmp, (size_t)got))
+                break;
             done += (uint64_t)got;
         }
         kfree(tmp);
@@ -115,7 +111,8 @@ static int64_t sys_file_read(struct process *p, uint64_t name_ptr, uint64_t buf,
     uint64_t n = size < m->size ? size : m->size;
     if (n && !vmm_space_check(p->as, buf, n, true))
         return -E_FAULT;
-    memcpy((void *)buf, m->data, n);
+    if (copy_to_user(buf, m->data, n))
+        return -E_FAULT;
     return (int64_t)m->size;
 }
 
@@ -166,12 +163,12 @@ static int64_t sys_rw(struct process *p, uint64_t fd, uint64_t buf, uint64_t len
         size_t chunk = len - (uint64_t)done < 4096 ? (size_t)(len - (uint64_t)done) : 4096;
         long r;
         if (write) {
-            memcpy(tmp, (const uint8_t *)buf + done, chunk);
-            r = vfs_write(f, tmp, chunk);
+            r = copy_from_user(tmp, buf + (uint64_t)done, chunk) ? -E_FAULT
+                                                                 : vfs_write(f, tmp, chunk);
         } else {
             r = vfs_read(f, tmp, chunk);
-            if (r > 0)
-                memcpy((uint8_t *)buf + done, tmp, (size_t)r);
+            if (r > 0 && copy_to_user(buf + (uint64_t)done, tmp, (size_t)r))
+                r = -E_FAULT;
         }
         if (r < 0) {
             if (!done)
@@ -205,7 +202,12 @@ static int64_t sys_futex(struct process *p, uint64_t addr, uint64_t op, uint64_t
         return -E_INVAL;
     /* Check and block atomically (single-CPU scheduling, interrupts off). */
     uint64_t f = irq_save();
-    if (*(volatile uint32_t *)addr != (uint32_t)val) {
+    uint32_t cur;
+    if (copy_from_user(&cur, addr, 4)) {
+        irq_restore(f);
+        return -E_FAULT;
+    }
+    if (cur != (uint32_t)val) {
         irq_restore(f);
         return -E_AGAIN;
     }
@@ -228,9 +230,14 @@ static int64_t sys_write(struct process *p, uint64_t fd, uint64_t buf, uint64_t 
         len = 4096;
     if (!vmm_space_check(p->as, buf, len, false))
         return -E_FAULT;
-    /* No SMAP yet: the kernel reads the (validated) user buffer directly. */
-    kprintf("%.*s", (int)len, (const char *)buf);
-    return (int64_t)len;
+    char *tmp = kmalloc(len ? len : 1);
+    if (!tmp)
+        return -E_NOMEM;
+    int64_t r = copy_from_user(tmp, buf, len);
+    if (!r)
+        kprintf("%.*s", (int)len, tmp);
+    kfree(tmp);
+    return r ? r : (int64_t)len;
 }
 
 uint64_t syscall_dispatch(struct syscall_frame *f);
@@ -274,20 +281,12 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
     }
     case SYS_WIN_CREATE: {
         char title[40];
-        uint64_t t = f->rdx;
-        size_t n = 0;
-        /* Copy the NUL-terminated title, validating every byte's page. */
-        while (n < sizeof(title) - 1 && vmm_space_check(p->as, t + n, 1, false)) {
-            title[n] = ((const char *)t)[n];
-            if (!title[n])
-                break;
-            n++;
-        }
-        if (n < sizeof(title) - 1 && !vmm_space_check(p->as, t + n, 1, false)) {
+        r = copy_string_from_user(title, f->rdx, sizeof(title));
+        if (r == -14) {
             r = -E_FAULT;
             break;
         }
-        title[n] = '\0';
+        title[sizeof(title) - 1] = '\0';           /* long titles are cut */
         r = uwin_create(p, (int32_t)f->rdi, (int32_t)f->rsi, title);
         break;
     }
@@ -310,8 +309,8 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
             break;
         }
         r = uwin_poll_event(p, (uint32_t)f->rdi, &ev);
-        if (r == 1)
-            *(struct nova_event *)f->rsi = ev;
+        if (r == 1 && copy_to_user(f->rsi, &ev, sizeof(ev)))
+            r = -E_FAULT;
         break;
     }
     case SYS_AUDIO_PLAY: {
@@ -320,7 +319,13 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
             r = -E_FAULT;
             break;
         }
-        r = audio_play((const int16_t *)f->rdi, frames);
+        int16_t *tmp = frames ? kmalloc(frames * 4) : NULL;
+        if (frames && !tmp) {
+            r = -E_NOMEM;
+            break;
+        }
+        r = copy_from_user(tmp, f->rdi, frames * 4) ? -E_FAULT : audio_play(tmp, frames);
+        kfree(tmp);
         break;
     }
     case SYS_FILE_READ:
@@ -340,8 +345,13 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
         }
         if (f->rsi) {
             size_t n = len < f->rsi - 1 ? len : f->rsi - 1;
-            memcpy((void *)f->rdi, p->arg, n);
-            ((char *)f->rdi)[n] = '\0';
+            char tmp[sizeof(p->arg)];
+            memcpy(tmp, p->arg, n);
+            tmp[n] = '\0';
+            if (copy_to_user(f->rdi, tmp, n + 1)) {
+                r = -E_FAULT;
+                break;
+            }
         }
         r = (int64_t)len;
         break;
@@ -382,7 +392,7 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
             }
             r = vfs_readdir(path, f->rsi, &d);
             if (!r)
-                memcpy((void *)f->rdx, &d, sizeof(d));
+                r = copy_to_user(f->rdx, &d, sizeof(d)) ? -E_FAULT : 0;
         } else {
             struct vfs_stat st;
             if (!vmm_space_check(p->as, f->rsi, sizeof(st), true)) {
@@ -391,7 +401,7 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
             }
             r = vfs_stat(path, &st);
             if (!r)
-                memcpy((void *)f->rsi, &st, sizeof(st));
+                r = copy_to_user(f->rsi, &st, sizeof(st)) ? -E_FAULT : 0;
         }
         break;
     }

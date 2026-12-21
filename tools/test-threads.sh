@@ -10,6 +10,7 @@ M+=";$(K 'run memfault');wait 'memfault' gone"
 M+=";$(K 'run guard');wait 'guard' gone"
 M+=";$(K 'run threadhang');wait threadhang: ready;$(K 'ps');sleep 0.5"
 M+=";$(K 'killall threadhang');wait 'threadhang' gone;sleep 0.3"
+M+=";$(K 'run racecopy');wait 'racecopy' gone"
 QEMU_EXTRA="-smp 2" MON_CMDS="$M" KEYS="p s ret" KEYS_EXPECT="command: 'ps'" SETTLE=0.3 \
     tools/qemu-test.sh uefi "$ISO" "$OUT" "desktop started"
 
@@ -25,6 +26,8 @@ check "threadhang: ready (4 threads)"
 check "blocked       0  threadhang"
 check "killing pid"
 check "'threadhang' gone, resources freed"
+check "racecopy: survived"
+grep -qF "KERNEL PANIC" "$LOG" && { echo "  FAIL: kernel panic"; fail=1; }
 grep -qE "BROKEN|FAILED" "$LOG" && { echo "  FAIL: a check reported BROKEN/FAILED"; fail=1; }
 # The last ps must not list any test process.
 if sed -n '/killall threadhang/,$p' "$LOG" | sed -n '/command: .ps./,$p' | grep -qE "threadhang|guard|memfault"; then

@@ -13,6 +13,8 @@ CASES=(
     "wx|protection violation, write access, kernel mode"
     "nx|protection violation, instruction fetch access, kernel mode"
     "panic|panic test requested"
+    "smap|protection violation, read access, kernel mode"
+    "smep|protection violation, instruction fetch access, kernel mode"
 )
 
 mkdir -p build/test-faults
