@@ -1,0 +1,92 @@
+/* NovaOS — Limine boot protocol glue for x86_64.
+ *
+ * This is the only file that includes limine.h. It declares the boot
+ * requests, validates the responses and translates them into the generic
+ * struct boot_info consumed by kmain().
+ */
+#include <stddef.h>
+#include <stdint.h>
+#include <limine.h>
+#include <arch/x86_64/cpu.h>
+#include <nova/boot.h>
+#include <nova/compiler.h>
+#include <nova/kprintf.h>
+#include <nova/serial.h>
+
+/* Base revision 6 is the newest revision specified by the protocol shipped
+ * with Limine 11.x. */
+#define NOVA_LIMINE_BASE_REVISION 6
+
+NOVA_USED NOVA_SECTION(".limine_requests")
+static volatile uint64_t limine_base_revision[] =
+    LIMINE_BASE_REVISION(NOVA_LIMINE_BASE_REVISION);
+
+NOVA_USED NOVA_SECTION(".limine_requests")
+static volatile struct limine_framebuffer_request framebuffer_request = {
+    .id = LIMINE_FRAMEBUFFER_REQUEST_ID,
+    .revision = 0,
+};
+
+NOVA_USED NOVA_SECTION(".limine_requests")
+static volatile struct limine_bootloader_info_request bootloader_info_request = {
+    .id = LIMINE_BOOTLOADER_INFO_REQUEST_ID,
+    .revision = 0,
+};
+
+/* Delimit the request area so Limine only scans this region. */
+NOVA_USED NOVA_SECTION(".limine_requests_start")
+static volatile uint64_t limine_requests_start_marker[] =
+    LIMINE_REQUESTS_START_MARKER;
+
+NOVA_USED NOVA_SECTION(".limine_requests_end")
+static volatile uint64_t limine_requests_end_marker[] =
+    LIMINE_REQUESTS_END_MARKER;
+
+static struct boot_info boot_info;
+
+/* Kernel entry point (see ENTRY() in linker.ld). Limine jumps here in 64-bit
+ * long mode with paging enabled, interrupts disabled and a valid stack. */
+NOVA_NORETURN void kernel_entry(void)
+{
+    serial_init();
+    klog("boot", "entered kernel_entry");
+
+    if (!LIMINE_BASE_REVISION_SUPPORTED(limine_base_revision)) {
+        /* Nothing is guaranteed to work; the framebuffer may not even
+         * exist. Report on serial and stop. */
+        klog("boot", "FATAL: bootloader does not support Limine base "
+                     "revision %d", NOVA_LIMINE_BASE_REVISION);
+        cpu_halt_forever();
+    }
+
+    boot_info.base_revision = LIMINE_LOADED_BASE_REVISION_VALID(limine_base_revision)
+        ? LIMINE_LOADED_BASE_REVISION(limine_base_revision)
+        : NOVA_LIMINE_BASE_REVISION;
+
+    struct limine_bootloader_info_response *bl = bootloader_info_request.response;
+    if (bl) {
+        boot_info.bootloader_name = bl->name;
+        boot_info.bootloader_version = bl->version;
+    }
+
+    struct limine_framebuffer_response *fbr = framebuffer_request.response;
+    if (fbr && fbr->framebuffer_count > 0) {
+        struct limine_framebuffer *f = fbr->framebuffers[0];
+        boot_info.has_framebuffer = true;
+        boot_info.framebuffer = (struct boot_framebuffer){
+            .address = f->address,
+            .width = f->width,
+            .height = f->height,
+            .pitch = f->pitch,
+            .bpp = f->bpp,
+            .red_size = f->red_mask_size,
+            .red_shift = f->red_mask_shift,
+            .green_size = f->green_mask_size,
+            .green_shift = f->green_mask_shift,
+            .blue_size = f->blue_mask_size,
+            .blue_shift = f->blue_mask_shift,
+        };
+    }
+
+    kmain(&boot_info);
+}

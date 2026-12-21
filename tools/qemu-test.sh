@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# NovaOS — headless QEMU boot test.
+#
+#   tools/qemu-test.sh <bios|uefi> <image> <out-dir> [expect-string]
+#
+# <image> is an ISO, or (UEFI only) a directory exposed as a read-only FAT
+# drive — handy when xorriso is not installed yet.
+#
+# The script boots the image without a window, waits until the expected
+# string appears on the serial port, takes a screenshot of the framebuffer
+# (PNG) via the QEMU monitor and shuts QEMU down. Exit code 0 = pass.
+set -euo pipefail
+
+MODE=${1:?mode (bios|uefi)}
+IMAGE=${2:?image}
+OUT=${3:?output dir}
+EXPECT=${4:-Welcome to NovaOS!}
+TIMEOUT=${TIMEOUT:-30}
+
+QEMU=${QEMU:-qemu-system-x86_64}
+OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
+OVMF_VARS=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+mkdir -p "$OUT"
+SERIAL="$OUT/serial-$MODE.log"
+SHOT="$OUT/screen-$MODE"
+MON="$OUT/monitor-$MODE.sock"
+rm -f "$SERIAL" "$SHOT.ppm" "$SHOT.png" "$MON"
+
+ACCEL="-accel tcg -cpu max"
+if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL="-accel kvm -cpu host"; fi
+
+ARGS=(-M q35 -m 512M $ACCEL -no-reboot -no-shutdown
+      -display none -serial "file:$SERIAL"
+      -monitor "unix:$MON,server,nowait")
+
+if [ "$MODE" = uefi ]; then
+    cp "$OVMF_VARS" "$OUT/ovmf_vars-test.fd"
+    ARGS+=(-drive "if=pflash,format=raw,unit=0,file=$OVMF_CODE,readonly=on"
+           -drive "if=pflash,format=raw,unit=1,file=$OUT/ovmf_vars-test.fd")
+fi
+
+if [ -d "$IMAGE" ]; then
+    [ "$MODE" = uefi ] || { echo "directory images need uefi mode"; exit 2; }
+    # vvfat is read-only; IDE/AHCI disks cannot be read-only, virtio-blk can.
+    ARGS+=(-drive "if=none,id=fatdir,format=raw,file=fat:$IMAGE,readonly=on"
+           -device virtio-blk-pci,drive=fatdir)
+else
+    ARGS+=(-cdrom "$IMAGE")
+fi
+
+"$QEMU" "${ARGS[@]}" &
+QPID=$!
+cleanup() { kill "$QPID" 2>/dev/null || true; wait "$QPID" 2>/dev/null || true; rm -f "$MON"; }
+trap cleanup EXIT
+
+monitor() { printf '%s\n' "$1" | socat - "UNIX-CONNECT:$MON" >/dev/null 2>&1 || true; }
+
+ok=0
+for ((i = 0; i < TIMEOUT * 4; i++)); do
+    if [ -f "$SERIAL" ] && grep -qF "$EXPECT" "$SERIAL"; then ok=1; break; fi
+    if ! kill -0 "$QPID" 2>/dev/null; then break; fi
+    sleep 0.25
+done
+
+sleep 0.5   # let the last frame land in the framebuffer
+monitor "screendump $SHOT.ppm"
+sleep 0.5
+monitor "quit"
+wait "$QPID" 2>/dev/null || true
+trap - EXIT
+rm -f "$MON"
+
+if [ -f "$SHOT.ppm" ]; then
+    python3 "$HERE/ppm2png.py" "$SHOT.ppm" "$SHOT.png" && rm -f "$SHOT.ppm"
+fi
+
+echo "---- serial ($MODE) ----"
+cat "$SERIAL" 2>/dev/null || true
+echo "------------------------"
+if [ "$ok" = 1 ]; then
+    echo "PASS [$MODE]: found \"$EXPECT\" on serial; screenshot: $SHOT.png"
+else
+    echo "FAIL [$MODE]: \"$EXPECT\" not seen within ${TIMEOUT}s"
+    exit 1
+fi

@@ -1,0 +1,197 @@
+# NovaOS — top-level build
+#
+#   make            build the kernel ELF        (build/novaos.elf)
+#   make iso        build a hybrid BIOS/UEFI ISO (build/novaos.iso)
+#   make run        boot the ISO in QEMU (BIOS)
+#   make run-uefi   boot the ISO in QEMU (UEFI / OVMF)
+#   make test       headless boot test (BIOS + UEFI), checks serial output
+#                   and saves screenshots to build/test/
+#   make deps       fetch Limine binaries + limine.h into third_party/
+#   make clean      remove build/       make distclean  also third_party/
+#
+# Options:
+#   TOOLCHAIN=llvm  (default) clang + ld.lld
+#   TOOLCHAIN=gnu   gcc + GNU ld (fallback, no cross toolchain needed)
+#   PANIC_TEST=1    kernel panics on purpose after boot (tests the handler)
+
+.SUFFIXES:
+SHELL := /bin/bash
+
+# ----------------------------------------------------------------- toolchain
+TOOLCHAIN ?= llvm
+
+ifeq ($(TOOLCHAIN),llvm)
+  CC := clang
+  LD := ld.lld
+  TARGET_FLAGS := --target=x86_64-unknown-none-elf
+else ifeq ($(TOOLCHAIN),gnu)
+  CC := gcc
+  LD := ld
+  TARGET_FLAGS :=
+else
+  $(error TOOLCHAIN must be 'llvm' or 'gnu')
+endif
+
+NASM    ?= nasm
+XORRISO ?= xorriso
+QEMU    ?= qemu-system-x86_64
+
+# ----------------------------------------------------------------- paths
+BUILD_DIR   := build
+OBJ_DIR     := $(BUILD_DIR)/obj-$(TOOLCHAIN)$(if $(filter 1,$(PANIC_TEST)),-panictest)
+ISO_ROOT    := $(BUILD_DIR)/iso_root
+KERNEL      := $(BUILD_DIR)/novaos.elf
+ISO         := $(BUILD_DIR)/novaos.iso
+
+THIRD_PARTY := third_party
+LIMINE_DIR  := $(THIRD_PARTY)/limine
+LIMINE_PROTO_DIR := $(THIRD_PARTY)/limine-protocol
+LIMINE_TOOL := $(LIMINE_DIR)/limine
+LIMINE_H    := $(LIMINE_PROTO_DIR)/include/limine.h
+
+# Pinned upstream sources (Limine moved back to GitHub in 2026).
+LIMINE_URL         := https://github.com/limine-bootloader/limine.git
+LIMINE_BRANCH      := v11.x-binary
+LIMINE_PROTO_URL   := https://github.com/limine-bootloader/limine-protocol.git
+
+LINKER_SCRIPT := kernel/arch/x86_64/linker.ld
+
+# ----------------------------------------------------------------- flags
+CFLAGS := $(TARGET_FLAGS) \
+    -std=gnu11 -O2 -g -pipe \
+    -Wall -Wextra -Werror -Wno-unused-parameter \
+    -ffreestanding -fno-builtin -nostdinc \
+    -fno-stack-protector -fno-stack-check \
+    -fno-PIC -fno-pie -fno-lto \
+    -fno-omit-frame-pointer \
+    -ffunction-sections -fdata-sections \
+    -m64 -march=x86-64 -mabi=sysv \
+    -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone \
+    -mcmodel=kernel
+
+# Freestanding headers (stdint.h, stddef.h, ...) come from the compiler,
+# never from the host's /usr/include.
+ifeq ($(TOOLCHAIN),llvm)
+  CC_INCLUDE := $(shell $(CC) -print-resource-dir 2>/dev/null)/include
+else
+  CC_INCLUDE := $(shell $(CC) -print-file-name=include 2>/dev/null)
+endif
+
+CPPFLAGS := -I kernel/include -I $(LIMINE_PROTO_DIR)/include \
+            -isystem $(CC_INCLUDE) -MMD -MP
+ifeq ($(PANIC_TEST),1)
+  CPPFLAGS += -DNOVA_PANIC_TEST
+endif
+
+LDFLAGS := -m elf_x86_64 -nostdlib -static -z max-page-size=0x1000 \
+           --gc-sections --build-id=none -T $(LINKER_SCRIPT)
+
+NASMFLAGS := -f elf64 -g -F dwarf -Wall
+
+# ----------------------------------------------------------------- sources
+C_SRCS   := $(shell find kernel -name '*.c' | sort)
+ASM_SRCS := $(shell find kernel -name '*.asm' | sort)
+OBJS := $(C_SRCS:%.c=$(OBJ_DIR)/%.c.o) $(ASM_SRCS:%.asm=$(OBJ_DIR)/%.asm.o)
+DEPS := $(OBJS:.o=.d)
+
+# ----------------------------------------------------------------- qemu
+QEMU_ACCEL := $(shell [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "-accel kvm -cpu host" || echo "-accel tcg -cpu max")
+QEMU_FLAGS := -M q35 -m 512M $(QEMU_ACCEL) -no-reboot -no-shutdown
+OVMF_CODE  ?= /usr/share/OVMF/OVMF_CODE_4M.fd
+OVMF_VARS  ?= /usr/share/OVMF/OVMF_VARS_4M.fd
+
+# ----------------------------------------------------------------- targets
+.PHONY: all kernel iso run run-uefi test deps check-tools clean distclean
+
+all: kernel
+
+kernel: $(KERNEL)
+
+# The stamp file changes whenever the build variant (toolchain, PANIC_TEST)
+# changes, forcing a relink even though each variant has its own up-to-date
+# objects. It is rewritten only when its content actually differs.
+BUILD_CONFIG := $(BUILD_DIR)/.build-config
+BUILD_CONFIG_TEXT := TOOLCHAIN=$(TOOLCHAIN) PANIC_TEST=$(PANIC_TEST)
+$(shell mkdir -p $(BUILD_DIR); [ "$$(cat $(BUILD_CONFIG) 2>/dev/null)" = "$(BUILD_CONFIG_TEXT)" ] || echo "$(BUILD_CONFIG_TEXT)" > $(BUILD_CONFIG))
+
+$(KERNEL): $(OBJS) $(LINKER_SCRIPT) $(BUILD_CONFIG)
+	@mkdir -p $(dir $@)
+	$(LD) $(LDFLAGS) $(OBJS) -o $@
+	@echo "  KERNEL  $@"
+
+$(OBJ_DIR)/%.c.o: %.c $(LIMINE_H)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/%.asm.o: %.asm
+	@mkdir -p $(dir $@)
+	$(NASM) $(NASMFLAGS) $< -o $@
+
+-include $(DEPS)
+
+# --- third-party bootloader ---------------------------------------------
+deps: $(LIMINE_TOOL) $(LIMINE_H)
+
+$(LIMINE_DIR)/.fetched:
+	@mkdir -p $(THIRD_PARTY)
+	rm -rf $(LIMINE_DIR)
+	git clone --depth=1 --branch=$(LIMINE_BRANCH) $(LIMINE_URL) $(LIMINE_DIR)
+	@touch $@
+
+$(LIMINE_TOOL): $(LIMINE_DIR)/.fetched
+	$(MAKE) -C $(LIMINE_DIR) CC=cc
+
+$(LIMINE_H):
+	@mkdir -p $(THIRD_PARTY)
+	rm -rf $(LIMINE_PROTO_DIR)
+	git clone --depth=1 $(LIMINE_PROTO_URL) $(LIMINE_PROTO_DIR)
+
+# --- bootable image -------------------------------------------------------
+iso: $(ISO)
+
+$(ISO): $(KERNEL) boot/limine.conf $(LIMINE_TOOL)
+	@command -v $(XORRISO) >/dev/null || { echo "error: xorriso not found (sudo apt install xorriso)"; exit 1; }
+	rm -rf $(ISO_ROOT)
+	mkdir -p $(ISO_ROOT)/boot/limine $(ISO_ROOT)/EFI/BOOT
+	cp $(KERNEL) $(ISO_ROOT)/boot/novaos.elf
+	cp boot/limine.conf $(ISO_ROOT)/boot/limine/
+	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
+	   $(LIMINE_DIR)/limine-uefi-cd.bin $(ISO_ROOT)/boot/limine/
+	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTIA32.EFI $(ISO_ROOT)/EFI/BOOT/
+	$(XORRISO) -as mkisofs -R -r -J \
+	    -b boot/limine/limine-bios-cd.bin \
+	    -no-emul-boot -boot-load-size 4 -boot-info-table -hfsplus \
+	    -apm-block-size 2048 --efi-boot boot/limine/limine-uefi-cd.bin \
+	    -efi-boot-part --efi-boot-image --protective-msdos-label \
+	    $(ISO_ROOT) -o $@ 2>&1 | grep -v '^xorriso : UPDATE' || true
+	@test -s $@ || { echo "error: ISO was not created"; exit 1; }
+	./$(LIMINE_TOOL) bios-install $@
+	@echo "  ISO     $@"
+
+# --- QEMU -----------------------------------------------------------------
+run: $(ISO)
+	$(QEMU) $(QEMU_FLAGS) -cdrom $(ISO) -serial stdio
+
+$(BUILD_DIR)/ovmf_vars.fd:
+	@mkdir -p $(dir $@)
+	cp $(OVMF_VARS) $@
+
+run-uefi: $(ISO) $(BUILD_DIR)/ovmf_vars.fd
+	$(QEMU) $(QEMU_FLAGS) \
+	    -drive if=pflash,format=raw,unit=0,file=$(OVMF_CODE),readonly=on \
+	    -drive if=pflash,format=raw,unit=1,file=$(BUILD_DIR)/ovmf_vars.fd \
+	    -cdrom $(ISO) -serial stdio
+
+test: $(ISO) $(BUILD_DIR)/ovmf_vars.fd
+	tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test
+	tools/qemu-test.sh uefi $(ISO) $(BUILD_DIR)/test
+
+# --- housekeeping ---------------------------------------------------------
+check-tools:
+	@tools/check-tools.sh
+
+clean:
+	rm -rf $(BUILD_DIR)
+
+distclean: clean
+	rm -rf $(THIRD_PARTY)
