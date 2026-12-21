@@ -11,6 +11,7 @@
 #include <nova/timer.h>
 #include <nova/vmm.h>
 #include <nova/uwin.h>
+#include <nova/audio.h>
 
 #define MSR_STAR   0xC0000081u
 #define MSR_LSTAR  0xC0000082u
@@ -149,6 +150,15 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
         r = uwin_poll_event(p, (uint32_t)f->rdi, &ev);
         if (r == 1)
             *(struct nova_event *)f->rsi = ev;
+        break;
+    }
+    case SYS_AUDIO_PLAY: {
+        uint64_t frames = f->rsi > AUDIO_MAX_FRAMES ? AUDIO_MAX_FRAMES : f->rsi;
+        if (!vmm_space_check(p->as, f->rdi, frames * 4, false)) {
+            r = -E_FAULT;
+            break;
+        }
+        r = audio_play((const int16_t *)f->rdi, frames);
         break;
     }
     case SYS_WIN_DESTROY:

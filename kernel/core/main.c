@@ -7,6 +7,7 @@
 #include <arch/x86_64/fpu.h>
 #include <nova/acpi.h>
 #include <nova/ahci.h>
+#include <nova/audio.h>
 #include <nova/blockdev.h>
 #include <nova/boot.h>
 #include <nova/cmdline.h>
@@ -266,6 +267,9 @@ void kmain(const struct boot_info *info)
     int disks = ahci_init();
     status_ok("Storage: AHCI, %d SATA disk(s)", disks);
     selftest_disk();
+
+    if (audio_init())
+        status_ok("Audio: %s, %d Hz 16-bit stereo", audio_device_name(), AUDIO_RATE);
 
     if (usb_init()) {
         struct usb_info ui;

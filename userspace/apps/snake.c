@@ -85,6 +85,7 @@ static void step(void)
         if (score > best)
             best = score;
         printf("snake: game over, score %d\n", score);
+        nova_play_tone(196, 350);
         return;
     }
     int grow = nx == food_x && ny == food_y;
@@ -99,6 +100,7 @@ static void step(void)
     if (grow) {
         score += 10;
         printf("snake: score %d\n", score);
+        nova_play_tone(880, 70);
         place_food();
     }
 }

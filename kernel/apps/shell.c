@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <arch/x86_64/cpu.h>
 #include <nova/acpi.h>
+#include <nova/audio.h>
 #include <nova/blockdev.h>
 #include <nova/console.h>
 #include <nova/format.h>
@@ -134,6 +135,7 @@ static void run_command(const char *cmd)
     } else if (!strcmp(cmd, "help")) {
         kprintf("commands: help, mem, uptime, irq, acpi, cpus, lspci, lsusb,\n"
                 "          mouse, lsblk, ps, apps, run <name>, kill <pid>,\n"
+                "          beep [hz],\n"
                 "          readsec <lba> (first disk), clear,\n"
                 "          shutdown (or exit, poweroff), reboot, crash\n");
     } else if (!strcmp(cmd, "mem")) {
@@ -227,6 +229,17 @@ static void run_command(const char *cmd)
             kprintf("killed pid %lu\n", pid);
         else
             kprintf("kill: no process %lu\n", pid);
+    } else if (!strcmp(cmd, "beep") || !strncmp_prefix(cmd, "beep ")) {
+        uint64_t hz = 440;
+        if (cmd[4] == ' ' && !parse_uint(cmd + 5, &hz))
+            hz = 0;
+        long r = audio_beep((uint32_t)hz, 400);
+        if (r == -19)
+            kprintf("beep: no audio device\n");
+        else if (r < 0)
+            kprintf("beep: frequency must be 20..20000 Hz\n");
+        else
+            kprintf("beep: %lu Hz, 400 ms on %s\n", hz, audio_device_name());
     } else if (!strcmp(cmd, "crash")) {
         panic("crash requested from the shell");
     } else if (!strcmp(cmd, "reboot")) {

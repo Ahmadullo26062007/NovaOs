@@ -18,7 +18,8 @@
 #define SYS_WIN_PRESENT 8   /* win_present(handle, pixels)              */
 #define SYS_WIN_EVENT   9   /* win_event(handle, struct nova_event *) -> 1/0 */
 #define SYS_WIN_DESTROY 10  /* win_destroy(handle)                      */
-#define SYS_COUNT    11
+#define SYS_AUDIO_PLAY  11  /* audio_play(samples, frames) -> frames queued */
+#define SYS_COUNT    12
 
 #define E_BADF   9
 #define E_NOMEM  12

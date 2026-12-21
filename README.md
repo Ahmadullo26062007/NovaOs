@@ -4,7 +4,7 @@ NovaOS — noldan yozilayotgan, x86_64 uchun mustaqil operatsion tizim.
 Kernel C va Assembly'da yozilgan, Limine bootloader orqali yuklanadi.
 Bu Linux distributivi emas: hech qanday host kutubxonasi kernelga bog'lanmaydi.
 
-**Joriy holat:** v0.5 — Phase 5 (Userspace) yakunlandi: scheduler, jarayonlar, system call'lar, ELF dasturlar. Keyingisi: Phase 6 (ilovalar va o'yinlar).
+**Joriy holat:** v0.6 — Phase 6 yakunlandi: FPU/SSE, dasturlar uchun oynalar, Snake va Mandelbrot, AC'97 audio. Keyingisi: Phase 7 (Windows moslik qatlami).
 
 ## Tez boshlash
 
@@ -25,7 +25,7 @@ tugmasi — start menyu. QEMU oynasida sichqonchani ishlatish uchun oyna ichiga
 bosing; sichqonchani qaytarib olish — **Ctrl+Alt+G**.
 
 Shell buyruqlari: `help`, `mem`, `uptime`, `irq`, `acpi`, `cpus`, `lspci`, `lsusb`,
-`mouse`, `lsblk`, `ps`, `apps`, `run <nom>`, `kill <pid>`,
+`mouse`, `lsblk`, `ps`, `apps`, `run <nom>` (masalan `run snake`), `kill <pid>`, `beep`,
 `readsec <lba>`, `clear`, `crash`,
 `exit` / `shutdown` / `poweroff` (ACPI orqali o'chirish — QEMU oynasi yopiladi),
 `reboot`.
@@ -78,7 +78,7 @@ NovaOS/
 ```
 
 Batafsil: [docs/building.md](docs/building.md), [docs/phase1-boot.md](docs/phase1-boot.md),
-[docs/phase2-core.md](docs/phase2-core.md), [docs/phase3-hardware.md](docs/phase3-hardware.md), [docs/phase4-graphics.md](docs/phase4-graphics.md), [docs/phase5-userspace.md](docs/phase5-userspace.md),
+[docs/phase2-core.md](docs/phase2-core.md), [docs/phase3-hardware.md](docs/phase3-hardware.md), [docs/phase4-graphics.md](docs/phase4-graphics.md), [docs/phase5-userspace.md](docs/phase5-userspace.md), [docs/phase6-apps.md](docs/phase6-apps.md),
 [docs/third-party.md](docs/third-party.md).
 
 ## Yo'l xaritasi
@@ -88,7 +88,7 @@ Batafsil: [docs/building.md](docs/building.md), [docs/phase1-boot.md](docs/phase
 3. **Hardware** — ACPI, I/O APIC, LAPIC timer, PCI, AHCI, SMP, USB (xHCI + HID) ✅ (NVMe, USB hub'lar — keyinroq)
 4. **Graphics** — compositor, window manager, sichqoncha, desktop, taskbar ✅
 5. **Userspace** — scheduler, jarayonlar, system call'lar, ELF loader, SDK ✅
-6. Ilovalar va o'yinlar — SDK, audio, grafik API
+6. **Ilovalar va o'yinlar** — FPU/SSE, grafik API, SDK, Snake, Mandelbrot, audio ✅
 7. Windows moslik qatlami — PE loader, Win32 API
 
 ## Xavfsizlik

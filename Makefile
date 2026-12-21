@@ -117,7 +117,8 @@ USER_CFLAGS := $(TARGET_FLAGS) -std=gnu11 -O2 -g -pipe \
     -m64 -march=x86-64 \
     -I userspace/include -I kernel/include -MMD -MP
 USER_LIB_OBJS := $(USER_OBJ_DIR)/crt0.asm.o $(USER_OBJ_DIR)/libnova.c.o \
-                 $(USER_OBJ_DIR)/gfx.c.o $(USER_OBJ_DIR)/format.c.o \
+                 $(USER_OBJ_DIR)/gfx.c.o $(USER_OBJ_DIR)/audio.c.o \
+                 $(USER_OBJ_DIR)/format.c.o \
                  $(USER_OBJ_DIR)/string.c.o $(USER_OBJ_DIR)/font_terminus16.c.o
 USER_APPS := $(sort $(basename $(notdir $(wildcard userspace/apps/*.c))))
 USER_ELFS := $(USER_APPS:%=$(BUILD_DIR)/apps/%.elf)
@@ -166,7 +167,10 @@ QEMU_ACCEL := $(shell [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "-accel kvm -cp
 QEMU_SMP   ?= 4
 # USB keyboard + mouse on an xHCI controller (QEMU then routes the keyboard
 # to USB). Use QEMU_DEVICES= to fall back to the PS/2 keyboard only.
-QEMU_DEVICES ?= -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0
+QEMU_DEVICES ?= -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0 \
+                $(QEMU_AUDIO)
+# Sound through the host's PipeWire/PulseAudio (QEMU_AUDIO= to disable).
+QEMU_AUDIO ?= -audiodev pa,id=snd0 -device AC97,audiodev=snd0
 QEMU_FLAGS := -M q35 -m 512M -smp $(QEMU_SMP) $(QEMU_ACCEL) $(QEMU_DEVICES)
 OVMF_CODE  ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS  ?= /usr/share/OVMF/OVMF_VARS_4M.fd
@@ -300,6 +304,7 @@ test: $(ISO)
 	@# Userspace: programs from the shell; syscalls, isolation, preemption.
 	tools/test-user.sh $(ISO) $(BUILD_DIR)/test-user
 	tools/test-games.sh $(ISO) $(BUILD_DIR)/test-games
+	tools/test-audio.sh $(ISO) $(BUILD_DIR)/test-audio
 	@# Desktop: drag, close, start menu, taskbar focus/minimise, typing; a
 	@# panic on top of the desktop; and text mode (gui=off).
 	tools/test-desktop.sh $(ISO) $(BUILD_DIR)/test-gui

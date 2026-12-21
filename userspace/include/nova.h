@@ -22,6 +22,7 @@
 #define SYS_WIN_PRESENT 8
 #define SYS_WIN_EVENT   9
 #define SYS_WIN_DESTROY 10
+#define SYS_AUDIO_PLAY  11
 
 #define E_BADF   9
 #define E_NOMEM  12
@@ -98,5 +99,15 @@ void nova_fill_rect(nova_window *win, int x, int y, int w, int h, uint32_t color
 void nova_draw_text(nova_window *win, int x, int y, const char *s,
                     uint32_t color, int scale);
 int nova_text_width(const char *s, int scale);
+
+/* ---- audio: signed 16-bit stereo, 48000 Hz ---- */
+#define NOVA_AUDIO_RATE 48000
+/* Plays interleaved L/R frames (replaces what is playing). Returns frames
+ * queued (max ~2.7 s) or -E_NODEV. */
+long nova_audio_play(const int16_t *samples, size_t frames);
+/* Writes a sine tone into out[0 .. frames*2) (stereo); returns frames. */
+size_t nova_tone(int16_t *out, uint32_t freq_hz, uint32_t ms, int volume);
+/* Convenience: generate and play one tone. */
+long nova_play_tone(uint32_t freq_hz, uint32_t ms);
 
 #endif
