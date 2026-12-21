@@ -25,6 +25,8 @@
 #include <nova/wm.h>
 #include <nova/shell.h>
 #include <nova/sched.h>
+#include <nova/process.h>
+#include <nova/syscall.h>
 #include <nova/smp.h>
 #include <nova/string.h>
 #include <nova/timer.h>
@@ -244,6 +246,12 @@ void kmain(const struct boot_info *info)
     if (!selftest_sched())
         panic("scheduler self test failed (see serial log)");
     status_ok("Scheduler: preemptive round-robin, %d ms slice", SCHED_SLICE_MS);
+
+    syscall_init();
+    process_init(info);
+    if (program_count() && selftest_processes() != 1)
+        panic("process self test failed (see serial log)");
+    status_ok("Userspace: SYSCALL ready, %zu program(s) in /boot/apps", program_count());
 
     pci_init();
     {

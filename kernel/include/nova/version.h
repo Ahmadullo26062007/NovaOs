@@ -4,7 +4,7 @@
 
 #define NOVA_OS_NAME        "NovaOS"
 #define NOVA_VERSION_MAJOR  0
-#define NOVA_VERSION_MINOR  4
-#define NOVA_VERSION_STRING "0.4"
+#define NOVA_VERSION_MINOR  5
+#define NOVA_VERSION_STRING "0.5"
 
 #endif

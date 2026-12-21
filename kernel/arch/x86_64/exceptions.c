@@ -11,6 +11,7 @@
 #include <nova/format.h>
 #include <nova/kprintf.h>
 #include <nova/panic.h>
+#include <nova/process.h>
 
 static const char *const names[32] = {
     "Divide Error (#DE)",           "Debug (#DB)",
@@ -58,6 +59,20 @@ void exception_handle(struct interrupt_frame *f)
     if (f->vector == 3) {
         klog("int", "breakpoint (#BP) at rip=%p — continuing", (void *)f->rip);
         return;
+    }
+
+    /* A fault in user mode only terminates the process. */
+    if ((f->cs & 3) == 3) {
+        struct process *p = process_current();
+        if (p) {
+            if (f->vector == 14)
+                kprintf("\n[pid %u %s] killed: %s at rip %#lx, address %#lx\n",
+                        p->pid, p->name, exception_name(f->vector), f->rip, read_cr2());
+            else
+                kprintf("\n[pid %u %s] killed: %s at rip %#lx\n", p->pid, p->name,
+                        exception_name(f->vector), f->rip);
+            process_exit(-(int)f->vector - 128);
+        }
     }
 
     char detail[1024];

@@ -13,6 +13,8 @@ bool selftest_address_space(void);
 /* Read/write test on the image made by tools/test-disk.py, if attached.
  * Returns 1 = passed, 0 = no test disk, false/0 on failure is logged. */
 int selftest_disk(void);
+/* Runs user programs (if present) and checks that nothing leaks. */
+int selftest_processes(void);
 
 /* Runs the fault test selected at build time with `make KTEST=<name>`.
  * Does nothing when no test was selected. */

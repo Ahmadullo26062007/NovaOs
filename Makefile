@@ -105,6 +105,53 @@ ASM_SRCS := $(shell find kernel -name '*.asm' | sort)
 OBJS := $(C_SRCS:%.c=$(OBJ_DIR)/%.c.o) $(ASM_SRCS:%.asm=$(OBJ_DIR)/%.asm.o)
 DEPS := $(OBJS:.o=.d)
 
+# ----------------------------------------------------------------- userspace
+# User programs: userspace/apps/<name>.c -> build/apps/<name>.elf, linked
+# with the SDK (crt0 + libnova + the kernel's freestanding formatter).
+USER_OBJ_DIR := $(OBJ_DIR)/user
+USER_CFLAGS := $(TARGET_FLAGS) -std=gnu11 -O2 -g -pipe \
+    -Wall -Wextra -Werror -Wno-unused-parameter \
+    -ffreestanding -fno-builtin -nostdinc -isystem $(CC_INCLUDE) \
+    -fno-stack-protector -fno-PIC -fno-pie -fno-lto \
+    -m64 -march=x86-64 -mno-80387 -mno-mmx -mno-sse -mno-sse2 \
+    -I userspace/include -I kernel/include -MMD -MP
+USER_LIB_OBJS := $(USER_OBJ_DIR)/crt0.asm.o $(USER_OBJ_DIR)/libnova.c.o \
+                 $(USER_OBJ_DIR)/format.c.o $(USER_OBJ_DIR)/string.c.o
+USER_APPS := $(sort $(basename $(notdir $(wildcard userspace/apps/*.c))))
+USER_ELFS := $(USER_APPS:%=$(BUILD_DIR)/apps/%.elf)
+USER_LDFLAGS := -m elf_x86_64 -nostdlib -static -z max-page-size=0x1000 \
+                --build-id=none -T userspace/user.ld
+
+$(USER_OBJ_DIR)/%.c.o: userspace/lib/%.c
+	@mkdir -p $(dir $@)
+	@echo "  CC      $<"
+	$(Q)$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(USER_OBJ_DIR)/%.c.o: kernel/lib/%.c
+	@mkdir -p $(dir $@)
+	@echo "  CC      $< (user)"
+	$(Q)$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(USER_OBJ_DIR)/%.asm.o: userspace/lib/%.asm
+	@mkdir -p $(dir $@)
+	@echo "  NASM    $<"
+	$(Q)$(NASM) $(NASMFLAGS) $< -o $@
+
+$(USER_OBJ_DIR)/apps/%.c.o: userspace/apps/%.c
+	@mkdir -p $(dir $@)
+	@echo "  CC      $<"
+	$(Q)$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/apps/%.elf: $(USER_OBJ_DIR)/apps/%.c.o $(USER_LIB_OBJS) userspace/user.ld
+	@mkdir -p $(dir $@)
+	$(Q)$(LD) $(USER_LDFLAGS) $(USER_LIB_OBJS) $< -o $@
+	@echo "  APP     $@"
+
+.PHONY: apps
+apps: $(USER_ELFS)
+
+-include $(USER_LIB_OBJS:.o=.d) $(USER_APPS:%=$(USER_OBJ_DIR)/apps/%.c.d)
+
 # ----------------------------------------------------------------- qemu
 QEMU_ACCEL := $(shell [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "-accel kvm -cpu host" || echo "-accel tcg -cpu max")
 # No -no-shutdown here: QEMU must exit when NovaOS powers off ("exit" in the
@@ -161,12 +208,16 @@ $(LIMINE_H):
 # --- bootable image -------------------------------------------------------
 iso: $(ISO)
 
-$(ISO): $(KERNEL) boot/limine.conf $(LIMINE_TOOL)
+$(ISO): $(KERNEL) $(USER_ELFS) boot/limine.conf $(LIMINE_TOOL)
 	@command -v $(XORRISO) >/dev/null || { echo "error: xorriso not found (sudo apt install xorriso)"; exit 1; }
 	rm -rf $(ISO_ROOT)
 	mkdir -p $(ISO_ROOT)/boot/limine $(ISO_ROOT)/EFI/BOOT
 	cp $(KERNEL) $(ISO_ROOT)/boot/novaos.elf
-	cp boot/limine.conf $(ISO_ROOT)/boot/limine/
+	mkdir -p $(ISO_ROOT)/boot/apps
+	cp $(USER_ELFS) $(ISO_ROOT)/boot/apps/
+	awk -v mods="$(USER_APPS)" '/@MODULES@/ { n = split(mods, a, " "); \
+	    for (i = 1; i <= n; i++) printf "    module_path: boot():/boot/apps/%s.elf\n", a[i]; \
+	    next } { print }' boot/limine.conf > $(ISO_ROOT)/boot/limine/limine.conf
 	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(LIMINE_DIR)/limine-uefi-cd.bin $(ISO_ROOT)/boot/limine/
 	cp $(LIMINE_DIR)/BOOTX64.EFI $(LIMINE_DIR)/BOOTIA32.EFI $(ISO_ROOT)/EFI/BOOT/
@@ -239,6 +290,8 @@ test: $(ISO)
 	QEMU_EXTRA="-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,usb_version=1" \
 	    KEYS="u p t i m e ret" KEYS_EXPECT="command: 'uptime'" \
 	    tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test-usb-fs "full-speed device"
+	@# Userspace: programs from the shell; syscalls, isolation, preemption.
+	tools/test-user.sh $(ISO) $(BUILD_DIR)/test-user
 	@# Desktop: drag, close, start menu, taskbar focus/minimise, typing; a
 	@# panic on top of the desktop; and text mode (gui=off).
 	tools/test-desktop.sh $(ISO) $(BUILD_DIR)/test-gui

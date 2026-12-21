@@ -75,6 +75,12 @@ static volatile struct limine_mp_request mp_request = {
     .flags = 0,             /* keep xAPIC (MMIO) mode */
 };
 
+NOVA_USED NOVA_SECTION(".limine_requests")
+static volatile struct limine_module_request module_request = {
+    .id = LIMINE_MODULE_REQUEST_ID,
+    .revision = 0,
+};
+
 /* Delimit the request area so Limine only scans this region. */
 NOVA_USED NOVA_SECTION(".limine_requests_start")
 static volatile uint64_t limine_requests_start_marker[] =
@@ -163,6 +169,27 @@ NOVA_NORETURN void kernel_entry(void)
         };
     }
     boot_info.mem_region_count = n;
+
+    struct limine_module_response *mods = module_request.response;
+    if (mods) {
+        for (uint64_t i = 0; i < mods->module_count && i < BOOT_MAX_MODULES; i++) {
+            struct limine_file *f = mods->modules[i];
+            struct boot_module *m = &boot_info.modules[boot_info.module_count++];
+            /* "/boot/apps/hello.elf" -> "hello" */
+            const char *base = f->path;
+            for (const char *p = f->path; *p; p++)
+                if (*p == '/')
+                    base = p + 1;
+            size_t n = 0;
+            while (base[n] && base[n] != '.' && n + 1 < sizeof(m->name)) {
+                m->name[n] = base[n];
+                n++;
+            }
+            m->name[n] = '\0';
+            m->data = f->address;
+            m->size = f->size;
+        }
+    }
 
     struct limine_mp_response *mp = mp_request.response;
     if (mp) {

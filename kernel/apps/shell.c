@@ -17,6 +17,8 @@
 #include <nova/pci.h>
 #include <nova/pmm.h>
 #include <nova/power.h>
+#include <nova/process.h>
+#include <nova/sched.h>
 #include <nova/shell.h>
 #include <nova/smp.h>
 #include <nova/string.h>
@@ -95,6 +97,35 @@ static void cmd_readsec(const char *arg)
     kfree(buf);
 }
 
+static bool parse_uint(const char *s, uint64_t *out)
+{
+    uint64_t v = 0;
+    if (!*s)
+        return false;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9')
+            return false;
+        v = v * 10 + (uint64_t)(*s - '0');
+    }
+    *out = v;
+    return true;
+}
+
+static void cmd_ps(void)
+{
+    static const char *const st[] = { "ready", "running", "sleeping", "dead" };
+    kprintf(" TID  PID  STATE     TICKS  NAME\n");
+    for (size_t i = 0; sched_thread_at(i); i++) {
+        struct thread *t = sched_thread_at(i);
+        if (t->proc)
+            kprintf("%4u %4u  %-8s %6lu  %s\n", t->tid, t->proc->pid, st[t->state],
+                    t->ticks, t->name);
+        else
+            kprintf("%4u    -  %-8s %6lu  %s (kernel)\n", t->tid, st[t->state],
+                    t->ticks, t->name);
+    }
+}
+
 static void run_command(const char *cmd)
 {
     klog("shell", "command: '%s'", cmd);
@@ -102,7 +133,7 @@ static void run_command(const char *cmd)
         return;
     } else if (!strcmp(cmd, "help")) {
         kprintf("commands: help, mem, uptime, irq, acpi, cpus, lspci, lsusb,\n"
-                "          mouse, lsblk,\n"
+                "          mouse, lsblk, ps, apps, run <name>, kill <pid>,\n"
                 "          readsec <lba> (first disk), clear,\n"
                 "          shutdown (or exit, poweroff), reboot, crash\n");
     } else if (!strcmp(cmd, "mem")) {
@@ -174,6 +205,28 @@ static void run_command(const char *cmd)
     } else if (!strcmp(cmd, "shutdown") || !strcmp(cmd, "exit") ||
                !strcmp(cmd, "poweroff")) {
         power_shutdown();
+    } else if (!strcmp(cmd, "ps")) {
+        cmd_ps();
+    } else if (!strcmp(cmd, "apps")) {
+        for (size_t i = 0; i < program_count(); i++)
+            kprintf("%s ", program_name(i));
+        kprintf(program_count() ? "\n" : "no programs\n");
+    } else if (!strncmp_prefix(cmd, "run ")) {
+        int pid = process_spawn(cmd + 4);
+        if (pid > 0)
+            kprintf("started '%s' as pid %d\n", cmd + 4, pid);
+        else if (pid == -2)
+            kprintf("run: no program '%s' (see 'apps')\n", cmd + 4);
+        else
+            kprintf("run: cannot start '%s' (error %d)\n", cmd + 4, pid);
+    } else if (!strncmp_prefix(cmd, "kill ")) {
+        uint64_t pid;
+        if (!parse_uint(cmd + 5, &pid))
+            kprintf("usage: kill <pid>\n");
+        else if (process_kill((uint32_t)pid) == 0)
+            kprintf("killed pid %lu\n", pid);
+        else
+            kprintf("kill: no process %lu\n", pid);
     } else if (!strcmp(cmd, "crash")) {
         panic("crash requested from the shell");
     } else if (!strcmp(cmd, "reboot")) {

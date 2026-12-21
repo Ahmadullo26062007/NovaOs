@@ -1,0 +1,40 @@
+/* NovaOS SDK — system call wrappers and formatted output. */
+#include <stdarg.h>
+#include <nova.h>
+#include <nova/format.h>      /* shared with the kernel: kernel/lib/format.c */
+
+void exit(int code)
+{
+    nova_syscall(SYS_EXIT, code, 0, 0);
+    for (;;)
+        ;
+}
+
+long write(int fd, const void *buf, size_t len)
+{
+    return nova_syscall(SYS_WRITE, fd, (long)buf, (long)len);
+}
+
+int getpid(void) { return (int)nova_syscall(SYS_GETPID, 0, 0, 0); }
+void yield(void) { nova_syscall(SYS_YIELD, 0, 0, 0); }
+void sleep_ms(uint64_t ms) { nova_syscall(SYS_SLEEP, (long)ms, 0, 0); }
+uint64_t uptime_ms(void) { return (uint64_t)nova_syscall(SYS_UPTIME, 0, 0, 0); }
+
+int printf(const char *fmt, ...)
+{
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1;
+    write(1, buf, len);
+    return n;
+}
+
+int puts(const char *s)
+{
+    write(1, s, strlen(s));
+    write(1, "\n", 1);
+    return 0;
+}

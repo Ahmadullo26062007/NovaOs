@@ -41,6 +41,11 @@ void sched_init(void);
 bool sched_running(void);
 
 struct thread *thread_create(const char *name, void (*fn)(void *), void *arg);
+/* Same, for the thread of a user process (proc is set before it can run). */
+struct thread *thread_create_for(const char *name, void (*fn)(void *), void *arg,
+                                 struct process *proc);
+/* Terminates a thread that is not currently running. */
+bool thread_kill(struct thread *t, int code);
 struct thread *sched_current(void);
 void sched_yield(void);
 void sched_sleep_ms(uint64_t ms);
@@ -58,5 +63,7 @@ uint64_t sched_switch_count(void);
 /* Architecture hook: called with the next thread before switching to it
  * (address space, kernel stack for ring 3 entry). */
 void arch_thread_switch(struct thread *next);
+/* Process hook: frees a dead process' resources (after the switch). */
+void process_reap(struct process *p);
 
 #endif

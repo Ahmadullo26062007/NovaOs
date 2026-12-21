@@ -34,5 +34,7 @@ void gdt_load_cpu(struct gdt_cpu *g);
 
 /* Stack used when entering ring 0 from ring 3 (Phase 5), current CPU. */
 void tss_set_kernel_stack(struct gdt_cpu *g, uint64_t rsp0);
+/* Same for the BSP (the only CPU running user code in Phase 5). */
+void tss_set_rsp0(uint64_t rsp0);
 
 #endif

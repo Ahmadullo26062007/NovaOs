@@ -48,6 +48,14 @@ struct boot_cpu {
     void    *handle;        /* bootloader-private (Limine MP info) */
 };
 
+#define BOOT_MAX_MODULES 32
+
+struct boot_module {
+    char        name[32];   /* file name without directory and ".elf" */
+    const void *data;       /* HHDM address, read-only */
+    size_t      size;
+};
+
 struct boot_info {
     const char *bootloader_name;     /* may be NULL */
     const char *bootloader_version;  /* may be NULL */
@@ -66,6 +74,9 @@ struct boot_info {
     uint32_t    bsp_lapic_id;
     uint32_t    cpu_count;            /* 0 = bootloader gave no CPU list */
     struct boot_cpu cpus[BOOT_MAX_CPUS];
+
+    size_t      module_count;
+    struct boot_module modules[BOOT_MAX_MODULES];
 
     size_t      mem_region_count;
     struct boot_mem_region mem_regions[BOOT_MAX_MEM_REGIONS];

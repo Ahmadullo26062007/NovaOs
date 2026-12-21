@@ -5,6 +5,7 @@
 #include <nova/gfx.h>
 #include <nova/heap.h>
 #include <nova/sched.h>
+#include <nova/process.h>
 #include <nova/timer.h>
 #include <nova/kprintf.h>
 #include <nova/panic.h>
@@ -195,10 +196,10 @@ static void st_spin_main(void *arg)
         st_spin++;
 }
 
-static int st_exit_main(void *arg)
+static void st_exit_main(void *arg)
 {
     (void)arg;
-    return 42;
+    thread_exit(42);
 }
 
 bool selftest_sched(void)
@@ -222,11 +223,58 @@ bool selftest_sched(void)
         struct thread *t = sched_thread_at(i);
         CHECK(strcmp(t->name, "test-coop") && strcmp(t->name, "test-spin"));
     }
-    CHECK(thread_create("test-exit", (void (*)(void *))st_exit_main, NULL));
+    CHECK(thread_create("test-exit", st_exit_main, NULL));
     sched_sleep_ms(5);
     klog("test", "sched: preemption + yield + sleep + exit OK "
          "(coop %lu, spin %lu, %lu switches)", coop, spin, sched_switch_count() - sw0);
     return true;
+}
+
+static bool wait_no_processes(uint64_t timeout_ms)
+{
+    uint64_t until = timer_uptime_ms() + timeout_ms;
+    while (process_at(0)) {
+        if (timer_uptime_ms() > until)
+            return false;
+        sched_sleep_ms(5);
+    }
+    sched_sleep_ms(5);          /* let the scheduler free the zombies */
+    return true;
+}
+
+/* Processes must give back every page: address space, page tables, kernel
+ * stack and bookkeeping — after a normal exit and after a kill. */
+int selftest_processes(void)
+{
+    bool have = false;
+    for (size_t i = 0; i < program_count(); i++)
+        if (!strcmp(program_name(i), "hello"))
+            have = true;
+    if (!have)
+        return 0;
+
+    CHECK(process_spawn("hello") > 0);             /* warm-up (heap growth) */
+    CHECK(wait_no_processes(2000));
+    size_t free0 = pmm_free_count();
+    struct heap_stats h0, h1;
+    heap_get_stats(&h0);
+
+    for (int i = 0; i < 3; i++) {
+        CHECK(process_spawn("hello") > 0);
+        CHECK(wait_no_processes(2000));
+    }
+    int pid = process_spawn("spin");
+    CHECK(pid > 0);
+    sched_sleep_ms(30);
+    CHECK(process_kill((uint32_t)pid) == 0);
+    CHECK(wait_no_processes(500));
+    CHECK(process_spawn("nosuchprogram") == -2);
+
+    heap_get_stats(&h1);
+    CHECK(pmm_free_count() == free0);
+    CHECK(h1.used_bytes == h0.used_bytes);
+    klog("test", "processes: spawn/exit/kill leak-free (%zu frames free)", free0);
+    return 1;
 }
 
 /* Disk test: runs only on the special image made by tools/test-disk.py

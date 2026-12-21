@@ -18,7 +18,7 @@ static struct thread *idle;
 static struct thread *ready_head, *ready_tail;
 static struct thread *sleepers;
 static struct thread *all_threads;
-static struct thread *zombie;          /* dead thread to free after a switch */
+static struct thread *zombies;         /* dead threads, freed after a switch */
 static volatile bool need_resched;
 static uint32_t slice_left;
 static uint32_t next_tid;
@@ -66,16 +66,30 @@ static void all_remove(struct thread *t)
 
 /* ------------------------------------------------------------ switching */
 
+__attribute__((weak)) void process_reap(struct process *p)
+{
+    (void)p;
+}
+
+/* Runs on a different stack than any of the zombies. */
 static void free_zombie(void)
 {
-    struct thread *z = zombie;
-    if (!z)
-        return;
-    zombie = NULL;
-    all_remove(z);
-    kfree(z->kstack);
-    if (z != &boot_thread)
-        kfree(z);
+    while (zombies) {
+        struct thread *z = zombies;
+        zombies = z->next;
+        all_remove(z);
+        if (z->proc)
+            process_reap(z->proc);       /* address space, process slot */
+        kfree(z->kstack);
+        if (z != &boot_thread)
+            kfree(z);
+    }
+}
+
+static void add_zombie(struct thread *t)
+{
+    t->next = zombies;
+    zombies = t;
 }
 
 /* Must be called with interrupts disabled. */
@@ -96,7 +110,9 @@ static void schedule(void)
         return;
     }
     if (prev->state == T_DEAD)
-        zombie = prev;
+        add_zombie(prev);
+    else if (prev == idle)
+        prev->state = T_READY;           /* idle is never queued, just parked */
     next->state = T_RUNNING;
     current = next;
     switches++;
@@ -162,6 +178,12 @@ uint64_t sched_switch_count(void) { return switches; }
 
 struct thread *thread_create(const char *name, void (*fn)(void *), void *arg)
 {
+    return thread_create_for(name, fn, arg, NULL);
+}
+
+struct thread *thread_create_for(const char *name, void (*fn)(void *), void *arg,
+                                 struct process *proc)
+{
     struct thread *t = kcalloc(1, sizeof(*t));
     void *stack = kmalloc(KSTACK_SIZE);
     if (!t || !stack) {
@@ -184,6 +206,7 @@ struct thread *thread_create(const char *name, void (*fn)(void *), void *arg)
     *--sp = 0;                                /* r15 */
     t->rsp = (uint64_t)sp;
 
+    t->proc = proc;                            /* before it can run */
     uint64_t f = irq_save();
     t->tid = next_tid++;
     t->all_next = all_threads;
@@ -260,4 +283,42 @@ struct thread *sched_thread_at(size_t index)
     while (t && index--)
         t = t->all_next;
     return t;
+}
+
+/* Removes a thread that is not running from wherever it waits and frees it
+ * at the next switch. Single-CPU scheduling: the target cannot be running
+ * unless it is the caller. */
+bool thread_kill(struct thread *t, int code)
+{
+    if (t == current) {
+        thread_exit(code);
+    }
+    uint64_t f = irq_save();
+    bool found = false;
+    struct thread **pp;
+    if (t->state == T_READY) {
+        for (pp = &ready_head; *pp; pp = &(*pp)->next)
+            if (*pp == t) {
+                *pp = t->next;
+                found = true;
+                break;
+            }
+        ready_tail = NULL;
+        for (struct thread *r = ready_head; r; r = r->next)
+            ready_tail = r;
+    } else if (t->state == T_SLEEPING) {
+        for (pp = &sleepers; *pp; pp = &(*pp)->next)
+            if (*pp == t) {
+                *pp = t->next;
+                found = true;
+                break;
+            }
+    }
+    if (found) {
+        t->exit_code = code;
+        t->state = T_DEAD;
+        add_zombie(t);
+    }
+    irq_restore(f);
+    return found;
 }
