@@ -21,6 +21,7 @@
 #include <nova/pmm.h>
 #include <nova/power.h>
 #include <nova/selftest.h>
+#include <nova/smp.h>
 #include <nova/string.h>
 #include <nova/timer.h>
 #include <nova/version.h>
@@ -145,7 +146,7 @@ static void run_command(const char *cmd)
     if (cmd[0] == '\0') {
         return;
     } else if (!strcmp(cmd, "help")) {
-        kprintf("commands: help, mem, uptime, irq, acpi, lspci, lsblk,\n"
+        kprintf("commands: help, mem, uptime, irq, acpi, cpus, lspci, lsblk,\n"
                 "          readsec <lba> (first disk), clear,\n"
                 "          shutdown (or exit, poweroff), reboot\n");
     } else if (!strcmp(cmd, "mem")) {
@@ -188,6 +189,13 @@ static void run_command(const char *cmd)
             kprintf("%02x:%02x.%u %04x:%04x %s\n", d->bus, d->dev, d->func,
                     d->vendor_id, d->device_id,
                     pci_class_name(d->class_code, d->subclass, d->prog_if));
+        }
+    } else if (!strcmp(cmd, "cpus")) {
+        for (uint32_t i = 0; i < smp_cpu_count(); i++) {
+            struct cpu *c = smp_cpu(i);
+            kprintf("CPU %u: APIC id %u, %s, %lu local ticks%s\n", c->index,
+                    c->lapic_id, c->online ? "online" : "OFFLINE",
+                    c->local_ticks, i == 0 ? " (BSP)" : "");
         }
     } else if (!strcmp(cmd, "lsblk")) {
         if (!blockdev_count())
@@ -282,6 +290,24 @@ static void check_timer(void)
         panic("timer rate is wrong: %lu ticks in 50 ms, expected ~%lu", got, expect);
 }
 
+/* Every online CPU's own LAPIC timer must be ticking. */
+static void check_cpu_timers(void)
+{
+    if (smp_online_count() <= 1 || strcmp(timer_source(), "LAPIC timer"))
+        return;
+    uint64_t before[SMP_MAX_CPUS];
+    for (uint32_t i = 0; i < smp_cpu_count(); i++)
+        before[i] = smp_cpu(i)->local_ticks;
+    timer_sleep_ms(100);
+    for (uint32_t i = 0; i < smp_cpu_count(); i++) {
+        struct cpu *c = smp_cpu(i);
+        uint64_t d = c->local_ticks - before[i];
+        klog("smp", "CPU %u: %lu local timer ticks in 100 ms", i, d);
+        if (c->online && d < 50)
+            panic("CPU %u timer is not running (%lu ticks in 100 ms)", i, d);
+    }
+}
+
 /* ---------------------------------------------------------------- kmain */
 
 void kmain(const struct boot_info *info)
@@ -319,6 +345,7 @@ void kmain(const struct boot_info *info)
     show_header();
     status_ok("Framebuffer %lux%lu, %u bpp", fb->width, fb->height, fb->bpp);
 
+    smp_init_bsp(info);
     gdt_init();
     status_ok("GDT + TSS loaded (IST stacks for #DF, NMI, #MC)");
 
@@ -357,6 +384,10 @@ void kmain(const struct boot_info *info)
     status_ok("Interrupts: %s; timer: %s at %u Hz",
               arch_irq_uses_ioapic() ? "I/O APIC" : "8259 PIC",
               timer_source(), timer_frequency());
+
+    uint32_t up = smp_start_aps(info);
+    check_cpu_timers();
+    status_ok("SMP: %u of %u CPU(s) online", up, smp_cpu_count());
 
     pci_init();
     {

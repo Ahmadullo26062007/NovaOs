@@ -27,6 +27,8 @@
 #define VMM_UC     (1u << 4)   /* strong uncached (MMIO registers) */
 
 void vmm_init(const struct boot_info *info);
+/* Switches an application processor to the kernel page tables + PAT. */
+void vmm_init_cpu(void);
 
 /* Maps one 4 KiB page. Allocates page tables as needed.
  * Returns false if a page table could not be allocated. */

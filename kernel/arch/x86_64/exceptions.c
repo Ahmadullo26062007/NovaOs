@@ -49,6 +49,12 @@ static void describe_page_fault(char *buf, size_t size, uint64_t err)
 
 void exception_handle(struct interrupt_frame *f)
 {
+    if (f->vector == 2 && panic_active()) {
+        /* Another CPU panicked and broadcast an NMI: stop here, silently —
+         * the panicking CPU owns the output. */
+        panic_cpu_stopped();
+        cpu_halt_forever();
+    }
     if (f->vector == 3) {
         klog("int", "breakpoint (#BP) at rip=%p — continuing", (void *)f->rip);
         return;

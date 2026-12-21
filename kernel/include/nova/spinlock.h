@@ -1,0 +1,48 @@
+/* NovaOS — spinlocks for SMP.
+ *
+ * Use the _irqsave variants for data also touched from interrupt handlers
+ * (otherwise an IRQ on the same CPU could deadlock on a lock it holds).
+ */
+#ifndef NOVA_SPINLOCK_H
+#define NOVA_SPINLOCK_H
+
+#include <stdint.h>
+#include <arch/x86_64/cpu.h>
+
+typedef struct {
+    volatile uint32_t locked;
+} spinlock_t;
+
+#define SPINLOCK_INIT { 0 }
+
+static inline void spin_lock(spinlock_t *l)
+{
+    while (__atomic_exchange_n(&l->locked, 1, __ATOMIC_ACQUIRE))
+        while (__atomic_load_n(&l->locked, __ATOMIC_RELAXED))
+            cpu_pause();
+}
+
+static inline int spin_trylock(spinlock_t *l)
+{
+    return !__atomic_exchange_n(&l->locked, 1, __ATOMIC_ACQUIRE);
+}
+
+static inline void spin_unlock(spinlock_t *l)
+{
+    __atomic_store_n(&l->locked, 0, __ATOMIC_RELEASE);
+}
+
+static inline uint64_t spin_lock_irqsave(spinlock_t *l)
+{
+    uint64_t flags = irq_save();
+    spin_lock(l);
+    return flags;
+}
+
+static inline void spin_unlock_irqrestore(spinlock_t *l, uint64_t flags)
+{
+    spin_unlock(l);
+    irq_restore(flags);
+}
+
+#endif

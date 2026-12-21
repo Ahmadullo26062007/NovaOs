@@ -1,4 +1,4 @@
-/* NovaOS — Global Descriptor Table and Task State Segment.
+/* NovaOS — Global Descriptor Table and Task State Segment (per CPU).
  *
  * Layout (selector: descriptor):
  *   0x00 null
@@ -23,8 +23,16 @@
 #define IST_NMI            2
 #define IST_MACHINE_CHECK  3
 
+struct gdt_cpu;   /* GDT + TSS + IST stacks of one CPU (opaque) */
+
+/* BSP: uses statically allocated tables. */
 void gdt_init(void);
-/* Stack used when entering ring 0 from ring 3 (Phase 5). */
-void tss_set_kernel_stack(uint64_t rsp0);
+/* APs: allocates (from the heap) the tables for another CPU. */
+struct gdt_cpu *gdt_alloc_cpu(void);
+/* Loads the given tables on the calling CPU. */
+void gdt_load_cpu(struct gdt_cpu *g);
+
+/* Stack used when entering ring 0 from ring 3 (Phase 5), current CPU. */
+void tss_set_kernel_stack(struct gdt_cpu *g, uint64_t rsp0);
 
 #endif

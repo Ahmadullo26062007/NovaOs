@@ -109,7 +109,8 @@ DEPS := $(OBJS:.o=.d)
 QEMU_ACCEL := $(shell [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "-accel kvm -cpu host" || echo "-accel tcg -cpu max")
 # No -no-shutdown here: QEMU must exit when NovaOS powers off ("exit" in the
 # shell). Reboots really reboot. (The headless tests use their own flags.)
-QEMU_FLAGS := -M q35 -m 512M $(QEMU_ACCEL)
+QEMU_SMP   ?= 4
+QEMU_FLAGS := -M q35 -m 512M -smp $(QEMU_SMP) $(QEMU_ACCEL)
 OVMF_CODE  ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS  ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 
@@ -217,6 +218,12 @@ test: $(ISO)
 	QEMU_EXTRA="-drive id=td,file=$(BUILD_DIR)/test-disk-ro.img,format=raw,if=none -device ide-hd,drive=td,bus=ide.4,model=ACME-REAL-DISK" \
 	    tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test-disk-ro "read-only: write refused"
 	python3 tools/test-disk.py untouched $(BUILD_DIR)/test-disk-ro.img
+	@# SMP: 4 CPUs online with their own timers; a panic stops all others.
+	QEMU_EXTRA="-smp 4" KEYS="c p u s ret" KEYS_EXPECT="command: 'cpus'" \
+	    tools/qemu-test.sh uefi $(ISO) $(BUILD_DIR)/test-smp "4 of 4 CPUs online"
+	@$(MAKE) -s KTEST=panic iso >/dev/null
+	QEMU_EXTRA="-smp 4" tools/qemu-test.sh bios $(BUILD_DIR)/novaos-ktest-panic.iso \
+	    $(BUILD_DIR)/test-smp-panic "3 of 3 other CPU(s) stopped"
 	@# Fallback interrupt hardware (8259 PIC + PIT), forced by a test build.
 	@$(MAKE) -s KTEST=legacy iso >/dev/null
 	KEYS="$(TEST_KEYS)" KEYS_EXPECT="command: 'x'" \

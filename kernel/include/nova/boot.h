@@ -41,6 +41,12 @@ struct boot_mem_region {
 };
 
 #define BOOT_MAX_MEM_REGIONS 256
+#define BOOT_MAX_CPUS        64
+
+struct boot_cpu {
+    uint32_t lapic_id;
+    void    *handle;        /* bootloader-private (Limine MP info) */
+};
 
 struct boot_info {
     const char *bootloader_name;     /* may be NULL */
@@ -57,11 +63,21 @@ struct boot_info {
     const char *cmdline;             /* kernel command line, never NULL */
     void       *acpi_rsdp;           /* virtual (HHDM) address, or NULL */
 
+    uint32_t    bsp_lapic_id;
+    uint32_t    cpu_count;            /* 0 = bootloader gave no CPU list */
+    struct boot_cpu cpus[BOOT_MAX_CPUS];
+
     size_t      mem_region_count;
     struct boot_mem_region mem_regions[BOOT_MAX_MEM_REGIONS];
 };
 
 const char *boot_mem_type_name(uint32_t type);
+
+/* Releases a parked application processor: it starts running
+ * entry(arg) on its own bootloader-provided stack, interrupts off,
+ * still on the bootloader's page tables and GDT. */
+void boot_start_cpu(const struct boot_cpu *cpu, void (*entry)(uint64_t arg),
+                    uint64_t arg);
 
 /* Generic kernel entry point, called by the architecture entry code. */
 __attribute__((noreturn)) void kmain(const struct boot_info *info);

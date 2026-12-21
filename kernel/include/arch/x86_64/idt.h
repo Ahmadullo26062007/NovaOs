@@ -19,6 +19,8 @@ typedef void (*interrupt_handler_t)(struct interrupt_frame *frame);
 #define SPURIOUS_VECTOR   0xFF    /* LAPIC spurious vector (set by Limine) */
 
 void idt_init(void);
+/* Loads the (shared) IDT on the calling CPU — used by APs. */
+void idt_load(void);
 void interrupt_register(uint8_t vector, interrupt_handler_t handler);
 
 /* Defined in exceptions.c */

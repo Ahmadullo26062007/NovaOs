@@ -1,7 +1,12 @@
-/* NovaOS — GDT and TSS setup (see arch/x86_64/gdt.h for the layout). */
+/* NovaOS — per-CPU GDT and TSS (see arch/x86_64/gdt.h for the layout).
+ *
+ * Every CPU needs its own TSS (and therefore its own GDT slot for it): the
+ * TSS holds that CPU's IST stacks and, later, its ring-0 stack pointer.
+ */
 #include <stdint.h>
 #include <arch/x86_64/gdt.h>
 #include <nova/compiler.h>
+#include <nova/heap.h>
 #include <nova/kprintf.h>
 #include <nova/string.h>
 
@@ -21,20 +26,23 @@ struct NOVA_PACKED gdtr {
     uint64_t base;
 };
 
-/* 5 normal descriptors + 1 TSS descriptor (two slots). */
-static uint64_t gdt[7] __attribute__((aligned(16)));
-static struct tss tss __attribute__((aligned(16)));
-
 #define IST_STACK_SIZE 16384
-static uint8_t ist_stacks[3][IST_STACK_SIZE] __attribute__((aligned(16)));
+
+struct gdt_cpu {
+    uint64_t gdt[7] __attribute__((aligned(16)));  /* 5 + TSS (2 slots) */
+    struct tss tss __attribute__((aligned(16)));
+    uint8_t ist_stacks[3][IST_STACK_SIZE] __attribute__((aligned(16)));
+};
+
+static struct gdt_cpu bsp_tables;
 
 /* Access byte bits */
 #define A_PRESENT   (1ull << 47)
 #define A_DPL3      (3ull << 45)
-#define A_CODEDATA  (1ull << 44)   /* S bit: code/data (not system) */
+#define A_CODEDATA  (1ull << 44)
 #define A_EXEC      (1ull << 43)
-#define A_RW        (1ull << 41)   /* readable code / writable data */
-#define F_LONG      (1ull << 53)   /* L bit: 64-bit code segment */
+#define A_RW        (1ull << 41)
+#define F_LONG      (1ull << 53)
 
 #define SEG_KCODE (A_PRESENT | A_CODEDATA | A_EXEC | A_RW | F_LONG)
 #define SEG_KDATA (A_PRESENT | A_CODEDATA | A_RW)
@@ -44,7 +52,8 @@ static uint8_t ist_stacks[3][IST_STACK_SIZE] __attribute__((aligned(16)));
 extern void gdt_load(const struct gdtr *gdtr, uint16_t code, uint16_t data);
 extern void tss_load(uint16_t selector);
 
-static void set_tss_descriptor(int index, uint64_t base, uint32_t limit)
+static void set_tss_descriptor(uint64_t *gdt, int index, uint64_t base,
+                               uint32_t limit)
 {
     uint64_t low = 0;
     low |= limit & 0xFFFFull;
@@ -57,30 +66,39 @@ static void set_tss_descriptor(int index, uint64_t base, uint32_t limit)
     gdt[index + 1] = base >> 32;
 }
 
-void gdt_init(void)
+void gdt_load_cpu(struct gdt_cpu *g)
 {
-    gdt[0] = 0;
-    gdt[1] = SEG_KCODE;
-    gdt[2] = SEG_KDATA;
-    gdt[3] = SEG_UDATA;
-    gdt[4] = SEG_UCODE;
+    g->gdt[0] = 0;
+    g->gdt[1] = SEG_KCODE;
+    g->gdt[2] = SEG_KDATA;
+    g->gdt[3] = SEG_UDATA;
+    g->gdt[4] = SEG_UCODE;
 
-    memset(&tss, 0, sizeof(tss));
-    tss.iomap_base = sizeof(tss);         /* no I/O permission bitmap */
-    tss.ist[IST_DOUBLE_FAULT - 1]  = (uint64_t)&ist_stacks[0][IST_STACK_SIZE];
-    tss.ist[IST_NMI - 1]           = (uint64_t)&ist_stacks[1][IST_STACK_SIZE];
-    tss.ist[IST_MACHINE_CHECK - 1] = (uint64_t)&ist_stacks[2][IST_STACK_SIZE];
-    set_tss_descriptor(5, (uint64_t)&tss, sizeof(tss) - 1);
+    memset(&g->tss, 0, sizeof(g->tss));
+    g->tss.iomap_base = sizeof(g->tss);   /* no I/O permission bitmap */
+    for (int i = 0; i < 3; i++)
+        g->tss.ist[i] = (uint64_t)&g->ist_stacks[i][IST_STACK_SIZE];
+    set_tss_descriptor(g->gdt, 5, (uint64_t)&g->tss, sizeof(g->tss) - 1);
 
-    struct gdtr gdtr = { .limit = sizeof(gdt) - 1, .base = (uint64_t)gdt };
+    struct gdtr gdtr = { .limit = sizeof(g->gdt) - 1, .base = (uint64_t)g->gdt };
     gdt_load(&gdtr, GDT_KERNEL_CODE, GDT_KERNEL_DATA);
     tss_load(GDT_TSS);
+}
 
+void gdt_init(void)
+{
+    gdt_load_cpu(&bsp_tables);
     klog("gdt", "loaded: kcode=%#x kdata=%#x tss=%#x, IST stacks ready",
          GDT_KERNEL_CODE, GDT_KERNEL_DATA, GDT_TSS);
 }
 
-void tss_set_kernel_stack(uint64_t rsp0)
+struct gdt_cpu *gdt_alloc_cpu(void)
 {
-    tss.rsp[0] = rsp0;
+    struct gdt_cpu *g = kcalloc(1, sizeof(*g));
+    return g;
+}
+
+void tss_set_kernel_stack(struct gdt_cpu *g, uint64_t rsp0)
+{
+    g->tss.rsp[0] = rsp0;
 }

@@ -15,6 +15,7 @@
 #include <nova/kprintf.h>
 #include <nova/panic.h>
 #include <nova/pmm.h>
+#include <nova/spinlock.h>
 #include <nova/string.h>
 #include <nova/vmm.h>
 
@@ -31,6 +32,8 @@ struct block {
 };
 _Static_assert(sizeof(struct block) % HEAP_ALIGN == 0, "header alignment");
 
+
+static spinlock_t heap_lock = SPINLOCK_INIT;
 static struct block *head, *tail;
 static uint64_t heap_end = VMM_HEAP_BASE;   /* end of mapped window */
 
@@ -130,7 +133,7 @@ void *kmalloc(size_t size)
         return NULL;
     size = ALIGN_UP(size, HEAP_ALIGN);
 
-    uint64_t flags = irq_save();
+    uint64_t flags = spin_lock_irqsave(&heap_lock);
     struct block *b = head;
     for (; b; b = b->next)
         if (b->magic == MAGIC_FREE && b->size >= size)
@@ -138,12 +141,12 @@ void *kmalloc(size_t size)
     if (!b)
         b = grow(size);
     if (!b || b->size < size) {
-        irq_restore(flags);
+        spin_unlock_irqrestore(&heap_lock, flags);
         return NULL;
     }
     split(b, size);
     b->magic = MAGIC_USED;
-    irq_restore(flags);
+    spin_unlock_irqrestore(&heap_lock, flags);
     return payload(b);
 }
 
@@ -165,7 +168,7 @@ void kfree(void *ptr)
         ((uint64_t)ptr & (HEAP_ALIGN - 1)))
         panic("kfree: %p is not a heap pointer", ptr);
 
-    uint64_t flags = irq_save();
+    uint64_t flags = spin_lock_irqsave(&heap_lock);
     struct block *b = header(ptr);
     if (b->magic == MAGIC_FREE)
         panic("kfree: double free of %p", ptr);
@@ -176,7 +179,7 @@ void kfree(void *ptr)
     merge_next(b);
     if (b->prev && b->prev->magic == MAGIC_FREE)
         merge_next(b->prev);
-    irq_restore(flags);
+    spin_unlock_irqrestore(&heap_lock, flags);
 }
 
 void *krealloc(void *ptr, size_t size)
@@ -203,7 +206,7 @@ void *krealloc(void *ptr, size_t size)
 
 void heap_get_stats(struct heap_stats *out)
 {
-    uint64_t flags = irq_save();
+    uint64_t flags = spin_lock_irqsave(&heap_lock);
     memset(out, 0, sizeof(*out));
     out->mapped_bytes = heap_end - VMM_HEAP_BASE;
     for (struct block *b = head; b; b = b->next) {
@@ -215,5 +218,5 @@ void heap_get_stats(struct heap_stats *out)
             out->used_bytes += b->size;
         }
     }
-    irq_restore(flags);
+    spin_unlock_irqrestore(&heap_lock, flags);
 }

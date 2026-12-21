@@ -12,20 +12,41 @@
 #include <nova/kprintf.h>
 #include <nova/panic.h>
 #include <nova/serial.h>
+#include <nova/smp.h>
 
 #define PANIC_BG 0x5a0f1au
 #define PANIC_FG 0xffffffu
 
 static volatile int panic_in_progress;
 
+static volatile uint32_t cpus_stopped;
+
+void panic_cpu_stopped(void)
+{
+    __atomic_add_fetch(&cpus_stopped, 1, __ATOMIC_ACQ_REL);
+}
+
+bool panic_active(void)
+{
+    return __atomic_load_n(&panic_in_progress, __ATOMIC_ACQUIRE);
+}
+
 void panic_at(const char *file, int line, const char *fmt, ...)
 {
     cpu_cli();
 
-    /* A panic inside the panic handler: just stop. */
-    if (panic_in_progress)
+    /* Only the first CPU reports; a second panic (same or other CPU) stops. */
+    if (__atomic_exchange_n(&panic_in_progress, 1, __ATOMIC_ACQ_REL))
         cpu_halt_forever();
-    panic_in_progress = 1;
+
+    /* Stop the other CPUs (they halt silently in their NMI handler), wait
+     * briefly for them, then never wait for a lock they might hold. */
+    smp_halt_others();
+    uint32_t others = smp_online_count() - 1;
+    for (int i = 0; i < 1000000 &&
+                    __atomic_load_n(&cpus_stopped, __ATOMIC_ACQUIRE) < others; i++)
+        cpu_pause();
+    kprintf_enter_panic_mode();
 
     char msg[1536];
     va_list ap;
@@ -35,7 +56,9 @@ void panic_at(const char *file, int line, const char *fmt, ...)
 
     serial_write("\n*** KERNEL PANIC ***\n");
     klog("panic", "%s", msg);
-    klog("panic", "at %s:%d", file, line);
+    klog("panic", "at %s:%d (CPU %u)", file, line, smp_current()->index);
+    if (others)
+        klog("panic", "%u of %u other CPU(s) stopped", cpus_stopped, others);
     serial_write("System halted.\n");
 
     if (console_ready()) {

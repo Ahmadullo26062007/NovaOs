@@ -41,6 +41,12 @@ static void set_gate(uint8_t vector, uint64_t handler, uint8_t ist)
     };
 }
 
+void idt_load(void)
+{
+    struct idtr idtr = { .limit = sizeof(idt) - 1, .base = (uint64_t)idt };
+    __asm__ volatile("lidt %0" : : "m"(idtr) : "memory");
+}
+
 void idt_init(void)
 {
     for (int v = 0; v < 256; v++)
@@ -51,8 +57,7 @@ void idt_init(void)
     set_gate(8, isr_stub_table[8], IST_DOUBLE_FAULT);
     set_gate(18, isr_stub_table[18], IST_MACHINE_CHECK);
 
-    struct idtr idtr = { .limit = sizeof(idt) - 1, .base = (uint64_t)idt };
-    __asm__ volatile("lidt %0" : : "m"(idtr) : "memory");
+    idt_load();
 
     klog("idt", "loaded: 256 vectors (IST: NMI=%d, #DF=%d, #MC=%d)",
          IST_NMI, IST_DOUBLE_FAULT, IST_MACHINE_CHECK);

@@ -11,6 +11,7 @@
 #include <nova/kprintf.h>
 #include <nova/panic.h>
 #include <nova/pmm.h>
+#include <nova/spinlock.h>
 #include <nova/string.h>
 #include <nova/vmm.h>
 
@@ -35,6 +36,8 @@
 extern char __kernel_start[], __text_start[], __rodata_start[],
             __data_start[], __kernel_end[];
 
+
+static spinlock_t vmm_lock = SPINLOCK_INIT;
 static uint64_t *pml4;            /* virtual (HHDM) pointer */
 static uint64_t pml4_phys;
 static bool nx_enabled;
@@ -208,18 +211,26 @@ void vmm_init(const struct boot_info *info)
          (void *)__data_start, (void *)__data_start, (void *)__kernel_end);
 }
 
+void vmm_init_cpu(void)
+{
+    /* Every CPU needs the same PAT layout, or WC/UC mappings break. */
+    wrmsr(MSR_PAT, PAT_VALUE);
+    __asm__ volatile("wbinvd" ::: "memory");
+    write_cr3(pml4_phys);
+}
+
 bool vmm_map_page(uint64_t virt, uint64_t phys, uint32_t flags)
 {
-    uint64_t f = irq_save();
+    uint64_t f = spin_lock_irqsave(&vmm_lock);
     bool ok = map_4k(ALIGN_DOWN(virt, PAGE_SIZE), phys, flags);
     invlpg(virt);
-    irq_restore(f);
+    spin_unlock_irqrestore(&vmm_lock, f);
     return ok;
 }
 
 uint64_t vmm_unmap_page(uint64_t virt)
 {
-    uint64_t f = irq_save();
+    uint64_t f = spin_lock_irqsave(&vmm_lock);
     uint64_t *pte = walk(virt, 0, false, false);
     uint64_t phys = 0;
     if (pte && (*pte & PTE_P)) {
@@ -227,7 +238,7 @@ uint64_t vmm_unmap_page(uint64_t virt)
         *pte = 0;
         invlpg(virt);
     }
-    irq_restore(f);
+    spin_unlock_irqrestore(&vmm_lock, f);
     return phys;
 }
 
@@ -248,12 +259,14 @@ void *vmm_map_mmio(uint64_t phys, size_t size)
 {
     uint64_t base = ALIGN_DOWN(phys, PAGE_SIZE);
     uint64_t end = ALIGN_UP(phys + size, PAGE_SIZE);
+    uint64_t f = spin_lock_irqsave(&vmm_lock);
     if (mmio_next + (end - base) > VMM_MMIO_BASE + VMM_MMIO_MAX)
         panic("vmm: MMIO window exhausted");
-    uint64_t virt = mmio_next;
+    uint64_t virt = mmio_next;          /* reserve the range atomically */
+    mmio_next += end - base;
+    spin_unlock_irqrestore(&vmm_lock, f);
     for (uint64_t p = base; p < end; p += PAGE_SIZE)
         if (!vmm_map_page(virt + (p - base), p, VMM_WRITE | VMM_UC))
             panic("vmm: cannot map MMIO %#lx", p);
-    mmio_next += end - base;
     return (void *)(virt + (phys - base));
 }

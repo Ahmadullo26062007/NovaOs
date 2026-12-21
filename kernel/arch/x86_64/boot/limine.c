@@ -68,6 +68,13 @@ static volatile struct limine_executable_cmdline_request cmdline_request = {
     .revision = 0,
 };
 
+NOVA_USED NOVA_SECTION(".limine_requests")
+static volatile struct limine_mp_request mp_request = {
+    .id = LIMINE_MP_REQUEST_ID,
+    .revision = 0,
+    .flags = 0,             /* keep xAPIC (MMIO) mode */
+};
+
 /* Delimit the request area so Limine only scans this region. */
 NOVA_USED NOVA_SECTION(".limine_requests_start")
 static volatile uint64_t limine_requests_start_marker[] =
@@ -157,5 +164,46 @@ NOVA_NORETURN void kernel_entry(void)
     }
     boot_info.mem_region_count = n;
 
+    struct limine_mp_response *mp = mp_request.response;
+    if (mp) {
+        boot_info.bsp_lapic_id = mp->bsp_lapic_id;
+        uint64_t count = mp->cpu_count;
+        if (count > BOOT_MAX_CPUS) {
+            klog("boot", "warning: %lu CPUs, using the first %d", count, BOOT_MAX_CPUS);
+            count = BOOT_MAX_CPUS;
+        }
+        for (uint64_t i = 0; i < count; i++) {
+            boot_info.cpus[i].lapic_id = mp->cpus[i]->lapic_id;
+            boot_info.cpus[i].handle = mp->cpus[i];
+        }
+        boot_info.cpu_count = (uint32_t)count;
+    }
+
     kmain(&boot_info);
+}
+
+/* ---- application processor start-up ---- */
+
+struct ap_start {
+    void (*entry)(uint64_t);
+    uint64_t arg;
+};
+
+static struct ap_start ap_starts[BOOT_MAX_CPUS];
+
+static void limine_ap_trampoline(struct limine_mp_info *info)
+{
+    struct ap_start *s = (struct ap_start *)info->extra_argument;
+    s->entry(s->arg);
+    cpu_halt_forever();
+}
+
+void boot_start_cpu(const struct boot_cpu *cpu, void (*entry)(uint64_t), uint64_t arg)
+{
+    struct limine_mp_info *info = cpu->handle;
+    size_t slot = (size_t)(cpu - boot_info.cpus);
+    ap_starts[slot] = (struct ap_start){ .entry = entry, .arg = arg };
+    info->extra_argument = (uint64_t)&ap_starts[slot];
+    /* Publish the entry point last, with release semantics (protocol). */
+    __atomic_store_n(&info->goto_address, limine_ap_trampoline, __ATOMIC_SEQ_CST);
 }

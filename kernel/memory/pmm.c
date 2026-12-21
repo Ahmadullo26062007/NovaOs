@@ -12,9 +12,12 @@
 #include <nova/kprintf.h>
 #include <nova/panic.h>
 #include <nova/pmm.h>
+#include <nova/spinlock.h>
 #include <nova/string.h>
 #include <arch/x86_64/cpu.h>
 
+
+static spinlock_t pmm_lock = SPINLOCK_INIT;
 static uint64_t hhdm;
 static uint8_t *bitmap;
 static size_t bitmap_pages;       /* number of frames the bitmap covers */
@@ -100,7 +103,7 @@ uint64_t pmm_alloc_pages(size_t count)
 {
     if (count == 0)
         return 0;
-    uint64_t flags = irq_save();
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
 
     for (size_t pass = 0; pass < 2; pass++) {
         size_t start = pass == 0 ? next_hint : 1;
@@ -120,12 +123,12 @@ uint64_t pmm_alloc_pages(size_t count)
                     set_bit(j);
                 free_pages -= count;
                 next_hint = i + 1;
-                irq_restore(flags);
+                spin_unlock_irqrestore(&pmm_lock, flags);
                 return (uint64_t)first * PAGE_SIZE;
             }
         }
     }
-    irq_restore(flags);
+    spin_unlock_irqrestore(&pmm_lock, flags);
     return 0;
 }
 
@@ -146,7 +149,7 @@ void pmm_free_pages(uint64_t phys, size_t count)
 {
     if (phys % PAGE_SIZE)
         panic("pmm_free: unaligned address %#lx", phys);
-    uint64_t flags = irq_save();
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
     for (size_t k = 0; k < count; k++) {
         size_t i = phys / PAGE_SIZE + k;
         if (i == 0 || i >= bitmap_pages)
@@ -159,7 +162,7 @@ void pmm_free_pages(uint64_t phys, size_t count)
         if (i < next_hint)
             next_hint = i;
     }
-    irq_restore(flags);
+    spin_unlock_irqrestore(&pmm_lock, flags);
 }
 
 void pmm_free_page(uint64_t phys)

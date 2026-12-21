@@ -16,4 +16,7 @@ int vkprintf(const char *fmt, va_list ap);
 
 int klog(const char *tag, const char *fmt, ...) NOVA_PRINTF(2, 3);
 
+/* Output stops taking the lock (used once by panic). */
+void kprintf_enter_panic_mode(void);
+
 #endif

@@ -9,7 +9,7 @@
 | 3.2 I/O APIC + LAPIC timer (PIC/PIT fallback bilan) | ✅ |
 | 3.3 PCI enumeration (ECAM / port I/O), BAR'lar, MSI | ✅ |
 | 3.4 Disk: AHCI (SATA) o'qish/yozish, block device qatlami | ✅ (NVMe — keyinroq) |
-| 3.5 SMP: qolgan yadrolarni ishga tushirish | rejada |
+| 3.5 SMP: AP'lar, per-CPU GDT/TSS va timer, spinlock'lar, panic NMI | ✅ |
 | 3.6 USB: xHCI + HID klaviatura/sichqoncha | rejada |
 
 ## ACPI — `kernel/acpi/acpi.c`
@@ -116,6 +116,27 @@ qo'shni sektorlar o'zgarmaganini tekshiradi. Ikkinchi testda disk modeli
 `ACME-REAL-DISK` — yozish rad etilishi va image o'zgarmasligi
 (`test-disk.py untouched`) tekshiriladi.
 
+## SMP (3.5) — `kernel/arch/x86_64/smp.c`
+
+- Limine MP so'rovi AP'larni long mode'da "park" qiladi. BSP har bir AP uchun
+  `struct cpu` va GDT/TSS/IST steklarini (heap'dan) tayyorlaydi, so'ng
+  `goto_address` ga atomik yozish bilan uni `ap_main()` ga yuboradi.
+- `ap_main`: avval `vmm_init_cpu()` (PAT + bizning CR3 — undan oldin heap
+  manzillari AP uchun ko'rinmaydi), keyin o'z GDT/TSS, umumiy IDT, LAPIC
+  (TPR, SVR, LINT0 mask), BSP kalibrlagan qiymat bilan periodik LAPIC timer,
+  `online`, va `sti; hlt` idle sikli (scheduler — Phase 5).
+- Har bir CPU o'z `local_ticks` ini sanaydi; global vaqtni faqat BSP yuritadi.
+  Boot'da har bir yadroning timeri 100 ms ichida ≥ 50 tick berishi tekshiriladi.
+- **Spinlock'lar** (`nova/spinlock.h`): PMM, heap, VMM (MMIO oynasi ham) va
+  barcha log chiqishi (`kprintf`/`klog`) endi SMP-xavfsiz. Lock tartibi:
+  heap → vmm → pmm.
+- **Panic**: birinchi CPU atomik bayroqni oladi, qolganlariga NMI IPI
+  ("all excluding self") yuboradi. Ular NMI handlerida jim to'xtaydi va
+  hisoblagichni oshiradi; panic qilgan CPU ularni kutadi, keyin lock'siz
+  rejimda yozadi ("3 of 3 other CPU(s) stopped"). Birinchi variantda AP'lar
+  o'zlari yozardi — chiqish aralashib ketdi, shuning uchun o'zgartirildi.
+- Shell: `cpus`. `make run` endi standart `-smp 4` (`QEMU_SMP=N` bilan o'zgartiriladi).
+
 ## Kernel command line
 
 `limine.conf` da ikkinchi menyu yozuvi: **NovaOS (legacy PIC + PIT)** —
@@ -140,9 +161,10 @@ o'z flaglarini ishlatadi (`EXPECT_EXIT=1` rejimida QEMU o'zi yopilishi kerak).
 
 ## Testlar
 
-`make test` (9 ta yuklash): BIOS, UEFI + klaviatura, exit, reboot,
+`make test` (11 ta yuklash): BIOS, UEFI + klaviatura, exit, reboot,
 PCI (bridge + xHCI), PCI legacy (i440fx), AHCI read/write (+ host
-tekshiruvi), read-only disk himoyasi, legacy PIC/PIT + klaviatura. `NO_KVM=1 tools/qemu-test.sh ...` — KVM'siz
+tekshiruvi), read-only disk himoyasi, SMP 4 CPU + `cpus`, SMP panic,
+legacy PIC/PIT + klaviatura. Tugmalar shell tayyor bo'lgach yuboriladi. `NO_KVM=1 tools/qemu-test.sh ...` — KVM'siz
 (TCG) sinash.
 
 3.1 dan beri `make test` qo'shimcha tekshiradi: `exit` (BIOS) va `reboot` (UEFI)

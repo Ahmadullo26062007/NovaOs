@@ -23,4 +23,10 @@ void lapic_disable_virtual_wire(void);
 bool lapic_timer_start(uint32_t hz, uint32_t *actual_hz);
 uint64_t lapic_timer_ticks_per_ms(void);
 
+/* Application processors */
+void lapic_init_ap(void);
+/* Starts the AP's periodic timer with the BSP's calibration. */
+bool lapic_timer_start_ap(void);
+void lapic_send_nmi_all_but_self(void);
+
 #endif

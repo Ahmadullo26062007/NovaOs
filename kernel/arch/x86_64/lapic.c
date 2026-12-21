@@ -4,6 +4,7 @@
 #include <arch/x86_64/lapic.h>
 #include <arch/x86_64/pit.h>
 #include <nova/kprintf.h>
+#include <nova/smp.h>
 #include <nova/timer.h>
 #include <nova/vmm.h>
 
@@ -12,6 +13,8 @@
 #define LAPIC_TPR       0x080
 #define LAPIC_EOI       0x0B0
 #define LAPIC_SVR       0x0F0
+#define LAPIC_ICR_LOW   0x300
+#define LAPIC_ICR_HIGH  0x310
 #define LAPIC_LVT_TIMER 0x320
 #define LAPIC_LINT0     0x350
 #define LAPIC_LINT1     0x360
@@ -28,6 +31,7 @@
 
 static volatile uint32_t *regs;
 static uint64_t ticks_per_ms;
+static uint32_t timer_initial;     /* programmed count, shared by all CPUs */
 
 static inline uint32_t rd(uint32_t reg) { return regs[reg / 4]; }
 static inline void wr(uint32_t reg, uint32_t v) { regs[reg / 4] = v; }
@@ -69,10 +73,14 @@ void lapic_disable_virtual_wire(void)
     wr(LAPIC_LINT1, LVT_NMI);
 }
 
+/* Every CPU counts its own ticks; only the BSP drives the global clock. */
 static void lapic_timer_irq(struct interrupt_frame *f)
 {
     (void)f;
-    timer_tick();
+    struct cpu *c = smp_current();
+    c->local_ticks++;
+    if (c->index == 0)
+        timer_tick();
     lapic_eoi();
 }
 
@@ -116,9 +124,10 @@ bool lapic_timer_start(uint32_t hz, uint32_t *actual_hz)
     }
 
     interrupt_register(LAPIC_TIMER_VECTOR, lapic_timer_irq);
+    timer_initial = (uint32_t)initial;
     wr(LAPIC_TIMER_DIV, TIMER_DIV_16);
     wr(LAPIC_LVT_TIMER, LAPIC_TIMER_VECTOR | LVT_PERIODIC);
-    wr(LAPIC_TIMER_INIT, (uint32_t)initial);
+    wr(LAPIC_TIMER_INIT, timer_initial);
     irq_restore(flags);
 
     *actual_hz = (uint32_t)(ticks_per_ms * 1000 / initial);
@@ -130,4 +139,32 @@ bool lapic_timer_start(uint32_t hz, uint32_t *actual_hz)
 uint64_t lapic_timer_ticks_per_ms(void)
 {
     return ticks_per_ms;
+}
+
+void lapic_init_ap(void)
+{
+    wr(LAPIC_TPR, 0);
+    wr(LAPIC_SVR, 0x100 | SPURIOUS_VECTOR);
+    lapic_disable_virtual_wire();       /* LINT0 masked, LINT1 = NMI */
+}
+
+bool lapic_timer_start_ap(void)
+{
+    if (!timer_initial)
+        return false;                   /* BSP did not calibrate (timer=pit) */
+    wr(LAPIC_TIMER_DIV, TIMER_DIV_16);
+    wr(LAPIC_LVT_TIMER, LAPIC_TIMER_VECTOR | LVT_PERIODIC);
+    wr(LAPIC_TIMER_INIT, timer_initial);
+    return true;
+}
+
+void lapic_send_nmi_all_but_self(void)
+{
+    if (!regs)
+        return;
+    wr(LAPIC_ICR_HIGH, 0);
+    /* delivery mode NMI (100b), level assert, shorthand "all excluding self" */
+    wr(LAPIC_ICR_LOW, (4u << 8) | (1u << 14) | (3u << 18));
+    for (int i = 0; i < 100000 && (rd(LAPIC_ICR_LOW) & (1u << 12)); i++)
+        cpu_pause();
 }

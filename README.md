@@ -4,7 +4,7 @@ NovaOS — noldan yozilayotgan, x86_64 uchun mustaqil operatsion tizim.
 Kernel C va Assembly'da yozilgan, Limine bootloader orqali yuklanadi.
 Bu Linux distributivi emas: hech qanday host kutubxonasi kernelga bog'lanmaydi.
 
-**Joriy holat:** Phase 3 — Hardware (ACPI, shutdown/reboot, I/O APIC, LAPIC timer, PCI, AHCI tayyor)
+**Joriy holat:** Phase 3 — Hardware (ACPI, I/O APIC, LAPIC timer, PCI, AHCI, SMP tayyor; USB — navbatda)
 
 ## Tez boshlash
 
@@ -20,7 +20,7 @@ make test-faults          # exception/himoya testlari (7 ta alohida kernel)
 
 ### NovaOS ichida va QEMU'dan chiqish
 
-Shell buyruqlari: `help`, `mem`, `uptime`, `irq`, `acpi`, `lspci`, `lsblk`,
+Shell buyruqlari: `help`, `mem`, `uptime`, `irq`, `acpi`, `cpus`, `lspci`, `lsblk`,
 `readsec <lba>`, `clear`,
 `exit` / `shutdown` / `poweroff` (ACPI orqali o'chirish — QEMU oynasi yopiladi),
 `reboot`.
@@ -50,7 +50,8 @@ NovaOS/
 │   │   ├── exceptions.c        CPU exception -> panic + registrlar
 │   │   ├── lapic.c, ioapic.c   LAPIC (EOI, timer), I/O APIC routing
 │   │   ├── pic.c               8259 PIC (fallback)
-│   │   └── irq_arch.c          I/O APIC yoki PIC rejimini tanlash
+│   │   ├── irq_arch.c          I/O APIC yoki PIC rejimini tanlash
+│   │   └── smp.c               AP'larni ishga tushirish, per-CPU ma'lumot
 │   ├── acpi/                  RSDP/XSDT, FADT, MADT, \_S5
 │   ├── core/                  kmain, kprintf/klog, panic, power, self-testlar
 │   ├── memory/                pmm.c, vmm.c, heap.c
@@ -75,7 +76,7 @@ Batafsil: [docs/building.md](docs/building.md), [docs/phase1-boot.md](docs/phase
 
 1. **Bootable Kernel** — Limine, serial log, framebuffer matn, panic ✅
 2. **Core Kernel** — GDT, IDT, interrupts, PMM, VMM, heap, timer, klaviatura ✅
-3. Hardware — ACPI ✅, I/O APIC ✅, LAPIC timer ✅, PCI ✅, AHCI ✅, NVMe, USB, SMP (jarayonda)
+3. Hardware — ACPI ✅, I/O APIC ✅, LAPIC timer ✅, PCI ✅, AHCI ✅, SMP ✅, USB (jarayonda), NVMe
 4. Graphics — compositor, window manager, sichqoncha, desktop
 5. Userspace — syscalls, jarayonlar, scheduler, ELF loader
 6. Ilovalar va o'yinlar — SDK, audio, grafik API
