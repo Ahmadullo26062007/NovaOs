@@ -13,12 +13,26 @@
 #define SYS_YIELD    3   /* yield()                            */
 #define SYS_SLEEP    4   /* sleep_ms(ms)                       */
 #define SYS_UPTIME   5   /* uptime_ms() -> milliseconds        */
-#define SYS_COUNT    6
+#define SYS_MAP      6   /* map(bytes) -> address of zeroed RW memory   */
+#define SYS_WIN_CREATE  7   /* win_create(w, h, title) -> handle        */
+#define SYS_WIN_PRESENT 8   /* win_present(handle, pixels)              */
+#define SYS_WIN_EVENT   9   /* win_event(handle, struct nova_event *) -> 1/0 */
+#define SYS_WIN_DESTROY 10  /* win_destroy(handle)                      */
+#define SYS_COUNT    11
 
 #define E_BADF   9
+#define E_NOMEM  12
 #define E_FAULT  14
 #define E_INVAL  22
+#define E_NODEV  19
 #define E_NOSYS  38
+
+/* Window events (struct nova_event.type) */
+#define EV_KEY        1   /* data = character */
+#define EV_MOUSE_MOVE 2   /* x, y = position in the window, data = buttons */
+#define EV_MOUSE_DOWN 3
+#define EV_MOUSE_UP   4
+#define EV_CLOSE      5   /* the user closed the window */
 
 #ifndef __ASSEMBLER__
 void syscall_init(void);

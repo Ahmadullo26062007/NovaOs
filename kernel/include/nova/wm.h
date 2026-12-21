@@ -19,6 +19,10 @@
 #define WM_SHADOW     6
 #define WM_TASKBAR_H  36
 
+#define WM_MOUSE_MOVE 0
+#define WM_MOUSE_DOWN 1
+#define WM_MOUSE_UP   2
+
 struct window {
     uint32_t id;
     char title[40];
@@ -28,6 +32,8 @@ struct window {
     void (*on_key)(struct window *w, char c);
     void (*on_tick)(struct window *w);    /* about once per second */
     void (*on_close)(struct window *w);
+    /* Mouse inside the client area (x, y relative to it). */
+    void (*on_mouse)(struct window *w, int32_t x, int32_t y, uint32_t buttons, int type);
     void *data;
     struct window *next;              /* z-order, bottom to top */
     struct window *task_next;         /* taskbar order (creation order) */

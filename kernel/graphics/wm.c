@@ -20,6 +20,8 @@
 #include <nova/string.h>
 #include <nova/timer.h>
 #include <nova/usb.h>
+#include <nova/uwin.h>
+#include <nova/process.h>
 #include <nova/wm.h>
 
 /* ---- palette ---- */
@@ -54,7 +56,8 @@ static int32_t mouse_x, mouse_y;
 static bool menu_open;
 static int menu_hover = -1;
 static const char *const menu_items[] = {
-    "Terminal", "System Monitor", "About NovaOS", "Reboot", "Shut down",
+    "Terminal", "System Monitor", "Snake", "Mandelbrot", "About NovaOS",
+    "Reboot", "Shut down",
 };
 #define MENU_COUNT ((int)(sizeof(menu_items) / sizeof(menu_items[0])))
 #define MENU_ITEM_H 28
@@ -406,9 +409,11 @@ static void menu_activate(int item)
     switch (item) {
     case 0: app_terminal_open(); break;
     case 1: app_sysmon_open(); break;
-    case 2: app_about_open(); break;
-    case 3: power_reboot();
-    case 4: power_shutdown();
+    case 2: process_spawn("snake"); break;
+    case 3: process_spawn("mandel"); break;
+    case 4: app_about_open(); break;
+    case 5: power_reboot();
+    case 6: power_shutdown();
     default: break;
     }
 }
@@ -513,6 +518,18 @@ static void handle_mouse(const struct mouse_event *ev)
              dragging->frame.y);
         dragging = NULL;
     }
+
+    /* Client-area mouse events for the focused window. */
+    struct window *f = focused;
+    if (f && f->on_mouse && !dragging && !f->minimized) {
+        struct rect c = wm_content_rect(f);
+        if (rect_contains(c, mouse_x, mouse_y)) {
+            int type = (is && !was) ? WM_MOUSE_DOWN : (!is && was) ? WM_MOUSE_UP :
+                       WM_MOUSE_MOVE;
+            if (type != WM_MOUSE_MOVE || dx || dy)
+                f->on_mouse(f, mouse_x - c.x, mouse_y - c.y, ev->buttons, type);
+        }
+    }
 }
 
 /* ------------------------------------------------------------ main loop */
@@ -526,6 +543,7 @@ bool desktop_init(void)
     mouse_set_position(screen->w / 2, screen->h / 2);
     mouse_x = screen->w / 2;
     mouse_y = screen->h / 2;
+    uwin_set_desktop_running();
     klog("wm", "desktop %dx%d ready", screen->w, screen->h);
     return true;
 }
@@ -557,6 +575,7 @@ void desktop_run(void)
             compositor_damage(clock_rect());
         }
 
+        uwin_service();         /* windows of user processes */
         compositor_render();
         sched_sleep_ms(1);      /* ~1 kHz input polling; idle otherwise */
     }

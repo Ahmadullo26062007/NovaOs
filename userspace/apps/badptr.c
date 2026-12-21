@@ -10,7 +10,19 @@ int main(void)
     long d = nova_syscall(99, 0, 0, 0);                           /* bad number */
     printf("badptr: kernel ptr -> %ld, unmapped -> %ld, bad fd -> %ld, bad syscall -> %ld\n",
            a, b, c, d);
-    int ok = a == -E_FAULT && b == -E_FAULT && c == -E_BADF && d == -E_NOSYS;
+
+    /* Window / memory system calls. */
+    long e = nova_syscall(SYS_WIN_PRESENT, 999, (long)&a, 1);           /* no such window */
+    long f = nova_syscall(SYS_WIN_CREATE, 100000, 100, (long)"x");      /* too large */
+    long g = nova_syscall(SYS_WIN_CREATE, 100, 100, 0xffffffff80001000);/* kernel title */
+    long h = nova_syscall(SYS_MAP, 1l << 40, 0, 0);                      /* 1 TiB */
+    long i = nova_syscall(SYS_WIN_EVENT, 1, 0xffffffff80001000, 0);      /* kernel buffer */
+    printf("badptr: present -> %ld, huge window -> %ld, kernel title -> %ld, "
+           "huge map -> %ld, kernel event buffer -> %ld\n", e, f, g, h, i);
+
+    int ok = a == -E_FAULT && b == -E_FAULT && c == -E_BADF && d == -E_NOSYS &&
+             e == -E_BADF && (f == -E_INVAL || f == -E_NODEV) && g == -E_FAULT &&
+             h == -E_NOMEM && i == -E_FAULT;
     printf("badptr: %s\n", ok ? "all rejected correctly" : "UNEXPECTED RESULT");
     return ok ? 0 : 1;
 }

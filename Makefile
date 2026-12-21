@@ -16,6 +16,7 @@
 #                   panic, int3, divzero, pagefault, wx, nx, ud
 
 .SUFFIXES:
+.DEFAULT_GOAL := all
 SHELL := /bin/bash
 
 # ----------------------------------------------------------------- toolchain
@@ -116,7 +117,8 @@ USER_CFLAGS := $(TARGET_FLAGS) -std=gnu11 -O2 -g -pipe \
     -m64 -march=x86-64 \
     -I userspace/include -I kernel/include -MMD -MP
 USER_LIB_OBJS := $(USER_OBJ_DIR)/crt0.asm.o $(USER_OBJ_DIR)/libnova.c.o \
-                 $(USER_OBJ_DIR)/format.c.o $(USER_OBJ_DIR)/string.c.o
+                 $(USER_OBJ_DIR)/gfx.c.o $(USER_OBJ_DIR)/format.c.o \
+                 $(USER_OBJ_DIR)/string.c.o $(USER_OBJ_DIR)/font_terminus16.c.o
 USER_APPS := $(sort $(basename $(notdir $(wildcard userspace/apps/*.c))))
 USER_ELFS := $(USER_APPS:%=$(BUILD_DIR)/apps/%.elf)
 USER_LDFLAGS := -m elf_x86_64 -nostdlib -static -z max-page-size=0x1000 \
@@ -128,6 +130,11 @@ $(USER_OBJ_DIR)/%.c.o: userspace/lib/%.c
 	$(Q)$(CC) $(USER_CFLAGS) -c $< -o $@
 
 $(USER_OBJ_DIR)/%.c.o: kernel/lib/%.c
+	@mkdir -p $(dir $@)
+	@echo "  CC      $< (user)"
+	$(Q)$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(USER_OBJ_DIR)/%.c.o: kernel/graphics/%.c
 	@mkdir -p $(dir $@)
 	@echo "  CC      $< (user)"
 	$(Q)$(CC) $(USER_CFLAGS) -c $< -o $@
@@ -292,6 +299,7 @@ test: $(ISO)
 	    tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test-usb-fs "full-speed device"
 	@# Userspace: programs from the shell; syscalls, isolation, preemption.
 	tools/test-user.sh $(ISO) $(BUILD_DIR)/test-user
+	tools/test-games.sh $(ISO) $(BUILD_DIR)/test-games
 	@# Desktop: drag, close, start menu, taskbar focus/minimise, typing; a
 	@# panic on top of the desktop; and text mode (gui=off).
 	tools/test-desktop.sh $(ISO) $(BUILD_DIR)/test-gui

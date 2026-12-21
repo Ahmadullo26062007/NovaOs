@@ -10,6 +10,7 @@
 #include <nova/syscall.h>
 #include <nova/timer.h>
 #include <nova/vmm.h>
+#include <nova/uwin.h>
 
 #define MSR_STAR   0xC0000081u
 #define MSR_LSTAR  0xC0000082u
@@ -102,6 +103,56 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
         break;
     case SYS_UPTIME:
         r = (int64_t)timer_uptime_ms();
+        break;
+    case SYS_MAP: {
+        uint64_t a = process_map(p, f->rdi);
+        r = a ? (int64_t)a : -E_NOMEM;
+        break;
+    }
+    case SYS_WIN_CREATE: {
+        char title[40];
+        uint64_t t = f->rdx;
+        size_t n = 0;
+        /* Copy the NUL-terminated title, validating every byte's page. */
+        while (n < sizeof(title) - 1 && vmm_space_check(p->as, t + n, 1, false)) {
+            title[n] = ((const char *)t)[n];
+            if (!title[n])
+                break;
+            n++;
+        }
+        if (n < sizeof(title) - 1 && !vmm_space_check(p->as, t + n, 1, false)) {
+            r = -E_FAULT;
+            break;
+        }
+        title[n] = '\0';
+        r = uwin_create(p, (int32_t)f->rdi, (int32_t)f->rsi, title);
+        break;
+    }
+    case SYS_WIN_PRESENT: {
+        /* Size check needs the window's dimensions: passed by the caller as
+         * (handle, pixels, w*h) and verified against the window. */
+        uint64_t bytes = f->rdx * 4;
+        if (f->rdx > (uint64_t)UWIN_MAX_W * UWIN_MAX_H ||
+            !vmm_space_check(p->as, f->rsi, bytes, false)) {
+            r = -E_FAULT;
+            break;
+        }
+        r = uwin_present(p, (uint32_t)f->rdi, (const uint32_t *)f->rsi, f->rdx);
+        break;
+    }
+    case SYS_WIN_EVENT: {
+        struct nova_event ev;
+        if (!vmm_space_check(p->as, f->rsi, sizeof(ev), true)) {
+            r = -E_FAULT;
+            break;
+        }
+        r = uwin_poll_event(p, (uint32_t)f->rdi, &ev);
+        if (r == 1)
+            *(struct nova_event *)f->rsi = ev;
+        break;
+    }
+    case SYS_WIN_DESTROY:
+        r = uwin_destroy(p, (uint32_t)f->rdi);
         break;
     default:
         r = -E_NOSYS;

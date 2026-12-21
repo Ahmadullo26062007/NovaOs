@@ -8,6 +8,7 @@
 #include <nova/sched.h>
 #include <nova/string.h>
 #include <nova/vmm.h>
+#include <nova/uwin.h>
 
 /* ---- ELF64 ---- */
 struct elf64_ehdr {
@@ -169,6 +170,7 @@ int process_spawn(const char *name)
         return r;
     }
     snprintf(p->name, sizeof(p->name), "%s", name);
+    p->map_next = USER_MAP_BASE;
 
     uint64_t f = irq_save();
     p->pid = next_pid++;
@@ -202,6 +204,7 @@ void process_exit(int code)
 /* Called by the scheduler once the process' thread is off the CPU. */
 void process_reap(struct process *p)
 {
+    uwin_process_exit(p);
     uint64_t f = irq_save();
     struct process **pp = &procs;
     while (*pp && *pp != p)
@@ -230,4 +233,24 @@ struct process *process_at(size_t index)
     while (p && index--)
         p = p->next;
     return p;
+}
+
+uint64_t process_map(struct process *p, uint64_t bytes)
+{
+    if (bytes == 0 || bytes > USER_MAP_LIMIT)
+        return 0;
+    uint64_t size = ALIGN_UP(bytes, PAGE_SIZE);
+    if (p->map_next + size > USER_MAP_BASE + USER_MAP_LIMIT)
+        return 0;
+    uint64_t base = p->map_next;
+    for (uint64_t off = 0; off < size; off += PAGE_SIZE) {
+        uint64_t frame = pmm_alloc_page_zeroed();
+        if (!frame || !vmm_space_map(p->as, base + off, frame, VMM_WRITE)) {
+            if (frame)
+                pmm_free_page(frame);
+            return 0;   /* pages mapped so far are freed with the process */
+        }
+    }
+    p->map_next = base + size;
+    return base;
 }

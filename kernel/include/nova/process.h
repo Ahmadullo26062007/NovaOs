@@ -14,6 +14,8 @@
 #define USER_STACK_TOP   ((uint64_t)0x00007FFFFFFFF000)
 #define USER_STACK_PAGES 16            /* 64 KiB */
 #define PROCESS_MAX      64
+#define USER_MAP_BASE    ((uint64_t)0x0000100000000000)
+#define USER_MAP_LIMIT   ((uint64_t)64 << 20)   /* 64 MiB per process */
 
 struct address_space;
 struct thread;
@@ -24,6 +26,7 @@ struct process {
     struct address_space *as;
     struct thread *thread;
     uint64_t entry;
+    uint64_t map_next;            /* next free address for SYS_MAP */
     struct process *next;
 };
 
@@ -39,6 +42,8 @@ int process_spawn(const char *name);
 /* Terminates the calling process (from a syscall or a fault). */
 NOVA_NORETURN void process_exit(int code);
 int process_kill(uint32_t pid);
+/* Maps `bytes` of zeroed RW memory; returns the address or 0. */
+uint64_t process_map(struct process *p, uint64_t bytes);
 struct process *process_current(void);
 
 /* Iteration for "ps". */

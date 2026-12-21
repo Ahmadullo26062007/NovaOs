@@ -17,9 +17,16 @@
 #define SYS_YIELD    3
 #define SYS_SLEEP    4
 #define SYS_UPTIME   5
+#define SYS_MAP      6
+#define SYS_WIN_CREATE  7
+#define SYS_WIN_PRESENT 8
+#define SYS_WIN_EVENT   9
+#define SYS_WIN_DESTROY 10
 
 #define E_BADF   9
+#define E_NOMEM  12
 #define E_FAULT  14
+#define E_NODEV  19
 #define E_INVAL  22
 #define E_NOSYS  38
 
@@ -41,7 +48,55 @@ void sleep_ms(uint64_t ms);
 uint64_t uptime_ms(void);
 
 int printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+int snprintf(char *buf, size_t size, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 int puts(const char *s);
 size_t strlen(const char *s);
+void *memset(void *dst, int c, size_t n);
+void *memcpy(void *restrict dst, const void *restrict src, size_t n);
+
+/* ---- memory ---- */
+void *nova_map(size_t bytes);        /* zeroed pages from the kernel */
+void *malloc(size_t bytes);          /* bump allocator on top of nova_map */
+void free(void *p);                  /* no-op for now */
+
+/* ---- random numbers (xorshift) ---- */
+void nova_srand(uint32_t seed);
+uint32_t nova_rand(void);
+
+/* ---- windows and graphics ---- */
+#define NOVA_RGB(r, g, b) ((uint32_t)(((r) << 16) | ((g) << 8) | (b)))
+
+#define EV_KEY        1   /* data = character */
+#define EV_MOUSE_MOVE 2   /* x, y in the window, data = buttons */
+#define EV_MOUSE_DOWN 3
+#define EV_MOUSE_UP   4
+#define EV_CLOSE      5   /* close button pressed: exit or destroy */
+
+struct nova_event {
+    uint32_t type;
+    int32_t  x, y;
+    uint32_t data;
+};
+
+typedef struct {
+    int handle;
+    int w, h;
+    uint32_t *px;        /* w*h pixels, 0x00RRGGBB */
+} nova_window;
+
+/* Opens a window with a w*h client area. 0 on success, -errno otherwise
+ * (-E_NODEV in text mode). */
+int nova_window_open(nova_window *win, int w, int h, const char *title);
+/* Shows the current contents of win->px. */
+int nova_window_present(nova_window *win);
+/* Non-blocking: 1 = event stored, 0 = none, < 0 = error. */
+int nova_window_event(nova_window *win, struct nova_event *ev);
+void nova_window_close(nova_window *win);
+
+void nova_clear(nova_window *win, uint32_t color);
+void nova_fill_rect(nova_window *win, int x, int y, int w, int h, uint32_t color);
+void nova_draw_text(nova_window *win, int x, int y, const char *s,
+                    uint32_t color, int scale);
+int nova_text_width(const char *s, int scale);
 
 #endif

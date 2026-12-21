@@ -10,7 +10,8 @@
 #   QEMU_EXTRA="..."      extra QEMU arguments (devices, disks),
 #   MON_CMDS="a;b"        QEMU monitor commands run (in order, ';'-separated)
 #                         once the shell is up, before KEYS (mouse_move,
-#                         device_add, ...),
+#                         sendkey, device_add, ...). Pseudo-commands:
+#                         "sleep N" and "wait TEXT" (until TEXT is on serial),
 #   EXPECT_EXIT=1         after the keys, QEMU must terminate on its own
 #                         (guest power-off; reboot also exits via -no-reboot).
 #
@@ -93,7 +94,18 @@ if [ "$ok" = 1 ] && { [ -n "${KEYS:-}" ] || [ -n "${MON_CMDS:-}" ]; }; then
     sleep 0.3
     if [ -n "${MON_CMDS:-}" ]; then
         IFS=';' read -ra cmds <<< "$MON_CMDS"
-        for c in "${cmds[@]}"; do monitor "$c"; sleep 0.3; done
+        for c in "${cmds[@]}"; do
+            case "$c" in
+                sleep\ *) sleep "${c#sleep }" ;;
+                wait\ *)
+                    for ((w = 0; w < 80; w++)); do
+                        grep -qF -- "${c#wait }" "$SERIAL" && break
+                        sleep 0.25
+                    done ;;
+                sendkey\ *) monitor "$c"; sleep 0.08 ;;
+                *) monitor "$c"; sleep 0.3 ;;
+            esac
+        done
     fi
 fi
 if [ "$ok" = 1 ] && [ -n "${KEYS:-}" ]; then
