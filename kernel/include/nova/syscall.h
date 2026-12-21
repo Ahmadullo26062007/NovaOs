@@ -19,12 +19,19 @@
 #define SYS_WIN_EVENT   9   /* win_event(handle, struct nova_event *) -> 1/0 */
 #define SYS_WIN_DESTROY 10  /* win_destroy(handle)                      */
 #define SYS_AUDIO_PLAY  11  /* audio_play(samples, frames) -> frames queued */
-#define SYS_COUNT    12
+#define SYS_FILE_READ   12  /* file_read(name, buf, size) -> file size   */
+#define SYS_PROTECT     13  /* protect(addr, len, prot) prot: 1=W 2=X    */
+#define SYS_GETARG      14  /* getarg(buf, size) -> length               */
+#define SYS_COUNT    15
+
+#define PROT_WRITE 1
+#define PROT_EXEC  2
 
 #define E_BADF   9
 #define E_NOMEM  12
 #define E_FAULT  14
 #define E_INVAL  22
+#define E_NOENT  2
 #define E_NODEV  19
 #define E_NOSYS  38
 

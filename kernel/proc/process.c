@@ -48,7 +48,7 @@ void process_init(const struct boot_info *info)
 size_t program_count(void) { return boot ? boot->module_count : 0; }
 const char *program_name(size_t i) { return boot->modules[i].name; }
 
-static const struct boot_module *find_program(const char *name)
+const struct boot_module *program_find(const char *name)
 {
     for (size_t i = 0; i < program_count(); i++)
         if (!strcmp(boot->modules[i].name, name))
@@ -150,7 +150,12 @@ static void process_main(void *arg)
 
 int process_spawn(const char *name)
 {
-    const struct boot_module *m = find_program(name);
+    return process_spawn_arg(name, "");
+}
+
+int process_spawn_arg(const char *name, const char *arg)
+{
+    const struct boot_module *m = program_find(name);
     if (!m)
         return -2;
     struct process *p = kcalloc(1, sizeof(*p));
@@ -170,6 +175,7 @@ int process_spawn(const char *name)
         return r;
     }
     snprintf(p->name, sizeof(p->name), "%s", name);
+    snprintf(p->arg, sizeof(p->arg), "%s", arg);
     p->map_next = USER_MAP_BASE;
 
     uint64_t f = irq_save();

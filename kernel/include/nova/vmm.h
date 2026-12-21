@@ -59,5 +59,8 @@ uint64_t vmm_space_translate(struct address_space *as, uint64_t virt);
 /* Loads the space into CR3 (NULL = kernel-only page tables). */
 void vmm_space_activate(struct address_space *as);
 size_t vmm_space_pages(const struct address_space *as);
+/* New permissions (VMM_WRITE / VMM_EXEC, never both) for mapped user pages. */
+bool vmm_space_protect(struct address_space *as, uint64_t virt, size_t len,
+                       uint32_t flags);
 
 #endif

@@ -4,7 +4,7 @@ NovaOS — noldan yozilayotgan, x86_64 uchun mustaqil operatsion tizim.
 Kernel C va Assembly'da yozilgan, Limine bootloader orqali yuklanadi.
 Bu Linux distributivi emas: hech qanday host kutubxonasi kernelga bog'lanmaydi.
 
-**Joriy holat:** v0.6 — Phase 6 yakunlandi: FPU/SSE, dasturlar uchun oynalar, Snake va Mandelbrot, AC'97 audio. Keyingisi: Phase 7 (Windows moslik qatlami).
+**Joriy holat:** v0.7 — 7 bosqich ham boshlangan: Phase 7 da Windows x64 `.exe` (PE32+) loader va kichik Win32 subset ishlaydi. To'liq Wine/DirectX — kelajak (docs/phase7-windows.md).
 
 ## Tez boshlash
 
@@ -25,7 +25,7 @@ tugmasi — start menyu. QEMU oynasida sichqonchani ishlatish uchun oyna ichiga
 bosing; sichqonchani qaytarib olish — **Ctrl+Alt+G**.
 
 Shell buyruqlari: `help`, `mem`, `uptime`, `irq`, `acpi`, `cpus`, `lspci`, `lsusb`,
-`mouse`, `lsblk`, `ps`, `apps`, `run <nom>` (masalan `run snake`), `kill <pid>`, `beep`,
+`mouse`, `lsblk`, `ps`, `apps`, `run <nom>` (masalan `run snake`, `run winhello.exe`), `kill <pid>`, `beep`,
 `readsec <lba>`, `clear`, `crash`,
 `exit` / `shutdown` / `poweroff` (ACPI orqali o'chirish — QEMU oynasi yopiladi),
 `reboot`.
@@ -73,12 +73,13 @@ NovaOS/
 │   └── filesystem/            (Phase 3+)
 ├── tools/                     test va generator skriptlar
 ├── docs/                      hujjatlar
-├── userspace/                 SDK (nova.h, crt0, libnova) va dasturlar (apps/)
+├── userspace/                 SDK (nova.h, crt0, libnova) va dasturlar (apps/),
+│                              win32/ — Windows test .exe'lari (clang + lld-link)
 └── third_party/               (make deps yuklab oladi, git'ga kirmaydi)
 ```
 
 Batafsil: [docs/building.md](docs/building.md), [docs/phase1-boot.md](docs/phase1-boot.md),
-[docs/phase2-core.md](docs/phase2-core.md), [docs/phase3-hardware.md](docs/phase3-hardware.md), [docs/phase4-graphics.md](docs/phase4-graphics.md), [docs/phase5-userspace.md](docs/phase5-userspace.md), [docs/phase6-apps.md](docs/phase6-apps.md),
+[docs/phase2-core.md](docs/phase2-core.md), [docs/phase3-hardware.md](docs/phase3-hardware.md), [docs/phase4-graphics.md](docs/phase4-graphics.md), [docs/phase5-userspace.md](docs/phase5-userspace.md), [docs/phase6-apps.md](docs/phase6-apps.md), [docs/phase7-windows.md](docs/phase7-windows.md),
 [docs/third-party.md](docs/third-party.md).
 
 ## Yo'l xaritasi
@@ -89,7 +90,7 @@ Batafsil: [docs/building.md](docs/building.md), [docs/phase1-boot.md](docs/phase
 4. **Graphics** — compositor, window manager, sichqoncha, desktop, taskbar ✅
 5. **Userspace** — scheduler, jarayonlar, system call'lar, ELF loader, SDK ✅
 6. **Ilovalar va o'yinlar** — FPU/SSE, grafik API, SDK, Snake, Mandelbrot, audio ✅
-7. Windows moslik qatlami — PE loader, Win32 API
+7. **Windows moslik** — PE32+ loader, Win32 subset (konsol, heap, MessageBox) ✅; Wine/DirectX — tadqiqot va yo'l xaritasi
 
 ## Xavfsizlik
 

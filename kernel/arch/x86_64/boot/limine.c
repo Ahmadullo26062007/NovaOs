@@ -12,6 +12,7 @@
 #include <nova/compiler.h>
 #include <nova/kprintf.h>
 #include <nova/serial.h>
+#include <nova/string.h>
 
 _Static_assert(LIMINE_MEMMAP_FRAMEBUFFER == BOOT_MEM_FRAMEBUFFER &&
                LIMINE_MEMMAP_RESERVED_MAPPED == BOOT_MEM_RESERVED_MAPPED &&
@@ -175,17 +176,19 @@ NOVA_NORETURN void kernel_entry(void)
         for (uint64_t i = 0; i < mods->module_count && i < BOOT_MAX_MODULES; i++) {
             struct limine_file *f = mods->modules[i];
             struct boot_module *m = &boot_info.modules[boot_info.module_count++];
-            /* "/boot/apps/hello.elf" -> "hello" */
+            /* "/boot/apps/hello.elf" -> "hello", "/boot/apps/x.exe" -> "x.exe" */
             const char *base = f->path;
             for (const char *p = f->path; *p; p++)
                 if (*p == '/')
                     base = p + 1;
             size_t n = 0;
-            while (base[n] && base[n] != '.' && n + 1 < sizeof(m->name)) {
+            while (base[n] && n + 1 < sizeof(m->name)) {
                 m->name[n] = base[n];
                 n++;
             }
             m->name[n] = '\0';
+            if (n > 4 && !strcmp(m->name + n - 4, ".elf"))
+                m->name[n - 4] = '\0';
             m->data = f->address;
             m->size = f->size;
         }

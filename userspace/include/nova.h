@@ -7,6 +7,7 @@
 #ifndef NOVA_USER_H
 #define NOVA_USER_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -23,7 +24,14 @@
 #define SYS_WIN_EVENT   9
 #define SYS_WIN_DESTROY 10
 #define SYS_AUDIO_PLAY  11
+#define SYS_FILE_READ   12
+#define SYS_PROTECT     13
+#define SYS_GETARG      14
 
+#define PROT_WRITE 1
+#define PROT_EXEC  2
+
+#define E_NOENT  2
 #define E_BADF   9
 #define E_NOMEM  12
 #define E_FAULT  14
@@ -54,6 +62,15 @@ int puts(const char *s);
 size_t strlen(const char *s);
 void *memset(void *dst, int c, size_t n);
 void *memcpy(void *restrict dst, const void *restrict src, size_t n);
+
+/* ---- files and arguments ---- */
+/* Reads up to `size` bytes of a file from /boot/apps; returns its total
+ * size (call with size 0 to query) or -errno. */
+long nova_file_read(const char *name, void *buf, size_t size);
+/* Argument string given to "run <program> <argument>". */
+long nova_getarg(char *buf, size_t size);
+/* Page permissions: 0 = read-only, PROT_WRITE, PROT_EXEC (never both). */
+long nova_protect(void *addr, size_t len, int prot);
 
 /* ---- memory ---- */
 void *nova_map(size_t bytes);        /* zeroed pages from the kernel */

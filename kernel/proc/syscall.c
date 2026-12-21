@@ -10,6 +10,7 @@
 #include <nova/syscall.h>
 #include <nova/timer.h>
 #include <nova/vmm.h>
+#include <nova/string.h>
 #include <nova/uwin.h>
 #include <nova/audio.h>
 
@@ -56,6 +57,35 @@ void arch_thread_switch(struct thread *prev, struct thread *next)
         syscall_kernel_rsp = top;
     }
     vmm_space_activate(next->proc ? next->proc->as : NULL);
+}
+
+/* Copies a NUL-terminated user string (validated byte by byte). */
+static bool copy_user_string(struct process *p, uint64_t src, char *dst, size_t size)
+{
+    for (size_t n = 0; n < size; n++) {
+        if (!vmm_space_check(p->as, src + n, 1, false))
+            return false;
+        dst[n] = ((const char *)src)[n];
+        if (!dst[n])
+            return true;
+    }
+    return false;                    /* too long */
+}
+
+static int64_t sys_file_read(struct process *p, uint64_t name_ptr, uint64_t buf,
+                             uint64_t size)
+{
+    char name[32];
+    if (!copy_user_string(p, name_ptr, name, sizeof(name)))
+        return -E_FAULT;
+    const struct boot_module *m = program_find(name);
+    if (!m)
+        return -E_NOENT;
+    uint64_t n = size < m->size ? size : m->size;
+    if (n && !vmm_space_check(p->as, buf, n, true))
+        return -E_FAULT;
+    memcpy((void *)buf, m->data, n);
+    return (int64_t)m->size;
 }
 
 static int64_t sys_write(struct process *p, uint64_t fd, uint64_t buf, uint64_t len)
@@ -159,6 +189,29 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
             break;
         }
         r = audio_play((const int16_t *)f->rdi, frames);
+        break;
+    }
+    case SYS_FILE_READ:
+        r = sys_file_read(p, f->rdi, f->rsi, f->rdx);
+        break;
+    case SYS_PROTECT: {
+        uint32_t fl = ((f->rdx & PROT_WRITE) ? VMM_WRITE : 0) |
+                      ((f->rdx & PROT_EXEC) ? VMM_EXEC : 0);
+        r = vmm_space_protect(p->as, f->rdi, f->rsi, fl) ? 0 : -E_INVAL;
+        break;
+    }
+    case SYS_GETARG: {
+        size_t len = strlen(p->arg);
+        if (f->rsi && !vmm_space_check(p->as, f->rdi, f->rsi, true)) {
+            r = -E_FAULT;
+            break;
+        }
+        if (f->rsi) {
+            size_t n = len < f->rsi - 1 ? len : f->rsi - 1;
+            memcpy((void *)f->rdi, p->arg, n);
+            ((char *)f->rdi)[n] = '\0';
+        }
+        r = (int64_t)len;
         break;
     }
     case SYS_WIN_DESTROY:

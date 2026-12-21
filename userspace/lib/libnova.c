@@ -39,3 +39,18 @@ int puts(const char *s)
     return 0;
 }
 
+
+long nova_file_read(const char *name, void *buf, size_t size)
+{
+    return nova_syscall(SYS_FILE_READ, (long)name, (long)buf, (long)size);
+}
+
+long nova_getarg(char *buf, size_t size)
+{
+    return nova_syscall(SYS_GETARG, (long)buf, (long)size, 0);
+}
+
+long nova_protect(void *addr, size_t len, int prot)
+{
+    return nova_syscall(SYS_PROTECT, (long)addr, (long)len, prot);
+}

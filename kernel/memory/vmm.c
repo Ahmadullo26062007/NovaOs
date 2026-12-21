@@ -402,3 +402,23 @@ size_t vmm_space_pages(const struct address_space *as)
 {
     return as->user_pages;
 }
+
+/* Changes the permissions of mapped user pages (frames are kept). */
+bool vmm_space_protect(struct address_space *as, uint64_t virt, size_t len,
+                       uint32_t flags)
+{
+    if ((flags & VMM_WRITE) && (flags & VMM_EXEC))
+        return false;                            /* W^X */
+    if (!vmm_space_check(as, virt, len, false))
+        return false;
+    uint64_t f = spin_lock_irqsave(&vmm_lock);
+    for (uint64_t p = ALIGN_DOWN(virt, PAGE_SIZE); p < virt + len; p += PAGE_SIZE) {
+        uint64_t *pte = walk_in(as->pml4, p, 0, false, false);
+        uint64_t frame = *pte & PTE_ADDR;
+        *pte = frame | leaf_flags(flags | VMM_USER);
+        if (read_cr3() == as->pml4_phys)
+            invlpg(p);
+    }
+    spin_unlock_irqrestore(&vmm_lock, f);
+    return true;
+}

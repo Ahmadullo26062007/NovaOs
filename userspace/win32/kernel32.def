@@ -1,0 +1,19 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetStdHandle
+WriteFile
+WriteConsoleA
+ExitProcess
+GetTickCount
+GetTickCount64
+Sleep
+GetCurrentProcessId
+GetLastError
+SetLastError
+GetProcessHeap
+HeapAlloc
+HeapFree
+VirtualAlloc
+VirtualFree
+lstrlenA
+CreateFileA

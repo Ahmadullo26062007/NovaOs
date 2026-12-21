@@ -17,6 +17,8 @@
 
 .SUFFIXES:
 .DEFAULT_GOAL := all
+# Keep intermediate objects/import libraries (no needless rebuilds).
+.SECONDARY:
 SHELL := /bin/bash
 
 # ----------------------------------------------------------------- toolchain
@@ -155,8 +157,36 @@ $(BUILD_DIR)/apps/%.elf: $(USER_OBJ_DIR)/apps/%.c.o $(USER_LIB_OBJS) userspace/u
 	$(Q)$(LD) $(USER_LDFLAGS) $(USER_LIB_OBJS) $< -o $@
 	@echo "  APP     $@"
 
+# Windows test programs (PE32+): built with clang for the MSVC target and
+# lld-link against import libraries generated from userspace/win32/*.def.
+LLD_LINK ?= $(shell command -v lld-link 2>/dev/null)
+DLLTOOL  ?= $(shell command -v llvm-dlltool 2>/dev/null || command -v llvm-dlltool-18 2>/dev/null)
+WIN_DIR  := $(BUILD_DIR)/win32
+WIN_SRCS := $(wildcard userspace/win32/*.c)
+WIN_EXES := $(if $(and $(LLD_LINK),$(DLLTOOL)),$(WIN_SRCS:userspace/win32/%.c=$(BUILD_DIR)/apps/%.exe))
+WIN_CFLAGS := --target=x86_64-pc-windows-msvc -O2 -Wall -Wextra -Werror \
+    -Wno-unused-function -ffreestanding -fno-builtin -nostdlib \
+    -fno-stack-protector -mno-stack-arg-probe
+
+$(WIN_DIR)/%.lib: userspace/win32/%.def
+	@mkdir -p $(dir $@)
+	$(Q)$(DLLTOOL) -m i386:x86-64 -d $< -l $@
+
+$(WIN_DIR)/%.obj: userspace/win32/%.c userspace/win32/win32.h
+	@mkdir -p $(dir $@)
+	@echo "  CC      $< (win64)"
+	$(Q)clang $(WIN_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/apps/%.exe: $(WIN_DIR)/%.obj $(WIN_DIR)/kernel32.lib $(WIN_DIR)/user32.lib
+	@mkdir -p $(dir $@)
+	$(Q)$(LLD_LINK) /nologo /nodefaultlib /entry:main /subsystem:console \
+	    /dynamicbase /out:$@ $< $(WIN_DIR)/kernel32.lib $(WIN_DIR)/user32.lib
+	@echo "  EXE     $@"
+
+MODULE_FILES := $(notdir $(USER_ELFS) $(WIN_EXES))
+
 .PHONY: apps
-apps: $(USER_ELFS)
+apps: $(USER_ELFS) $(WIN_EXES)
 
 -include $(USER_LIB_OBJS:.o=.d) $(USER_APPS:%=$(USER_OBJ_DIR)/apps/%.c.d)
 
@@ -219,15 +249,15 @@ $(LIMINE_H):
 # --- bootable image -------------------------------------------------------
 iso: $(ISO)
 
-$(ISO): $(KERNEL) $(USER_ELFS) boot/limine.conf $(LIMINE_TOOL)
+$(ISO): $(KERNEL) $(USER_ELFS) $(WIN_EXES) boot/limine.conf $(LIMINE_TOOL)
 	@command -v $(XORRISO) >/dev/null || { echo "error: xorriso not found (sudo apt install xorriso)"; exit 1; }
 	rm -rf $(ISO_ROOT)
 	mkdir -p $(ISO_ROOT)/boot/limine $(ISO_ROOT)/EFI/BOOT
 	cp $(KERNEL) $(ISO_ROOT)/boot/novaos.elf
 	mkdir -p $(ISO_ROOT)/boot/apps
-	cp $(USER_ELFS) $(ISO_ROOT)/boot/apps/
-	awk -v mods="$(USER_APPS)" '/@MODULES@/ { n = split(mods, a, " "); \
-	    for (i = 1; i <= n; i++) printf "    module_path: boot():/boot/apps/%s.elf\n", a[i]; \
+	cp $(USER_ELFS) $(WIN_EXES) $(ISO_ROOT)/boot/apps/
+	awk -v mods="$(MODULE_FILES)" '/@MODULES@/ { n = split(mods, a, " "); \
+	    for (i = 1; i <= n; i++) printf "    module_path: boot():/boot/apps/%s\n", a[i]; \
 	    next } { print }' boot/limine.conf > $(ISO_ROOT)/boot/limine/limine.conf
 	cp $(LIMINE_DIR)/limine-bios.sys $(LIMINE_DIR)/limine-bios-cd.bin \
 	   $(LIMINE_DIR)/limine-uefi-cd.bin $(ISO_ROOT)/boot/limine/
@@ -305,6 +335,7 @@ test: $(ISO)
 	tools/test-user.sh $(ISO) $(BUILD_DIR)/test-user
 	tools/test-games.sh $(ISO) $(BUILD_DIR)/test-games
 	tools/test-audio.sh $(ISO) $(BUILD_DIR)/test-audio
+	tools/test-win32.sh $(ISO) $(BUILD_DIR)/test-win32
 	@# Desktop: drag, close, start menu, taskbar focus/minimise, typing; a
 	@# panic on top of the desktop; and text mode (gui=off).
 	tools/test-desktop.sh $(ISO) $(BUILD_DIR)/test-gui

@@ -214,13 +214,31 @@ static void run_command(const char *cmd)
             kprintf("%s ", program_name(i));
         kprintf(program_count() ? "\n" : "no programs\n");
     } else if (!strncmp_prefix(cmd, "run ")) {
-        int pid = process_spawn(cmd + 4);
+        /* "run <program> [argument]"; Windows .exe files go through winrun. */
+        char prog[32];
+        const char *p = cmd + 4, *arg = "";
+        size_t n = 0;
+        while (*p && *p != ' ' && n + 1 < sizeof(prog))
+            prog[n++] = *p++;
+        prog[n] = '\0';
+        while (*p == ' ')
+            p++;
+        arg = p;
+        int pid;
+        if (n > 4 && !strcmp(prog + n - 4, ".exe")) {
+            if (!program_find(prog))
+                pid = -2;
+            else
+                pid = process_spawn_arg("winrun", prog);
+        } else {
+            pid = process_spawn_arg(prog, arg);
+        }
         if (pid > 0)
-            kprintf("started '%s' as pid %d\n", cmd + 4, pid);
+            kprintf("started '%s' as pid %d\n", prog, pid);
         else if (pid == -2)
-            kprintf("run: no program '%s' (see 'apps')\n", cmd + 4);
+            kprintf("run: no program '%s' (see 'apps')\n", prog);
         else
-            kprintf("run: cannot start '%s' (error %d)\n", cmd + 4, pid);
+            kprintf("run: cannot start '%s' (error %d)\n", prog, pid);
     } else if (!strncmp_prefix(cmd, "kill ")) {
         uint64_t pid;
         if (!parse_uint(cmd + 5, &pid))
