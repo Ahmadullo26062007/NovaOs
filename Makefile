@@ -201,6 +201,12 @@ test: $(ISO)
 	    tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test-exit
 	EXPECT_EXIT=1 KEYS="r e b o o t ret" KEYS_EXPECT="reboot requested" \
 	    tools/qemu-test.sh uefi $(ISO) $(BUILD_DIR)/test-reboot
+	@# PCI: device behind a PCIe root port (bridge recursion, ECAM) and an
+	@# i440fx machine without MCFG (legacy 0xCF8/0xCFC access).
+	QEMU_EXTRA="-device pcie-root-port,id=rp1,chassis=1 -device qemu-xhci,bus=rp1" \
+	    tools/qemu-test.sh uefi $(ISO) $(BUILD_DIR)/test-pci "01:00.0 1b36:000d"
+	QEMU_EXTRA="-M pc" \
+	    tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test-pci-legacy "using legacy 0xCF8/0xCFC"
 	@# Fallback interrupt hardware (8259 PIC + PIT), forced by a test build.
 	@$(MAKE) -s KTEST=legacy iso >/dev/null
 	KEYS="$(TEST_KEYS)" KEYS_EXPECT="command: 'x'" \

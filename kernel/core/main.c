@@ -15,6 +15,7 @@
 #include <nova/keyboard.h>
 #include <nova/kprintf.h>
 #include <nova/panic.h>
+#include <nova/pci.h>
 #include <nova/pmm.h>
 #include <nova/power.h>
 #include <nova/selftest.h>
@@ -92,7 +93,7 @@ static void run_command(const char *cmd)
     if (cmd[0] == '\0') {
         return;
     } else if (!strcmp(cmd, "help")) {
-        kprintf("commands: help, mem, uptime, irq, acpi, clear,\n"
+        kprintf("commands: help, mem, uptime, irq, acpi, lspci, clear,\n"
                 "          shutdown (or exit, poweroff), reboot\n");
     } else if (!strcmp(cmd, "mem")) {
         struct heap_stats hs;
@@ -128,6 +129,13 @@ static void run_command(const char *cmd)
         for (uint32_t i = 0; i < m->override_count; i++)
             kprintf("ISA IRQ %u -> GSI %u\n", m->overrides[i].source_irq,
                     m->overrides[i].gsi);
+    } else if (!strcmp(cmd, "lspci")) {
+        for (size_t i = 0; i < pci_device_count(); i++) {
+            struct pci_device *d = pci_device_at(i);
+            kprintf("%02x:%02x.%u %04x:%04x %s\n", d->bus, d->dev, d->func,
+                    d->vendor_id, d->device_id,
+                    pci_class_name(d->class_code, d->subclass, d->prog_if));
+        }
     } else if (!strcmp(cmd, "shutdown") || !strcmp(cmd, "exit") ||
                !strcmp(cmd, "poweroff")) {
         power_shutdown();
@@ -285,6 +293,14 @@ void kmain(const struct boot_info *info)
     status_ok("Interrupts: %s; timer: %s at %u Hz",
               arch_irq_uses_ioapic() ? "I/O APIC" : "8259 PIC",
               timer_source(), timer_frequency());
+
+    pci_init();
+    {
+        struct pci_device *ahci = pci_find_class(0x01, 0x06, 0x01, 0);
+        status_ok("PCI: %zu devices (%s)%s", pci_device_count(),
+                  pci_uses_ecam() ? "ECAM" : "legacy I/O",
+                  ahci ? ", AHCI controller present" : "");
+    }
 
     if (keyboard_init())
         status_ok("PS/2 keyboard");

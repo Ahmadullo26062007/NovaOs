@@ -7,6 +7,7 @@
 #   KEYS="h i ret"        QEMU key names typed after boot (via the monitor),
 #   KEYS_EXPECT="..."     string that must then appear on serial,
 #   SETTLE=1              seconds to wait before the screenshot,
+#   QEMU_EXTRA="..."      extra QEMU arguments (devices, disks),
 #   EXPECT_EXIT=1         after the keys, QEMU must terminate on its own
 #                         (guest power-off; reboot also exits via -no-reboot).
 #
@@ -42,6 +43,9 @@ if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL="-accel kvm -cpu host"; fi
 ARGS=(-M q35 -m 512M $ACCEL -no-reboot
       -display none -serial "file:$SERIAL"
       -monitor "unix:$MON,server,nowait")
+
+# shellcheck disable=SC2206
+[ -n "${QEMU_EXTRA:-}" ] && ARGS+=($QEMU_EXTRA)
 
 # Keep QEMU alive after a guest power-off unless we are testing exactly that.
 [ "${EXPECT_EXIT:-0}" = 1 ] || ARGS+=(-no-shutdown)

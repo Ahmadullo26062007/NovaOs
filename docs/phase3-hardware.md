@@ -7,7 +7,7 @@
 | 3.1 ACPI: RSDP → XSDT/RSDT, FADT, MADT, DSDT `\_S5` | ✅ |
 | 3.1 Shutdown / reboot (`exit`, `shutdown`, `reboot`) | ✅ |
 | 3.2 I/O APIC + LAPIC timer (PIC/PIT fallback bilan) | ✅ |
-| 3.3 PCI enumeration (MCFG / port I/O) | rejada |
+| 3.3 PCI enumeration (ECAM / port I/O), BAR'lar, MSI | ✅ |
 | 3.4 Disk: AHCI (SATA), keyin NVMe | rejada |
 | 3.5 SMP: qolgan yadrolarni ishga tushirish | rejada |
 | 3.6 USB: xHCI + HID klaviatura/sichqoncha | rejada |
@@ -54,6 +54,26 @@ Fayllar: `kernel/drivers/timer/{timer,pit}.c`, `kernel/arch/x86_64/lapic.c`.
   kutilganning 0.5–2 baravari ichida bo'lishi shart, aks holda panic.
   QEMU KVM'da ham, TCG'da ham natija 49–50 / 50.
 
+## PCI (3.3) — `kernel/drivers/pci/pci.c`
+
+- **Config access**: ACPI MCFG bo'lsa ECAM (har bir bus uchun 1 MiB, faqat
+  kerak bo'lganda UC map qilinadi), aks holda `0xCF8/0xCFC` (256 bayt).
+  Hozircha faqat segment group 0.
+- **Enumeration**: bus 0 dan, multi-function qurilmalar va PCI-to-PCI
+  bridge'larning secondary bus'i bo'yicha rekursiv (chuqurlik ≤ 16). Host
+  bridge multi-function bo'lsa — har bir funksiya alohida host controller.
+- **BAR'lar**: decoding vaqtincha o'chirilib, all-ones yozish orqali o'lcham
+  aniqlanadi; I/O, 32/64-bit MMIO, prefetchable.
+- **API**: `pci_find_class`, `pci_read/write*`, `pci_enable_mmio/io/bus_master`,
+  `pci_find_capability`, `pci_enable_msi` (INTx o'chiriladi).
+  PCI INTx → GSI marshrutlash ACPI `_PRT` (AML) ni talab qiladi, shuning uchun
+  drayverlar MSI'dan foydalanadi.
+- Shell: `lspci`.
+
+QEMU q35 natijasi: host bridge, VGA, e1000e, ISA bridge (ICH9), AHCI
+(`00:1f.2`), SMBus; `make test` qo'shimcha ravishda root port ortidagi xHCI'ni
+(`01:00.0`) va MCFG'siz i440fx mashinasini sinaydi.
+
 ## Kernel command line
 
 `limine.conf` da ikkinchi menyu yozuvi: **NovaOS (legacy PIC + PIT)** —
@@ -78,8 +98,8 @@ o'z flaglarini ishlatadi (`EXPECT_EXIT=1` rejimida QEMU o'zi yopilishi kerak).
 
 ## Testlar
 
-`make test` (6 ta yuklash): BIOS, UEFI + klaviatura, exit, reboot,
-legacy PIC/PIT + klaviatura. `NO_KVM=1 tools/qemu-test.sh ...` — KVM'siz
+`make test` (7 ta yuklash): BIOS, UEFI + klaviatura, exit, reboot,
+PCI (bridge + xHCI), PCI legacy (i440fx), legacy PIC/PIT + klaviatura. `NO_KVM=1 tools/qemu-test.sh ...` — KVM'siz
 (TCG) sinash.
 
 3.1 dan beri `make test` qo'shimcha tekshiradi: `exit` (BIOS) va `reboot` (UEFI)
