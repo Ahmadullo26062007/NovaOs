@@ -10,6 +10,7 @@
 #include <nova/vmm.h>
 #include <nova/uwin.h>
 #include <nova/vfs.h>
+#include <nova/spinlock.h>
 
 /* ---- ELF64 ---- */
 struct elf64_ehdr {
@@ -36,7 +37,11 @@ extern void user_enter(uint64_t rip, uint64_t rsp, uint64_t arg);
 
 static const struct boot_info *boot;
 static void destroy_process(struct process *p);
+static void unlink_process(struct process *p);
 static struct process *procs;
+/* Protects the process list and every process' thread list. Order:
+ * proc_lock -> sched_lock -> heap -> vmm -> pmm. */
+static spinlock_t proc_lock = SPINLOCK_INIT;
 static uint32_t next_pid = 1;
 
 void process_init(const struct boot_info *info)
@@ -217,21 +222,22 @@ int process_spawn_arg(const char *name, const char *arg)
     snprintf(p->name, sizeof(p->name), "%s", name);
     snprintf(p->arg, sizeof(p->arg), "%s", arg);
 
-    uint64_t f = irq_save();
+    /* proc_lock is held until the thread is registered: even if it runs and
+     * dies on another CPU at once, its reap waits for the lock. */
+    uint64_t f = spin_lock_irqsave(&proc_lock);
     p->pid = next_pid++;
     p->next = procs;
     procs = p;
-    irq_restore(f);
-
-    /* Hold interrupts so the thread cannot run before it is registered. */
-    f = irq_save();
     p->thread = thread_create_for(p->name, process_main, p, p);
     if (p->thread) {
         p->threads = p->thread;
         p->nthreads = 1;
     }
-    irq_restore(f);
+    spin_unlock_irqrestore(&proc_lock, f);
     if (!p->thread) {
+        f = spin_lock_irqsave(&proc_lock);
+        unlink_process(p);
+        spin_unlock_irqrestore(&proc_lock, f);
         destroy_process(p);
         goto out;
     }
@@ -254,13 +260,13 @@ void process_exit(int code)
 {
     struct process *p = process_current();
     if (p) {
-        uint64_t f = irq_save();
+        uint64_t f = spin_lock_irqsave(&proc_lock);
         bool first = !p->exiting;
         p->exiting = true;
         for (struct thread *t = p->threads; t; t = t->proc_next)
             if (t != sched_current())
                 thread_kill(t, code);
-        irq_restore(f);
+        spin_unlock_irqrestore(&proc_lock, f);
         if (first)
             klog("proc", "pid %u '%s' exited with code %d", p->pid, p->name, code);
     }
@@ -270,30 +276,34 @@ void process_exit(int code)
 void process_thread_exit(int code)
 {
     struct process *p = process_current();
-    uint64_t f = irq_save();
+    uint64_t f = spin_lock_irqsave(&proc_lock);
     uint32_t alive = 0;
     for (struct thread *t = p->threads; t; t = t->proc_next)
         if (t->state != T_DEAD && !t->kill_pending)
             alive++;
-    irq_restore(f);
+    spin_unlock_irqrestore(&proc_lock, f);
     if (alive <= 1)
         process_exit(code);                      /* last thread: whole process */
     thread_exit(code);
 }
 
+/* proc_lock held. */
+static void unlink_process(struct process *p)
+{
+    struct process **pp = &procs;
+    while (*pp && *pp != p)
+        pp = &(*pp)->next;
+    if (*pp)
+        *pp = p->next;
+}
+
+/* p is no longer reachable from the process list. */
 static void destroy_process(struct process *p)
 {
     klog("proc", "pid %u '%s' gone, resources freed", p->pid, p->name);
     uwin_process_exit(p);
     for (int i = 0; i < PROCESS_FDS; i++)
         vfs_close(p->fds[i]);                    /* no I/O: write-through */
-    uint64_t f = irq_save();
-    struct process **pp = &procs;
-    while (*pp && *pp != p)
-        pp = &(*pp)->next;
-    if (*pp)
-        *pp = p->next;
-    irq_restore(f);
     vmm_space_destroy(p->as);
     kfree(p);
 }
@@ -303,6 +313,7 @@ static void destroy_process(struct process *p)
 void process_reap(struct thread *t)
 {
     struct process *p = t->proc;
+    uint64_t f = spin_lock_irqsave(&proc_lock);
     struct thread **pp = &p->threads;
     while (*pp && *pp != t)
         pp = &(*pp)->proc_next;
@@ -310,24 +321,45 @@ void process_reap(struct thread *t)
         *pp = t->proc_next;
     if (p->thread == t)
         p->thread = p->threads;
-    if (--p->nthreads == 0)
+    bool last = --p->nthreads == 0;
+    if (last)
+        unlink_process(p);
+    spin_unlock_irqrestore(&proc_lock, f);
+    if (last)
         destroy_process(p);
 }
 
 int process_kill(uint32_t pid)
 {
+    uint64_t f = spin_lock_irqsave(&proc_lock);
     for (struct process *p = procs; p; p = p->next) {
         if (p->pid == pid && !p->exiting) {
-            klog("proc", "killing pid %u '%s' (%u thread(s))", pid, p->name, p->nthreads);
-            uint64_t f = irq_save();
             p->exiting = true;
             for (struct thread *t = p->threads; t; t = t->proc_next)
                 thread_kill(t, -9);
-            irq_restore(f);
+            uint32_t n = p->nthreads;
+            spin_unlock_irqrestore(&proc_lock, f);
+            klog("proc", "killing pid %u (%u thread(s))", pid, n);
             return 0;
         }
     }
+    spin_unlock_irqrestore(&proc_lock, f);
     return -3;
+}
+
+bool process_info(size_t index, struct process_info *out)
+{
+    uint64_t f = spin_lock_irqsave(&proc_lock);
+    struct process *p = procs;
+    while (p && index--)
+        p = p->next;
+    if (p) {
+        out->pid = p->pid;
+        out->nthreads = p->nthreads;
+        memcpy(out->name, p->name, sizeof(out->name));
+    }
+    spin_unlock_irqrestore(&proc_lock, f);
+    return p != NULL;
 }
 
 struct process *process_at(size_t index)
@@ -494,14 +526,14 @@ int64_t process_thread_create(struct process *p, uint64_t entry, uint64_t stack,
     st->entry = entry;
     st->stack = stack;
     st->arg = arg;
-    uint64_t f = irq_save();
+    uint64_t f = spin_lock_irqsave(&proc_lock);
     struct thread *t = thread_create_for(p->name, user_thread_main, st, p);
     if (t) {
         t->proc_next = p->threads;
         p->threads = t;
         p->nthreads++;
     }
-    irq_restore(f);
+    spin_unlock_irqrestore(&proc_lock, f);
     if (!t) {
         kfree(st);
         return -12;

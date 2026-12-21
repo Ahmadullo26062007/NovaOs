@@ -27,6 +27,11 @@ isr_%1:
 %endmacro
 
 isr_common:
+    ; From ring 3? (CS of the interrupted code is at [rsp+24] here)
+    test qword [rsp + 24], 3
+    jz .kernel_gs
+    swapgs
+.kernel_gs:
     push rax
     push rbx
     push rcx
@@ -65,6 +70,10 @@ isr_common:
     pop rbx
     pop rax
     add rsp, 16                 ; drop vector + error code
+    test qword [rsp + 8], 3     ; returning to ring 3?
+    jz .iret
+    swapgs
+.iret:
     iretq
 
 %assign i 0

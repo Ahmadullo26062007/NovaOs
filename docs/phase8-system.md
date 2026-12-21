@@ -4,7 +4,7 @@
 |---|---|
 | 8.1 VFS + FAT32 (o'qish/yozish, LFN), MBR/GPT, fayl syscall'lari | ✅ |
 | 8.2 `mmap/munmap/mprotect`, thread'lar + `futex`, user TLS, xavfsiz kill | ✅ |
-| 8.3 Ko'p yadroli scheduling, SMAP/SMEP | rejada |
+| 8.3 Ko'p yadroli scheduling, SMAP/SMEP, xavfsiz user copy, TLB shootdown | ✅ |
 | 8.4 libc porti (mlibc) | rejada |
 | 8.5 PE DLL loader + o'z `ntdll` → Wine PE DLL'lari | rejada |
 
@@ -134,3 +134,79 @@ mutex), `nova_set_tls` / `nova_tls()` (`%fs:0` — o'ziga ko'rsatkich),
   asosiy thread to'liq tozalanadi.
 - Boot self-test: `threadhang` ni o'ldirgandan keyin PMM va heap aniq
   avvalgi holatda.
+
+## 8.3 SMP scheduling va xavfsizlik
+
+### 8.3a — user xotirasiga xavfsiz kirish, SMEP, SMAP
+
+- **Topilgan muammo**: system call'lar user pointer'ni `vmm_space_check` dan
+  keyin to'g'ridan-to'g'ri o'qir/yozardi. Boshqa thread shu orada `munmap`
+  qilsa, kernel ichida page fault → **panic** (har qanday dastur butun
+  tizimni qulata olardi; preemption tufayli bu 8.2 da ham mumkin edi).
+- **Yechim**: `user_copy` (NASM, `rep movsb`) + exception fixup: fault
+  aynan shu instruksiyada va user manzilida bo'lsa, page fault handler
+  `-EFAULT` qaytaradigan joyga o'tkazadi. Barcha user murojaatlari
+  `copy_from_user` / `copy_to_user` / `copy_string_from_user` orqali.
+- **SMEP** (kernel user sahifasini bajara olmaydi) va **SMAP** (kernel user
+  sahifasiga faqat `STAC`…`CLAC` oynasida tega oladi) — har bir CPU'da.
+  SMAP har qanday unutilgan to'g'ridan-to'g'ri murojaatni darhol ushlaydi.
+- Testlar: `KTEST=smap`, `KTEST=smep` (fault bo'lishi shart); `racecopy` —
+  syscall'lar ostida sahifani almashtiradi: ~300 000 `EFAULT`, panic yo'q.
+
+### 8.3b — ko'p yadroli scheduler
+
+- **Per-CPU ma'lumot** (`struct cpu`) `GS` orqali: kernel'da `GS_BASE` →
+  `struct cpu`, user'da `KERNEL_GS_BASE` da saqlanadi; `SWAPGS` — SYSCALL
+  kirish/chiqishida, ring 3 dan kelgan interruptlarda va `user_enter` da.
+  `gs:8` — joriy thread'ning syscall steki (endi global o'zgaruvchi emas).
+- **Umumiy ready navbat + `sched_lock`**. Lock **context switch davomida**
+  ushlab turiladi va keyingi thread bo'shatadi — boshqa CPU hali stekdan
+  tushmagan thread'ni ololmaydi. Uxlash, futex kutish va chiqish holatiga
+  o'tish ham lock'ni uzluksiz ushlagan holda (yo'qolgan uyg'otish yo'q).
+- Har bir CPU'ning o'z idle thread'i, vaqt bo'lagi va `need_resched` i;
+  AP'larning boot konteksti idle thread'ga aylanadi. Uyqu/timeout'larni
+  BSP uyg'otadi. `timer=pit` rejimida AP'lar scheduling'ga qo'shilmaydi.
+- **TLB shootdown**: `munmap`/`mprotect` dan keyin boshqa CPU'larga IPI
+  (vektor `0xFD`, CR3 qayta yuklash) va javob kutiladi; frame'lar faqat
+  shundan keyin bo'shatiladi (64 talik partiyalar — VMM lock ostida
+  `kmalloc` qilib bo'lmaydi). Shootdown lock'i interruptlar yoqiq holda
+  olinadi — ikki CPU bir-birini kutib qolmaydi.
+- **Jarayonlar**: `proc_lock` (ro'yxat va thread ro'yxatlari); `ps` va
+  `killall` endi pointer emas, lock ostida olingan nusxa (`thread_info`,
+  `process_info`) bilan ishlaydi. Lock tartibi:
+  `proc → sched → heap → vmm → pmm`.
+- Compositor damage ro'yxati — spinlock (konsol istalgan CPU'dan yozadi).
+- `getcpu()` syscall (31); `ps` da CPU ustuni.
+
+### Testlarda topilgan xatolar
+
+1. `gdt_init()` segment registrlarini qayta yuklaydi va **GS base'ni
+   nollaydi** — GS endi GDT'dan keyin o'rnatiladi (BSP va AP'larda).
+2. `SYSCALL` MSR'lari (`EFER.SCE`, `STAR`, `LSTAR`, `FMASK`) **har bir
+   CPU'niki** — faqat BSP'da sozlangani uchun AP'da ishlagan har qanday
+   jarayon birinchi syscall'da `#UD` bilan o'lardi.
+3. Scheduler self-test bitta CPU uchun yozilgan edi (4 yadroda thread'lar
+   parallel ishlaydi, almashish kerak emas) — endi CPU'lardan bitta ko'p
+   yield qilmaydigan spinner bilan preemption va taqsimot tekshiriladi.
+4. `tlbtest` ning birinchi varianti shootdown'siz ham o'tardi (boshqa
+   thread ishga tushganda CR3 qayta yuklanib TLB tozalanadi). Endi
+   `mprotect` qaytgan zahotiyoq o'lchanadi: shootdown bilan **0** ta
+   o'qish, shootdown o'chirilganda 46 000–334 000 ta "eskirgan" o'qish.
+5. KVM'siz (TCG) 4 CPU'da jarayon oqish testi yiqildi: jarayon ro'yxatdan
+   chiqqanda uning sahifalari hali boshqa CPU'da bo'shatilayotgan bo'lishi
+   mumkin, test esa 5 ms kutardi. Endi hisob qaytishini 1 s gacha kutadi
+   (haqiqiy oqish baribir aniqlanadi) — TCG'da ham oqish yo'qligi tasdiqlandi.
+
+### Testlar
+
+- Boot self-test: 5 spinner + 1 yielder 4 CPU'da (`work ran on 4 CPU(s)`).
+- `threadtest` 4 CPU'da: 4 × 100 000 mutex ostida = 400 000, thread'lar 4
+  ta CPU'da ishlagan; `tlbtest`; `racecopy`; `KTEST=smap/smep`.
+- `make test` ning qolgan barcha testlari endi ko'p yadroli scheduler bilan.
+
+### Cheklovlar
+
+Bitta umumiy navbat (per-CPU navbatlar va yuk balansi — keyin); bo'sh
+CPU yangi tayyor thread'ni keyingi tick'da (≤ 1 ms) ko'radi (wake-up IPI
+yo'q); kernel heap mappinglarini olib tashlashda shootdown yo'q (faqat
+xotira tugaganda rollback'da ishlatiladi).

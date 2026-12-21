@@ -38,7 +38,8 @@
 #define SYS_FUTEX       28  /* futex(addr, op, value, timeout_ms)          */
 #define SYS_SET_TLS     29  /* set_tls(base): FS base of this thread       */
 #define SYS_GETTID      30
-#define SYS_COUNT    31
+#define SYS_GETCPU      31  /* getcpu() -> index of the CPU we run on       */
+#define SYS_COUNT    32
 
 /* POSIX-style protection and mapping flags (mmap family) */
 #define MPROT_READ   1
@@ -83,6 +84,8 @@
 
 #ifndef __ASSEMBLER__
 void syscall_init(void);
+/* Per-CPU part (MSRs); called by every application processor too. */
+void syscall_init_cpu(void);
 #endif
 
 #endif

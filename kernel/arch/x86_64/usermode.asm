@@ -1,19 +1,14 @@
 ; NovaOS — ring 3 entry and the SYSCALL entry point.
 ;
-; Scheduling is single-CPU (BSP) in Phase 5, so the kernel stack for the
-; next SYSCALL is kept in a global that the scheduler updates on every
-; switch (arch_thread_switch). With SMP scheduling this becomes per-CPU
-; data reached through SWAPGS.
+; Per-CPU data (struct cpu) is reached through GS. In kernel mode GS_BASE
+; points at it; in user mode it is parked in KERNEL_GS_BASE and SWAPGS
+; switches between the two on every kernel entry/exit from ring 3.
+;   gs:0  user RSP scratch     gs:8  kernel stack of the current thread
 
 bits 64
 
 %define USER_CS 0x23
 %define USER_SS 0x1B
-
-section .bss
-global syscall_kernel_rsp
-syscall_kernel_rsp: resq 1
-syscall_user_rsp:   resq 1
 
 section .text
 
@@ -43,6 +38,7 @@ user_enter:
     xor r13d, r13d
     xor r14d, r14d
     xor r15d, r15d
+    swapgs                  ; user GS in, per-CPU data parked
     iretq
 
 ; SYSCALL: rax = number, args in rdi, rsi, rdx, r10, r8, r9.
@@ -50,9 +46,10 @@ user_enter:
 extern syscall_dispatch
 global syscall_entry
 syscall_entry:
-    mov [rel syscall_user_rsp], rsp
-    mov rsp, [rel syscall_kernel_rsp]
-    push qword [rel syscall_user_rsp]   ; struct syscall_frame (top field)
+    swapgs                              ; GS -> struct cpu
+    mov [gs:0], rsp
+    mov rsp, [gs:8]
+    push qword [gs:0]                   ; struct syscall_frame (top field)
     push rcx
     push r11
     push rax
@@ -76,6 +73,7 @@ syscall_entry:
     pop r11
     pop rcx
     pop rsp                             ; back to the user stack
+    swapgs                              ; interrupts are off until SYSRET
     o64 sysret
 
 section .note.GNU-stack noalloc noexec nowrite progbits

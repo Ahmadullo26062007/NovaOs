@@ -116,15 +116,15 @@ static bool parse_uint(const char *s, uint64_t *out)
 static void cmd_ps(void)
 {
     static const char *const st[] = { "ready", "running", "sleeping", "dead", "blocked" };
-    kprintf(" TID  PID  STATE     TICKS  NAME\n");
-    for (size_t i = 0; sched_thread_at(i); i++) {
-        struct thread *t = sched_thread_at(i);
-        if (t->proc)
-            kprintf("%4u %4u  %-8s %6lu  %s\n", t->tid, t->proc->pid, st[t->state],
-                    t->ticks, t->name);
+    kprintf(" TID  PID  CPU  STATE     TICKS  NAME\n");
+    struct thread_info ti;
+    for (size_t i = 0; sched_thread_info(i, &ti); i++) {
+        if (ti.pid)
+            kprintf("%4u %4u  %3u  %-8s %6lu  %s\n", ti.tid, ti.pid, ti.cpu,
+                    st[ti.state], ti.ticks, ti.name);
         else
-            kprintf("%4u    -  %-8s %6lu  %s (kernel)\n", t->tid, st[t->state],
-                    t->ticks, t->name);
+            kprintf("%4u    -  %3u  %-8s %6lu  %s (kernel)\n", ti.tid, ti.cpu,
+                    st[ti.state], ti.ticks, ti.name);
     }
 }
 
@@ -334,11 +334,10 @@ static void run_command(const char *cmd)
             kprintf("run: cannot start '%s' (error %d)\n", prog, pid);
     } else if (!strncmp_prefix(cmd, "killall ")) {
         int n = 0;
-        for (size_t i = 0; process_at(i); i++) {
-            struct process *pr = process_at(i);
-            if (!strcmp(pr->name, cmd + 8) && process_kill(pr->pid) == 0)
+        struct process_info pi;
+        for (size_t i = 0; process_info(i, &pi); i++)
+            if (!strcmp(pi.name, cmd + 8) && process_kill(pi.pid) == 0)
                 n++;
-        }
         kprintf("killall: %d process(es) named '%s'\n", n, cmd + 8);
     } else if (!strncmp_prefix(cmd, "kill ")) {
         uint64_t pid;

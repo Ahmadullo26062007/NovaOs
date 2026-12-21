@@ -23,6 +23,7 @@ struct tls_block {
 };
 
 static struct tls_block tls[THREADS + 1];
+static volatile uint32_t cpus_seen;
 
 static int worker(void *arg)
 {
@@ -40,6 +41,8 @@ static int worker(void *arg)
         nova_mutex_unlock(&lock);
         if ((i & 1023) == 0 && ((struct tls_block *)nova_tls())->id != id)
             tls_ok = 0;
+        if ((i & 4095) == 0)
+            __atomic_or_fetch(&cpus_seen, 1u << getcpu(), __ATOMIC_RELAXED);
     }
     return tls_ok ? 100 + id : -1;
 }
@@ -92,7 +95,8 @@ int main(void)
     check(nova_syscall(SYS_THREAD_CREATE, 0x1000, 0xffffffff80000000ull, 0) < 0,
           "thread with a kernel stack pointer refused");
 
-    printf("threadtest: counter=%lu, tid=%d\n", (uint64_t)counter, gettid());
+    printf("threadtest: counter=%lu, tid=%d, threads ran on %d CPU(s)\n", (uint64_t)counter,
+           gettid(), __builtin_popcount(cpus_seen));
     printf("threadtest: %s\n", failures ? "SOME CHECKS FAILED" : "all checks passed");
     return failures;
 }

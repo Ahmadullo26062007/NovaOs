@@ -4,7 +4,7 @@ NovaOS — noldan yozilayotgan, x86_64 uchun mustaqil operatsion tizim.
 Kernel C va Assembly'da yozilgan, Limine bootloader orqali yuklanadi.
 Bu Linux distributivi emas: hech qanday host kutubxonasi kernelga bog'lanmaydi.
 
-**Joriy holat:** v0.8 — Phase 8.1–8.2: FAT32 fayl tizimi; `mmap`, thread'lar, futex, TLS. Oldingi bosqichlar: 1–7.
+**Joriy holat:** v0.8 — Phase 8.1–8.3: FAT32; `mmap`, thread'lar, futex, TLS; ko'p yadroli scheduler, SMEP/SMAP. Oldingi bosqichlar: 1–7.
 
 ## Tez boshlash
 

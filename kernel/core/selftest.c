@@ -5,6 +5,7 @@
 #include <nova/gfx.h>
 #include <nova/heap.h>
 #include <nova/sched.h>
+#include <nova/smp.h>
 #include <nova/process.h>
 #include <nova/timer.h>
 #include <nova/kprintf.h>
@@ -174,10 +175,12 @@ bool selftest_address_space(void)
     return true;
 }
 
-/* Scheduler: one thread yields cooperatively, one spins without ever
- * yielding — the spinner only makes progress if preemption works, and the
- * yielder only runs while the spinner exists if the spinner is preempted. */
-static volatile uint64_t st_coop, st_spin;
+/* Scheduler: one more never-yielding spinner than there are CPUs, plus a
+ * thread that yields. Every one of them only makes progress if time slices
+ * really rotate (preemption); on SMP they must also spread over CPUs. */
+#define ST_MAX 9
+static volatile uint64_t st_count[ST_MAX], st_coop;
+static volatile uint32_t st_cpus;
 static volatile bool st_stop;
 
 static void st_coop_main(void *arg)
@@ -191,9 +194,11 @@ static void st_coop_main(void *arg)
 
 static void st_spin_main(void *arg)
 {
-    (void)arg;
-    while (!st_stop)
-        st_spin++;
+    uintptr_t i = (uintptr_t)arg;
+    while (!st_stop) {
+        st_count[i]++;
+        __atomic_or_fetch(&st_cpus, 1u << this_cpu()->index, __ATOMIC_RELAXED);
+    }
 }
 
 static void st_exit_main(void *arg)
@@ -205,28 +210,37 @@ static void st_exit_main(void *arg)
 bool selftest_sched(void)
 {
     uint64_t sw0 = sched_switch_count();
-    struct thread *a = thread_create("test-coop", st_coop_main, NULL);
-    struct thread *b = thread_create("test-spin", st_spin_main, NULL);
-    CHECK(a && b);
+    uint32_t spinners = smp_online_count() + 1;
+    if (spinners > ST_MAX)
+        spinners = ST_MAX;
+    for (uint32_t i = 0; i < spinners; i++)
+        CHECK(thread_create("test-spin", st_spin_main, (void *)(uintptr_t)i));
+    CHECK(thread_create("test-coop", st_coop_main, NULL));
 
-    sched_sleep_ms(100);                       /* let them compete */
-    uint64_t coop = st_coop, spin = st_spin;
+    sched_sleep_ms(150);                       /* let them compete */
+    uint64_t coop = st_coop;
+    uint64_t counts[ST_MAX];
+    for (uint32_t i = 0; i < spinners; i++)
+        counts[i] = st_count[i];
     st_stop = true;
-    sched_sleep_ms(30);                        /* let them exit */
+    sched_sleep_ms(40);                        /* let them exit */
 
     CHECK(coop > 0);
-    CHECK(spin > 0);
+    for (uint32_t i = 0; i < spinners; i++)
+        CHECK(counts[i] > 0);                  /* nobody starved */
     CHECK(sched_switch_count() - sw0 >= 10);   /* time slices really rotate */
+    uint32_t used = (uint32_t)__builtin_popcount(st_cpus);
+    if (smp_online_count() > 1)
+        CHECK(used > 1);                       /* work spread over CPUs */
 
     /* Threads must be gone (freed) after exiting. */
-    for (size_t i = 0; sched_thread_at(i); i++) {
-        struct thread *t = sched_thread_at(i);
-        CHECK(strcmp(t->name, "test-coop") && strcmp(t->name, "test-spin"));
-    }
+    struct thread_info ti;
+    for (size_t i = 0; sched_thread_info(i, &ti); i++)
+        CHECK(strcmp(ti.name, "test-coop") && strcmp(ti.name, "test-spin"));
     CHECK(thread_create("test-exit", st_exit_main, NULL));
     sched_sleep_ms(5);
-    klog("test", "sched: preemption + yield + sleep + exit OK "
-         "(coop %lu, spin %lu, %lu switches)", coop, spin, sched_switch_count() - sw0);
+    klog("test", "sched: %u spinners + 1 yielder all progressed, %lu switches, "
+         "work ran on %u CPU(s)", spinners, sched_switch_count() - sw0, used);
     return true;
 }
 
@@ -278,13 +292,27 @@ int selftest_processes(void)
         pid = process_spawn("threadhang");
         CHECK(pid > 0);
         sched_sleep_ms(60);
-        CHECK(process_at(0) && process_at(0)->nthreads == 4);
+        struct process_info pi;
+        CHECK(process_info(0, &pi) && pi.nthreads == 4);
         CHECK(process_kill((uint32_t)pid) == 0);
         CHECK(wait_no_processes(500));
     }
     CHECK(process_spawn("nosuchprogram") == -2);
 
-    heap_get_stats(&h1);
+    /* Teardown may still be finishing on another CPU (the process leaves
+     * the list before its pages are freed): wait for the counts to return.
+     * A real leak never gets there and still fails. */
+    uint64_t until = timer_uptime_ms() + 1000;
+    for (;;) {
+        heap_get_stats(&h1);
+        if ((pmm_free_count() == free0 && h1.used_bytes == h0.used_bytes) ||
+            timer_uptime_ms() > until)
+            break;
+        sched_sleep_ms(10);
+    }
+    if (pmm_free_count() != free0 || h1.used_bytes != h0.used_bytes)
+        klog("test", "leak: %ld frames, %ld heap bytes", (long)free0 - (long)pmm_free_count(),
+             (long)h1.used_bytes - (long)h0.used_bytes);
     CHECK(pmm_free_count() == free0);
     CHECK(h1.used_bytes == h0.used_bytes);
     klog("test", "processes: spawn/exit/kill leak-free (%zu frames free)", free0);

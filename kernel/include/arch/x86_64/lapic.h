@@ -28,5 +28,6 @@ void lapic_init_ap(void);
 /* Starts the AP's periodic timer with the BSP's calibration. */
 bool lapic_timer_start_ap(void);
 void lapic_send_nmi_all_but_self(void);
+void lapic_send_ipi_all_but_self(uint8_t vector);
 
 #endif

@@ -19,6 +19,7 @@ long futex(volatile uint32_t *addr, int op, uint32_t val, uint64_t timeout_ms)
 }
 
 int gettid(void) { return (int)nova_syscall(SYS_GETTID, 0, 0, 0); }
+int getcpu(void) { return (int)nova_syscall(SYS_GETCPU, 0, 0, 0); }
 
 void thread_exit(int code)
 {

@@ -43,6 +43,7 @@
 #define SYS_FUTEX       28
 #define SYS_SET_TLS     29
 #define SYS_GETTID      30
+#define SYS_GETCPU      31
 
 #define PROT_WRITE 1
 #define PROT_EXEC  2
@@ -172,6 +173,7 @@ int mprotect(void *addr, size_t len, int prot);
  * -E_TIMEDOUT. WAKE: wake up to val waiters -> count. */
 long futex(volatile uint32_t *addr, int op, uint32_t val, uint64_t timeout_ms);
 int gettid(void);
+int getcpu(void);           /* CPU the caller is running on (informative) */
 __attribute__((noreturn)) void thread_exit(int code);
 
 typedef struct nova_thread {

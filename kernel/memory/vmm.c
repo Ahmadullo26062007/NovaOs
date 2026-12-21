@@ -14,6 +14,7 @@
 #include <nova/spinlock.h>
 #include <nova/string.h>
 #include <nova/heap.h>
+#include <nova/smp.h>
 #include <nova/vmm.h>
 
 /* Page table entry bits */
@@ -444,29 +445,42 @@ bool vmm_space_protect(struct address_space *as, uint64_t virt, size_t len,
             invlpg(p);
     }
     spin_unlock_irqrestore(&vmm_lock, f);
+    smp_tlb_shootdown();                 /* other threads may run elsewhere */
     return true;
 }
 
-/* Unmaps and frees every page in the range that holds a frame. */
+/* Unmaps and frees every page in the range that holds a frame.
+ * Frames are only freed after every other CPU has flushed its TLB, in
+ * batches (no allocation under vmm_lock: the heap itself maps pages). */
 size_t vmm_space_unmap(struct address_space *as, uint64_t virt, size_t len)
 {
     if (len == 0 || virt >= VMM_USER_TOP || len > VMM_USER_TOP - virt)
         return 0;
     size_t freed = 0;
-    uint64_t f = spin_lock_irqsave(&vmm_lock);
-    for (uint64_t p = ALIGN_DOWN(virt, PAGE_SIZE); p < virt + len; p += PAGE_SIZE) {
-        uint64_t *pte = user_leaf(as, p);
-        if (!pte)
+    uint64_t p = ALIGN_DOWN(virt, PAGE_SIZE), end = virt + len;
+    while (p < end) {
+        uint64_t batch[64];
+        unsigned n = 0;
+        uint64_t f = spin_lock_irqsave(&vmm_lock);
+        for (; p < end && n < 64; p += PAGE_SIZE) {
+            uint64_t *pte = user_leaf(as, p);
+            if (!pte)
+                continue;
+            batch[n++] = *pte & PTE_ADDR;
+            *pte = 0;
+            if (read_cr3() == as->pml4_phys)
+                invlpg(p);
+            if (as->user_pages)
+                as->user_pages--;
+        }
+        spin_unlock_irqrestore(&vmm_lock, f);
+        if (!n)
             continue;
-        pmm_free_page(*pte & PTE_ADDR);
-        *pte = 0;
-        if (read_cr3() == as->pml4_phys)
-            invlpg(p);
-        freed++;
-        if (as->user_pages)
-            as->user_pages--;
+        smp_tlb_shootdown();             /* nobody can still reach the frames */
+        for (unsigned i = 0; i < n; i++)
+            pmm_free_page(batch[i]);
+        freed += n;
     }
-    spin_unlock_irqrestore(&vmm_lock, f);
     return freed;
 }
 

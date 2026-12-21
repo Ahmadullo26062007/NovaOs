@@ -103,8 +103,7 @@ void tss_set_kernel_stack(struct gdt_cpu *g, uint64_t rsp0)
     g->tss.rsp[0] = rsp0;
 }
 
-/* Ring-0 stack for interrupts that arrive while the BSP runs user code. */
-void tss_set_rsp0(uint64_t rsp0)
+struct gdt_cpu *gdt_bsp_tables(void)
 {
-    bsp_tables.tss.rsp[0] = rsp0;
+    return &bsp_tables;
 }

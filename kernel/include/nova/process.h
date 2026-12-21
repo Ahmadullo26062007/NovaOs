@@ -75,7 +75,13 @@ int64_t process_thread_create(struct process *p, uint64_t entry, uint64_t stack,
 NOVA_NORETURN void process_thread_exit(int code);
 struct process *process_current(void);
 
-/* Iteration for "ps". */
+/* Iteration (do not dereference across time: use process_info). */
 struct process *process_at(size_t index);
+struct process_info {
+    uint32_t pid, nthreads;
+    char name[32];
+};
+/* Snapshot of the index-th process, taken under the process lock. */
+bool process_info(size_t index, struct process_info *out);
 
 #endif

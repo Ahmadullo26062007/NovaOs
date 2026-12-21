@@ -9,6 +9,7 @@
 #include <nova/display.h>
 #include <nova/kprintf.h>
 #include <nova/version.h>
+#include <nova/spinlock.h>
 #include <nova/wm.h>
 
 #define MAX_DAMAGE 32
@@ -17,6 +18,7 @@ static struct surface *back;
 static struct surface background;
 static struct rect damage[MAX_DAMAGE];
 static int damage_count;
+static spinlock_t damage_lock = SPINLOCK_INIT;   /* console output on any CPU */
 static int32_t cursor_x, cursor_y;
 static uint64_t frames;
 
@@ -104,9 +106,9 @@ void compositor_damage(struct rect r)
     r = rect_intersect(r, rect_make(0, 0, back->w, back->h));
     if (rect_empty(r))
         return;
-    uint64_t f = irq_save();
+    uint64_t f = spin_lock_irqsave(&damage_lock);
     damage_locked(r);
-    irq_restore(f);
+    spin_unlock_irqrestore(&damage_lock, f);
 }
 
 static void damage_locked(struct rect r)
@@ -145,12 +147,12 @@ void compositor_render(void)
         return;
     /* Copy the list: drawing must not see rectangles added meanwhile. */
     struct rect list[MAX_DAMAGE];
-    uint64_t f = irq_save();
+    uint64_t f = spin_lock_irqsave(&damage_lock);
     int n = damage_count;
     for (int i = 0; i < n; i++)
         list[i] = damage[i];
     damage_count = 0;
-    irq_restore(f);
+    spin_unlock_irqrestore(&damage_lock, f);
 
     for (int i = 0; i < n; i++) {
         struct rect r = list[i];

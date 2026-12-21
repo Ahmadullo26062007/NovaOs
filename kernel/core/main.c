@@ -198,8 +198,8 @@ void kmain(const struct boot_info *info)
     shell_banner();
     status_ok("Framebuffer %lux%lu, %u bpp", fb->width, fb->height, fb->bpp);
 
-    smp_init_bsp(info);
     gdt_init();
+    smp_init_bsp(info);   /* after the GDT: reloading GS clears its base */
     status_ok("GDT + TSS loaded (IST stacks for #DF, NMI, #MC)");
 
     idt_init();

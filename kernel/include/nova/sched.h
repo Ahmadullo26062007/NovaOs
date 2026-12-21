@@ -38,6 +38,7 @@ struct thread {
     int wait_result;              /* 0 = woken, -110 = timed out */
     struct thread *proc_next;     /* other threads of the same process */
     volatile bool kill_pending;   /* exit at the next return to user mode */
+    uint32_t cpu_index;           /* CPU it last ran on */
     struct thread *next;          /* ready queue / sleep list */
     struct thread *all_next;      /* list of all threads */
 };
@@ -50,10 +51,10 @@ struct thread *thread_create(const char *name, void (*fn)(void *), void *arg);
 /* Same, for the thread of a user process (proc is set before it can run). */
 struct thread *thread_create_for(const char *name, void (*fn)(void *), void *arg,
                                  struct process *proc);
-/* Blocks the current thread until sched_wake() with the same key, or the
- * timeout (ms, 0 = none). Must be called with interrupts disabled (so a
- * caller can check a condition atomically). Returns 0 or -110 (timeout). */
-int sched_block_locked(uint64_t key1, uint64_t key2, uint64_t timeout_ms);
+/* Futex wait: blocks while the user word at uaddr equals val (checked
+ * atomically with the wait). 0 = woken, -11 changed, -110 timeout,
+ * -4 interrupted (kill), -14 bad address. */
+int sched_futex_wait(uint64_t key1, uint64_t uaddr, uint32_t val, uint64_t timeout_ms);
 /* Wakes up to `max` threads blocked on the key; returns how many. */
 int sched_wake(uint64_t key1, uint64_t key2, int max);
 
@@ -74,8 +75,15 @@ void sched_tick(void);
 /* Called at the end of every interrupt: switches if a reschedule is due. */
 void sched_preempt_point(void);
 
-/* Iterates all live threads (for "ps"); returns NULL at the end. */
-struct thread *sched_thread_at(size_t index);
+/* Snapshot of a thread for "ps" (copied under the lock: safe on SMP). */
+struct thread_info {
+    uint32_t tid, pid, state, cpu;
+    uint64_t ticks;
+    char name[24];
+};
+bool sched_thread_info(size_t index, struct thread_info *out);
+/* An application processor turns its boot context into its idle thread. */
+void sched_ap_enter(void);
 uint64_t sched_switch_count(void);
 
 /* Architecture hook: called with the next thread before switching to it

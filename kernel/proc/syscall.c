@@ -7,6 +7,7 @@
 #include <nova/kprintf.h>
 #include <nova/process.h>
 #include <nova/sched.h>
+#include <nova/smp.h>
 #include <nova/syscall.h>
 #include <nova/timer.h>
 #include <nova/vmm.h>
@@ -31,9 +32,9 @@ struct syscall_frame {
 };
 
 extern void syscall_entry(void);
-extern uint64_t syscall_kernel_rsp;
 
-void syscall_init(void)
+/* SYSCALL MSRs are per CPU: every CPU that may run user code needs them. */
+void syscall_init_cpu(void)
 {
     wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_SCE);
     /* STAR[47:32]: kernel CS (SS = +8). STAR[63:48]: base for SYSRET:
@@ -42,6 +43,11 @@ void syscall_init(void)
     wrmsr(MSR_LSTAR, (uint64_t)syscall_entry);
     /* Clear IF, DF, TF and AC on entry. */
     wrmsr(MSR_FMASK, (1u << 9) | (1u << 10) | (1u << 8) | (1u << 18));
+}
+
+void syscall_init(void)
+{
+    syscall_init_cpu();
     klog("syscall", "SYSCALL/SYSRET enabled, %d calls", SYS_COUNT);
 }
 
@@ -55,9 +61,10 @@ void arch_thread_switch(struct thread *prev, struct thread *next)
     if (next->fpu)
         fpu_restore(next->fpu);
     if (next->kstack) {
+        struct cpu *c = this_cpu();
         uint64_t top = (uint64_t)next->kstack + KSTACK_SIZE;
-        tss_set_rsp0(top);
-        syscall_kernel_rsp = top;
+        tss_set_kernel_stack(c->arch, top);    /* interrupts from ring 3 */
+        c->kernel_rsp = top;                   /* SYSCALL entry (gs:8) */
     }
     vmm_space_activate(next->proc ? next->proc->as : NULL);
     if (next->proc || prev->fs_base)
@@ -200,24 +207,7 @@ static int64_t sys_futex(struct process *p, uint64_t addr, uint64_t op, uint64_t
         return sched_wake((uint64_t)p, addr, val > 0x7FFFFFFF ? 0x7FFFFFFF : (int)val);
     if (op != FUTEX_WAIT)
         return -E_INVAL;
-    /* Check and block atomically (single-CPU scheduling, interrupts off). */
-    uint64_t f = irq_save();
-    uint32_t cur;
-    if (copy_from_user(&cur, addr, 4)) {
-        irq_restore(f);
-        return -E_FAULT;
-    }
-    if (cur != (uint32_t)val) {
-        irq_restore(f);
-        return -E_AGAIN;
-    }
-    if (sched_current()->kill_pending) {
-        irq_restore(f);
-        return -E_INTR;
-    }
-    int r = sched_block_locked((uint64_t)p, addr, timeout_ms);
-    irq_restore(f);
-    return r;
+    return sched_futex_wait((uint64_t)p, addr, (uint32_t)val, timeout_ms);
 }
 
 static int64_t sys_write(struct process *p, uint64_t fd, uint64_t buf, uint64_t len)
@@ -452,6 +442,9 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
         break;
     case SYS_GETTID:
         r = sched_current()->tid;
+        break;
+    case SYS_GETCPU:
+        r = this_cpu()->index;
         break;
     case SYS_WIN_DESTROY:
         r = uwin_destroy(p, (uint32_t)f->rdi);

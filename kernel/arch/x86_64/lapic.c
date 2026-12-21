@@ -5,6 +5,7 @@
 #include <arch/x86_64/pit.h>
 #include <nova/kprintf.h>
 #include <nova/smp.h>
+#include <nova/sched.h>
 #include <nova/timer.h>
 #include <nova/vmm.h>
 
@@ -77,10 +78,12 @@ void lapic_disable_virtual_wire(void)
 static void lapic_timer_irq(struct interrupt_frame *f)
 {
     (void)f;
-    struct cpu *c = smp_current();
+    struct cpu *c = this_cpu();
     c->local_ticks++;
     if (c->index == 0)
-        timer_tick();
+        timer_tick();                     /* global clock + BSP scheduling */
+    else
+        sched_tick();                     /* this AP's time slice */
     lapic_eoi();
 }
 
@@ -165,6 +168,17 @@ void lapic_send_nmi_all_but_self(void)
     wr(LAPIC_ICR_HIGH, 0);
     /* delivery mode NMI (100b), level assert, shorthand "all excluding self" */
     wr(LAPIC_ICR_LOW, (4u << 8) | (1u << 14) | (3u << 18));
+    for (int i = 0; i < 100000 && (rd(LAPIC_ICR_LOW) & (1u << 12)); i++)
+        cpu_pause();
+}
+
+void lapic_send_ipi_all_but_self(uint8_t vector)
+{
+    if (!regs)
+        return;
+    wr(LAPIC_ICR_HIGH, 0);
+    /* fixed delivery, level assert, shorthand "all excluding self" */
+    wr(LAPIC_ICR_LOW, vector | (1u << 14) | (3u << 18));
     for (int i = 0; i < 100000 && (rd(LAPIC_ICR_LOW) & (1u << 12)); i++)
         cpu_pause();
 }
