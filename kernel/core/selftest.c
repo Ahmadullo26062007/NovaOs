@@ -145,6 +145,34 @@ bool selftest_gfx(void)
     return true;
 }
 
+bool selftest_address_space(void)
+{
+    size_t free0 = pmm_free_count();
+    struct address_space *as = vmm_space_create();
+    CHECK(as);
+    uint64_t frame = pmm_alloc_page_zeroed();
+    CHECK(frame);
+    const uint64_t uva = 0x400000;
+    CHECK(vmm_space_map(as, uva, frame, VMM_WRITE));
+    CHECK(!vmm_space_map(as, 0xffff800000001000ull, frame, 0));   /* kernel half refused */
+    CHECK(vmm_space_translate(as, uva + 8) == frame + 8);
+    CHECK(vmm_space_check(as, uva, 4096, true));
+    CHECK(!vmm_space_check(as, uva, 4097, false));                /* crosses into unmapped */
+    CHECK(!vmm_space_check(as, (uint64_t)__text_start, 1, false)); /* kernel is not user */
+
+    vmm_space_activate(as);
+    *(volatile uint64_t *)uva = 0xABCDEF;                         /* through the new tables */
+    CHECK(*(volatile uint64_t *)((uint8_t *)__text_start) != 0);  /* kernel still mapped */
+    vmm_space_activate(NULL);
+    CHECK(*(volatile uint64_t *)phys_to_virt(frame) == 0xABCDEF);
+    CHECK(vmm_translate(uva) == (uint64_t)-1);                     /* not in kernel space */
+
+    vmm_space_destroy(as);                                        /* frees frame + tables */
+    CHECK(pmm_free_count() == free0);
+    klog("test", "address spaces: create/map/check/activate/destroy OK");
+    return true;
+}
+
 /* Scheduler: one thread yields cooperatively, one spins without ever
  * yielding — the spinner only makes progress if preemption works, and the
  * yielder only runs while the spinner exists if the spinner is preempted. */

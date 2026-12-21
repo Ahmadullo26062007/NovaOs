@@ -13,6 +13,7 @@
 #include <nova/pmm.h>
 #include <nova/spinlock.h>
 #include <nova/string.h>
+#include <nova/heap.h>
 #include <nova/vmm.h>
 
 /* Page table entry bits */
@@ -81,9 +82,10 @@ static inline size_t idx(uint64_t virt, int level)
 }
 
 /* Walks to the PT/PD entry for `virt`; level 0 = 4K PTE, level 1 = 2M PDE. */
-static uint64_t *walk(uint64_t virt, int level, bool create, bool user)
+static uint64_t *walk_in(uint64_t *root, uint64_t virt, int level, bool create,
+                         bool user)
 {
-    uint64_t *t = pml4;
+    uint64_t *t = root;
     for (int l = 3; l > level; l--) {
         t = next_table(t, idx(virt, l), create, user);
         if (!t)
@@ -92,17 +94,27 @@ static uint64_t *walk(uint64_t virt, int level, bool create, bool user)
     return &t[idx(virt, level)];
 }
 
-static bool map_4k(uint64_t virt, uint64_t phys, uint32_t flags)
+static uint64_t *walk(uint64_t virt, int level, bool create, bool user)
 {
-    uint64_t *pte = walk(virt, 0, true, flags & VMM_USER);
+    return walk_in(pml4, virt, level, create, user);
+}
+
+static bool map_4k_in(uint64_t *root, uint64_t virt, uint64_t phys, uint32_t flags)
+{
+    uint64_t *pte = walk_in(root, virt, 0, true, flags & VMM_USER);
     if (!pte) {
         /* Either out of memory or already inside a 2 MiB mapping. */
-        uint64_t *pde = walk(virt, 1, false, false);
+        uint64_t *pde = walk_in(root, virt, 1, false, false);
         return pde && (*pde & PTE_P) && (*pde & PTE_PS);
     }
     *pte = (phys & PTE_ADDR) | leaf_flags(flags);
     pages_4k++;
     return true;
+}
+
+static bool map_4k(uint64_t virt, uint64_t phys, uint32_t flags)
+{
+    return map_4k_in(pml4, virt, phys, flags);
 }
 
 static bool map_2m(uint64_t virt, uint64_t phys, uint32_t flags)
@@ -269,4 +281,124 @@ void *vmm_map_mmio(uint64_t phys, size_t size)
         if (!vmm_map_page(virt + (p - base), p, VMM_WRITE | VMM_UC))
             panic("vmm: cannot map MMIO %#lx", p);
     return (void *)(virt + (phys - base));
+}
+
+/* ------------------------------------------------------------ address spaces */
+
+struct address_space {
+    uint64_t pml4_phys;
+    uint64_t *pml4;
+    size_t user_pages;
+};
+
+struct address_space *vmm_space_create(void)
+{
+    struct address_space *as = kcalloc(1, sizeof(*as));
+    if (!as)
+        return NULL;
+    as->pml4_phys = pmm_alloc_page_zeroed();
+    if (!as->pml4_phys) {
+        kfree(as);
+        return NULL;
+    }
+    as->pml4 = phys_to_virt(as->pml4_phys);
+    /* Share the kernel half: all 256 kernel PDPTs already exist, so later
+     * kernel mappings show up in every address space automatically. */
+    for (size_t i = 256; i < 512; i++)
+        as->pml4[i] = pml4[i];
+    return as;
+}
+
+bool vmm_space_map(struct address_space *as, uint64_t virt, uint64_t phys,
+                   uint32_t flags)
+{
+    if (virt >= VMM_USER_TOP)
+        return false;
+    uint64_t f = spin_lock_irqsave(&vmm_lock);
+    bool ok = map_4k_in(as->pml4, ALIGN_DOWN(virt, PAGE_SIZE), phys, flags | VMM_USER);
+    if (ok)
+        as->user_pages++;
+    spin_unlock_irqrestore(&vmm_lock, f);
+    return ok;
+}
+
+/* Leaf PTE for a user address, only if every level allows user access. */
+static uint64_t user_pte(struct address_space *as, uint64_t virt)
+{
+    uint64_t *t = as->pml4;
+    for (int l = 3; l >= 0; l--) {
+        uint64_t e = t[idx(virt, l)];
+        if (!(e & PTE_P) || !(e & PTE_U) || (e & PTE_PS))
+            return 0;
+        if (l == 0)
+            return e;
+        t = phys_to_virt(e & PTE_ADDR);
+    }
+    return 0;
+}
+
+bool vmm_space_check(struct address_space *as, uint64_t virt, size_t len,
+                     bool write)
+{
+    if (len == 0)
+        return true;
+    if (virt >= VMM_USER_TOP || len > VMM_USER_TOP - virt)
+        return false;
+    for (uint64_t p = ALIGN_DOWN(virt, PAGE_SIZE); p < virt + len; p += PAGE_SIZE) {
+        uint64_t e = user_pte(as, p);
+        if (!e || (write && !(e & PTE_W)))
+            return false;
+    }
+    return true;
+}
+
+uint64_t vmm_space_translate(struct address_space *as, uint64_t virt)
+{
+    uint64_t e = user_pte(as, virt);
+    return e ? (e & PTE_ADDR) + (virt & (PAGE_SIZE - 1)) : (uint64_t)-1;
+}
+
+void vmm_space_activate(struct address_space *as)
+{
+    uint64_t want = as ? as->pml4_phys : pml4_phys;
+    if (read_cr3() != want)
+        write_cr3(want);
+}
+
+/* Frees every user page and page table (the kernel half is shared). */
+void vmm_space_destroy(struct address_space *as)
+{
+    if (read_cr3() == as->pml4_phys)
+        write_cr3(pml4_phys);
+    for (size_t i4 = 0; i4 < 256; i4++) {
+        uint64_t e4 = as->pml4[i4];
+        if (!(e4 & PTE_P))
+            continue;
+        uint64_t *pdpt = phys_to_virt(e4 & PTE_ADDR);
+        for (size_t i3 = 0; i3 < 512; i3++) {
+            uint64_t e3 = pdpt[i3];
+            if (!(e3 & PTE_P) || (e3 & PTE_PS))
+                continue;
+            uint64_t *pd = phys_to_virt(e3 & PTE_ADDR);
+            for (size_t i2 = 0; i2 < 512; i2++) {
+                uint64_t e2 = pd[i2];
+                if (!(e2 & PTE_P) || (e2 & PTE_PS))
+                    continue;
+                uint64_t *pt = phys_to_virt(e2 & PTE_ADDR);
+                for (size_t i1 = 0; i1 < 512; i1++)
+                    if (pt[i1] & PTE_P)
+                        pmm_free_page(pt[i1] & PTE_ADDR);
+                pmm_free_page(e2 & PTE_ADDR);
+            }
+            pmm_free_page(e3 & PTE_ADDR);
+        }
+        pmm_free_page(e4 & PTE_ADDR);
+    }
+    pmm_free_page(as->pml4_phys);
+    kfree(as);
+}
+
+size_t vmm_space_pages(const struct address_space *as)
+{
+    return as->user_pages;
 }
