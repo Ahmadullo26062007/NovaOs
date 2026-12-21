@@ -83,10 +83,9 @@ for ((i = 0; i < TIMEOUT * 4; i++)); do
 done
 
 keys_ok=1
-if [ "$ok" = 1 ] && [ -n "${KEYS:-}" ]; then
-    keys_ok=0
-    # Keys are only useful once the shell runs (the expected string may
-    # appear earlier in the boot log).
+if [ "$ok" = 1 ] && { [ -n "${KEYS:-}" ] || [ -n "${MON_CMDS:-}" ]; }; then
+    # Input is only useful once the shell/desktop runs (the expected string
+    # may appear earlier in the boot log).
     for ((i = 0; i < TIMEOUT * 4; i++)); do
         grep -qF "Welcome to NovaOS!" "$SERIAL" && break
         sleep 0.25
@@ -96,6 +95,9 @@ if [ "$ok" = 1 ] && [ -n "${KEYS:-}" ]; then
         IFS=';' read -ra cmds <<< "$MON_CMDS"
         for c in "${cmds[@]}"; do monitor "$c"; sleep 0.3; done
     fi
+fi
+if [ "$ok" = 1 ] && [ -n "${KEYS:-}" ]; then
+    keys_ok=0
     for k in $KEYS; do monitor "sendkey $k"; sleep 0.08; done
     for ((i = 0; i < 40; i++)); do
         if grep -qF "${KEYS_EXPECT:?KEYS_EXPECT required with KEYS}" "$SERIAL"; then keys_ok=1; break; fi

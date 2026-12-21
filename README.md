@@ -4,7 +4,7 @@ NovaOS — noldan yozilayotgan, x86_64 uchun mustaqil operatsion tizim.
 Kernel C va Assembly'da yozilgan, Limine bootloader orqali yuklanadi.
 Bu Linux distributivi emas: hech qanday host kutubxonasi kernelga bog'lanmaydi.
 
-**Joriy holat:** v0.3 — Phase 3 (Hardware) yakunlandi. Keyingisi: Phase 4 (Graphics).
+**Joriy holat:** v0.4 — Phase 4 (Graphics) yakunlandi: desktop, oynalar, taskbar, sichqoncha. Keyingisi: Phase 5 (Userspace).
 
 ## Tez boshlash
 
@@ -20,9 +20,13 @@ make test-faults          # exception/himoya testlari (7 ta alohida kernel)
 
 ### NovaOS ichida va QEMU'dan chiqish
 
+NovaOS desktop bilan ochiladi. Oynani sarlavhasidan sudrang, pastdagi **Nova**
+tugmasi — start menyu. QEMU oynasida sichqonchani ishlatish uchun oyna ichiga
+bosing; sichqonchani qaytarib olish — **Ctrl+Alt+G**.
+
 Shell buyruqlari: `help`, `mem`, `uptime`, `irq`, `acpi`, `cpus`, `lspci`, `lsusb`,
 `mouse`, `lsblk`,
-`readsec <lba>`, `clear`,
+`readsec <lba>`, `clear`, `crash`,
 `exit` / `shutdown` / `poweroff` (ACPI orqali o'chirish — QEMU oynasi yopiladi),
 `reboot`.
 
@@ -59,7 +63,8 @@ NovaOS/
 │   ├── interrupts/            umumiy IRQ jadvali
 │   ├── drivers/               serial, timer, input (PS/2 + umumiy bufer), pci,
 │   │                          storage (AHCI), block, usb (xHCI + HID)
-│   ├── graphics/              framebuffer, matn konsoli, Terminus shrifti
+│   ├── graphics/              gfx, display, compositor, wm, konsol, shrift
+│   ├── apps/                  shell, Terminal, System Monitor, About
 │   ├── lib/                   memcpy/memset/..., printf formatlovchi
 │   ├── include/nova/          kernelning umumiy headerlari
 │   ├── include/arch/x86_64/   CPU, port I/O, GDT, IDT
@@ -71,7 +76,7 @@ NovaOS/
 ```
 
 Batafsil: [docs/building.md](docs/building.md), [docs/phase1-boot.md](docs/phase1-boot.md),
-[docs/phase2-core.md](docs/phase2-core.md), [docs/phase3-hardware.md](docs/phase3-hardware.md),
+[docs/phase2-core.md](docs/phase2-core.md), [docs/phase3-hardware.md](docs/phase3-hardware.md), [docs/phase4-graphics.md](docs/phase4-graphics.md),
 [docs/third-party.md](docs/third-party.md).
 
 ## Yo'l xaritasi
@@ -79,7 +84,7 @@ Batafsil: [docs/building.md](docs/building.md), [docs/phase1-boot.md](docs/phase
 1. **Bootable Kernel** — Limine, serial log, framebuffer matn, panic ✅
 2. **Core Kernel** — GDT, IDT, interrupts, PMM, VMM, heap, timer, klaviatura ✅
 3. **Hardware** — ACPI, I/O APIC, LAPIC timer, PCI, AHCI, SMP, USB (xHCI + HID) ✅ (NVMe, USB hub'lar — keyinroq)
-4. Graphics — compositor, window manager, sichqoncha, desktop
+4. **Graphics** — compositor, window manager, sichqoncha, desktop, taskbar ✅
 5. Userspace — syscalls, jarayonlar, scheduler, ELF loader
 6. Ilovalar va o'yinlar — SDK, audio, grafik API
 7. Windows moslik qatlami — PE loader, Win32 API

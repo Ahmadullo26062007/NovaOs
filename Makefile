@@ -234,11 +234,20 @@ test: $(ISO)
 	    tools/qemu-test.sh uefi $(ISO) $(BUILD_DIR)/test-usb "1 keyboard(s), 1 mouse/mice"
 	QEMU_EXTRA="-device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0" \
 	    MON_CMDS="mouse_move 40 30;mouse_button 1;mouse_button 0;device_add usb-kbd,id=k2,bus=xhci.0" \
-	    KEYS="m o u s e ret" KEYS_EXPECT="mouse: x=40 y=30" \
+	    KEYS="m o u s e ret" KEYS_EXPECT="mouse: x=680 y=430" \
 	    tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test-usb-hotplug "Welcome to NovaOS!"
 	QEMU_EXTRA="-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,usb_version=1" \
 	    KEYS="u p t i m e ret" KEYS_EXPECT="command: 'uptime'" \
 	    tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test-usb-fs "full-speed device"
+	@# Desktop: drag, close, start menu, taskbar focus/minimise, typing; a
+	@# panic on top of the desktop; and text mode (gui=off).
+	tools/test-desktop.sh $(ISO) $(BUILD_DIR)/test-gui
+	KEYS="c r a s h ret" KEYS_EXPECT="crash requested from the shell" \
+	    tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test-gui-panic "desktop started"
+	@$(MAKE) -s KTEST=textmode iso >/dev/null
+	KEYS="h e l p ret" KEYS_EXPECT="command: 'help'" \
+	    tools/qemu-test.sh bios $(BUILD_DIR)/novaos-ktest-textmode.iso $(BUILD_DIR)/test-textmode "Welcome to NovaOS!"
+	@! grep -q "desktop started" $(BUILD_DIR)/test-textmode/serial-bios.log
 	@# Fallback interrupt hardware (8259 PIC + PIT), forced by a test build.
 	@$(MAKE) -s KTEST=legacy iso >/dev/null
 	KEYS="$(TEST_KEYS)" KEYS_EXPECT="command: 'x'" \

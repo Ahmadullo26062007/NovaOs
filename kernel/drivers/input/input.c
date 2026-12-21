@@ -4,6 +4,7 @@
 #include <nova/kprintf.h>
 #include <nova/mouse.h>
 #include <nova/spinlock.h>
+#include <stdbool.h>
 
 #define BUF_SIZE 256
 
@@ -37,6 +38,30 @@ bool keyboard_getchar(char *out)
 static struct mouse_state mouse;
 static spinlock_t mouse_lock = SPINLOCK_INIT;
 
+#define EVENT_RING 128
+static struct mouse_event events[EVENT_RING];
+static unsigned ev_head, ev_tail;
+
+void mouse_set_position(int32_t x, int32_t y)
+{
+    uint64_t f = spin_lock_irqsave(&mouse_lock);
+    mouse.x = x;
+    mouse.y = y;
+    spin_unlock_irqrestore(&mouse_lock, f);
+}
+
+bool mouse_poll_event(struct mouse_event *out)
+{
+    uint64_t f = spin_lock_irqsave(&mouse_lock);
+    bool ok = ev_tail != ev_head;
+    if (ok) {
+        *out = events[ev_tail];
+        ev_tail = (ev_tail + 1) % EVENT_RING;
+    }
+    spin_unlock_irqrestore(&mouse_lock, f);
+    return ok;
+}
+
 void mouse_report(int32_t dx, int32_t dy, uint32_t buttons)
 {
     uint64_t f = spin_lock_irqsave(&mouse_lock);
@@ -51,10 +76,16 @@ void mouse_report(int32_t dx, int32_t dy, uint32_t buttons)
     mouse.buttons = buttons;
     mouse.events++;
     struct mouse_state snap = mouse;
+    unsigned next = (ev_head + 1) % EVENT_RING;
+    if (next != ev_tail) {               /* drop when the consumer lags */
+        events[ev_head] = (struct mouse_event){ snap.x, snap.y, buttons };
+        ev_head = next;
+    }
     spin_unlock_irqrestore(&mouse_lock, f);
 
-    klog("mouse", "dx=%d dy=%d -> (%d, %d) buttons=%#x%s", dx, dy, snap.x,
-         snap.y, buttons, changed ? " (changed)" : "");
+    /* Logging every motion would make the UI crawl (115200 baud serial). */
+    if (changed)
+        klog("mouse", "(%d, %d) buttons=%#x", snap.x, snap.y, buttons);
 }
 
 void mouse_get(struct mouse_state *out)

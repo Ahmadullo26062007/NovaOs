@@ -223,8 +223,8 @@ void ktest_run(void)
     const char *t = NOVA_KTEST;
     klog("ktest", "running fault test '%s'", t);
 
-    if (!strcmp(t, "legacy")) {
-        return;   /* not a fault test: forces irq=pic timer=pit (see kmain) */
+    if (!strcmp(t, "legacy") || !strcmp(t, "textmode")) {
+        return;   /* not fault tests: they only add command-line options */
     } else if (!strcmp(t, "panic")) {
         panic("panic test requested (built with KTEST=panic)");
     } else if (!strcmp(t, "int3")) {

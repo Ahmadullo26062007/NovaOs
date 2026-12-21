@@ -1,0 +1,213 @@
+/* NovaOS — kernel command shell (until userspace exists in Phase 5).
+ *
+ * Output goes through kprintf, i.e. to whatever the console currently
+ * targets: the framebuffer in text mode, the Terminal window on the desktop.
+ */
+#include <stdint.h>
+#include <arch/x86_64/cpu.h>
+#include <nova/acpi.h>
+#include <nova/blockdev.h>
+#include <nova/console.h>
+#include <nova/format.h>
+#include <nova/heap.h>
+#include <nova/irq.h>
+#include <nova/kprintf.h>
+#include <nova/mouse.h>
+#include <nova/panic.h>
+#include <nova/pci.h>
+#include <nova/pmm.h>
+#include <nova/power.h>
+#include <nova/shell.h>
+#include <nova/smp.h>
+#include <nova/string.h>
+#include <nova/timer.h>
+#include <nova/usb.h>
+#include <nova/version.h>
+
+static char line[128];
+static size_t len;
+
+void shell_banner(void)
+{
+    console_set_color(CONSOLE_ACCENT, CONSOLE_BG);
+    console_set_scale(3);
+    console_write_centered("NOVA OS");
+    console_set_scale(1);
+    console_set_color(CONSOLE_DIM, CONSOLE_BG);
+    console_write_centered("Version " NOVA_VERSION_STRING);
+    console_write("\n");
+}
+
+static void prompt(void)
+{
+    console_set_color(CONSOLE_ACCENT, CONSOLE_BG);
+    console_write("nova> ");
+    console_set_color(CONSOLE_FG, CONSOLE_BG);
+}
+
+/* Returns 0 if `s` starts with `prefix` (strncmp-like convention). */
+static int strncmp_prefix(const char *s, const char *prefix)
+{
+    while (*prefix)
+        if (*s++ != *prefix++)
+            return 1;
+    return 0;
+}
+
+static void cmd_readsec(const char *arg)
+{
+    uint64_t lba = 0;
+    if (!*arg) {
+        kprintf("usage: readsec <lba>\n");
+        return;
+    }
+    for (; *arg; arg++) {
+        if (*arg < '0' || *arg > '9') {
+            kprintf("readsec: '%s' is not a number\n", arg);
+            return;
+        }
+        lba = lba * 10 + (uint64_t)(*arg - '0');
+    }
+    struct block_device *b = blockdev_get(0);
+    if (!b) {
+        kprintf("no disk\n");
+        return;
+    }
+    uint8_t *buf = kmalloc(b->sector_size);
+    if (!buf)
+        return;
+    if (blockdev_read(b, lba, 1, buf) != 0) {
+        kprintf("%s: read of LBA %lu failed\n", b->name, lba);
+    } else {
+        kprintf("%s LBA %lu:\n", b->name, lba);
+        for (int row = 0; row < 4; row++) {
+            kprintf("%04x ", row * 16);
+            for (int i = 0; i < 16; i++)
+                kprintf(" %02x", buf[row * 16 + i]);
+            kprintf("  ");
+            for (int i = 0; i < 16; i++) {
+                char c = (char)buf[row * 16 + i];
+                kprintf("%c", (c >= 32 && c < 127) ? c : '.');
+            }
+            kprintf("\n");
+        }
+    }
+    kfree(buf);
+}
+
+static void run_command(const char *cmd)
+{
+    klog("shell", "command: '%s'", cmd);
+    if (cmd[0] == '\0') {
+        return;
+    } else if (!strcmp(cmd, "help")) {
+        kprintf("commands: help, mem, uptime, irq, acpi, cpus, lspci, lsusb,\n"
+                "          mouse, lsblk,\n"
+                "          readsec <lba> (first disk), clear,\n"
+                "          shutdown (or exit, poweroff), reboot, crash\n");
+    } else if (!strcmp(cmd, "mem")) {
+        struct heap_stats hs;
+        heap_get_stats(&hs);
+        kprintf("physical: %zu / %zu pages free (%zu MiB free)\n",
+                pmm_free_count(), pmm_total_pages(),
+                (size_t)((pmm_free_count() * PAGE_SIZE) >> 20));
+        kprintf("heap: %zu KiB mapped, %zu B used, %zu B free in %zu blocks\n",
+                hs.mapped_bytes >> 10, hs.used_bytes, hs.free_bytes,
+                hs.block_count);
+    } else if (!strcmp(cmd, "uptime")) {
+        uint64_t ms = timer_uptime_ms();
+        kprintf("uptime: %lu.%03lu s (%lu ticks, %s at %u Hz)\n", ms / 1000,
+                ms % 1000, timer_ticks(), timer_source(), timer_frequency());
+    } else if (!strcmp(cmd, "irq")) {
+        kprintf("mode: %s; timer ticks: %lu (%s); IRQ0: %lu, IRQ1 keyboard: %lu\n",
+                arch_irq_uses_ioapic() ? "I/O APIC" : "8259 PIC",
+                timer_ticks(), timer_source(), irq_count(IRQ_TIMER),
+                irq_count(IRQ_KEYBOARD));
+    } else if (!strcmp(cmd, "acpi")) {
+        if (!acpi_available()) {
+            kprintf("ACPI not available\n");
+            return;
+        }
+        const struct acpi_madt_info *m = acpi_madt();
+        kprintf("CPUs: %u (APIC ids:", m->cpu_count);
+        for (uint32_t i = 0; i < m->cpu_count; i++)
+            kprintf(" %u", m->cpu_apic_ids[i]);
+        kprintf("), LAPIC at %#x\n", m->lapic_phys);
+        for (uint32_t i = 0; i < m->ioapic_count; i++)
+            kprintf("I/O APIC %u at %#x, GSI base %u\n", m->ioapics[i].id,
+                    m->ioapics[i].phys_addr, m->ioapics[i].gsi_base);
+        for (uint32_t i = 0; i < m->override_count; i++)
+            kprintf("ISA IRQ %u -> GSI %u\n", m->overrides[i].source_irq,
+                    m->overrides[i].gsi);
+    } else if (!strcmp(cmd, "lspci")) {
+        for (size_t i = 0; i < pci_device_count(); i++) {
+            struct pci_device *d = pci_device_at(i);
+            kprintf("%02x:%02x.%u %04x:%04x %s\n", d->bus, d->dev, d->func,
+                    d->vendor_id, d->device_id,
+                    pci_class_name(d->class_code, d->subclass, d->prog_if));
+        }
+    } else if (!strcmp(cmd, "cpus")) {
+        for (uint32_t i = 0; i < smp_cpu_count(); i++) {
+            struct cpu *c = smp_cpu(i);
+            kprintf("CPU %u: APIC id %u, %s, %lu local ticks%s\n", c->index,
+                    c->lapic_id, c->online ? "online" : "OFFLINE",
+                    c->local_ticks, i == 0 ? " (BSP)" : "");
+        }
+    } else if (!strcmp(cmd, "lsusb")) {
+        usb_list();
+    } else if (!strcmp(cmd, "mouse")) {
+        struct mouse_state m;
+        mouse_get(&m);
+        kprintf("mouse: x=%d y=%d buttons=%#x (%lu events)\n", m.x, m.y,
+                m.buttons, m.events);
+    } else if (!strcmp(cmd, "lsblk")) {
+        if (!blockdev_count())
+            kprintf("no block devices\n");
+        for (size_t i = 0; i < blockdev_count(); i++) {
+            struct block_device *b = blockdev_get(i);
+            kprintf("%s  %lu MiB  %u B/sector  %s  %s\n", b->name,
+                    (b->sector_count * b->sector_size) >> 20, b->sector_size,
+                    b->writable ? "rw" : "ro", b->model);
+        }
+    } else if (!strncmp_prefix(cmd, "readsec ")) {
+        cmd_readsec(cmd + 8);
+    } else if (!strcmp(cmd, "shutdown") || !strcmp(cmd, "exit") ||
+               !strcmp(cmd, "poweroff")) {
+        power_shutdown();
+    } else if (!strcmp(cmd, "crash")) {
+        panic("crash requested from the shell");
+    } else if (!strcmp(cmd, "reboot")) {
+        power_reboot();
+    } else if (!strcmp(cmd, "clear")) {
+        console_clear();
+        shell_banner();
+    } else {
+        kprintf("unknown command: %s\n", cmd);
+    }
+}
+
+void shell_start(void)
+{
+    len = 0;
+    prompt();
+}
+
+void shell_input(char c)
+{
+    klog("kbd", "key '%c' (%u)", c >= ' ' ? c : '?', (unsigned)c);
+    if (c == '\n') {
+        console_putc('\n');
+        line[len] = '\0';
+        run_command(line);
+        len = 0;
+        prompt();
+    } else if (c == '\b') {
+        if (len) {
+            len--;
+            console_putc('\b');
+        }
+    } else if (len + 1 < sizeof(line) && c >= ' ') {
+        line[len++] = c;
+        console_putc(c);
+    }
+}
