@@ -4,7 +4,7 @@ NovaOS — noldan yozilayotgan, x86_64 uchun mustaqil operatsion tizim.
 Kernel C va Assembly'da yozilgan, Limine bootloader orqali yuklanadi.
 Bu Linux distributivi emas: hech qanday host kutubxonasi kernelga bog'lanmaydi.
 
-**Joriy holat:** Phase 2 — Core Kernel (v0.2)
+**Joriy holat:** Phase 3 — Hardware (boshlandi: ACPI, shutdown/reboot)
 
 ## Tez boshlash
 
@@ -17,6 +17,15 @@ make run-uefi             # QEMU (UEFI / OVMF)
 make test                 # headless test: BIOS + UEFI + klaviatura, screenshot build/test/ da
 make test-faults          # exception/himoya testlari (7 ta alohida kernel)
 ```
+
+### NovaOS ichida va QEMU'dan chiqish
+
+Shell buyruqlari: `help`, `mem`, `uptime`, `irq`, `acpi`, `clear`,
+`exit` / `shutdown` / `poweroff` (ACPI orqali o'chirish — QEMU oynasi yopiladi),
+`reboot`.
+
+Agar tizim osilib qolsa: QEMU oynasini yoping yoki `make run` ishlayotgan
+terminalda **Ctrl+C** bosing. Sichqoncha oynaga "ushlanib" qolsa — **Ctrl+Alt+G**.
 
 Kerakli paketlar (Linux Mint 22 / Ubuntu 24.04):
 
@@ -39,7 +48,8 @@ NovaOS/
 │   │   ├── idt.c, isr.asm      IDT, 256 interrupt stub
 │   │   ├── exceptions.c        CPU exception -> panic + registrlar
 │   │   └── pic.c               8259 PIC + LAPIC virtual wire
-│   ├── core/                  kmain, kprintf/klog, panic, self-testlar
+│   ├── acpi/                  RSDP/XSDT, FADT, MADT, \_S5
+│   ├── core/                  kmain, kprintf/klog, panic, power, self-testlar
 │   ├── memory/                pmm.c, vmm.c, heap.c
 │   ├── interrupts/            umumiy IRQ jadvali
 │   ├── drivers/               serial, timer (PIT), input (PS/2 klaviatura)
@@ -55,14 +65,14 @@ NovaOS/
 ```
 
 Batafsil: [docs/building.md](docs/building.md), [docs/phase1-boot.md](docs/phase1-boot.md),
-[docs/phase2-core.md](docs/phase2-core.md),
+[docs/phase2-core.md](docs/phase2-core.md), [docs/phase3-hardware.md](docs/phase3-hardware.md),
 [docs/third-party.md](docs/third-party.md).
 
 ## Yo'l xaritasi
 
 1. **Bootable Kernel** — Limine, serial log, framebuffer matn, panic ✅
 2. **Core Kernel** — GDT, IDT, interrupts, PMM, VMM, heap, timer, klaviatura ✅
-3. Hardware — PCI, AHCI/NVMe, USB, ACPI, SMP
+3. Hardware — ACPI ✅, I/O APIC, LAPIC timer, PCI, AHCI/NVMe, USB, SMP (jarayonda)
 4. Graphics — compositor, window manager, sichqoncha, desktop
 5. Userspace — syscalls, jarayonlar, scheduler, ELF loader
 6. Ilovalar va o'yinlar — SDK, audio, grafik API

@@ -1,7 +1,8 @@
 /* NovaOS — printf-style formatter shared by all kernel output sinks.
  *
  * Supported conversions: %c %s %d %i %u %x %X %p %%
- * Supported flags/width: '-', '0', '#' (0x prefix), width (number or '*')
+ * Supported flags/width: '-', '0', '#' (0x prefix), width (number or '*'),
+ *                        precision for %s ('.N' or '.*')
  * Supported length modifiers: l, ll, z
  */
 #ifndef NOVA_FORMAT_H

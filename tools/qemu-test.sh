@@ -6,7 +6,9 @@
 # Optional environment:
 #   KEYS="h i ret"        QEMU key names typed after boot (via the monitor),
 #   KEYS_EXPECT="..."     string that must then appear on serial,
-#   SETTLE=1              seconds to wait before the screenshot.
+#   SETTLE=1              seconds to wait before the screenshot,
+#   EXPECT_EXIT=1         after the keys, QEMU must terminate on its own
+#                         (guest power-off; reboot also exits via -no-reboot).
 #
 # <image> is an ISO, or (UEFI only) a directory exposed as a read-only FAT
 # drive — handy when xorriso is not installed yet.
@@ -36,9 +38,12 @@ rm -f "$SERIAL" "$SHOT.ppm" "$SHOT.png" "$MON"
 ACCEL="-accel tcg -cpu max"
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL="-accel kvm -cpu host"; fi
 
-ARGS=(-M q35 -m 512M $ACCEL -no-reboot -no-shutdown
+ARGS=(-M q35 -m 512M $ACCEL -no-reboot
       -display none -serial "file:$SERIAL"
       -monitor "unix:$MON,server,nowait")
+
+# Keep QEMU alive after a guest power-off unless we are testing exactly that.
+[ "${EXPECT_EXIT:-0}" = 1 ] || ARGS+=(-no-shutdown)
 
 if [ "$MODE" = uefi ]; then
     cp "$OVMF_VARS" "$OUT/ovmf_vars-test.fd"
@@ -79,6 +84,14 @@ if [ "$ok" = 1 ] && [ -n "${KEYS:-}" ]; then
     done
 fi
 
+exited=0
+if [ "${EXPECT_EXIT:-0}" = 1 ] && [ "$keys_ok" = 1 ]; then
+    for ((i = 0; i < 60; i++)); do
+        if ! kill -0 "$QPID" 2>/dev/null; then exited=1; break; fi
+        sleep 0.25
+    done
+fi
+
 sleep "${SETTLE:-0.5}"   # let the last frame land in the framebuffer
 monitor "screendump $SHOT.ppm"
 sleep 0.5
@@ -94,7 +107,10 @@ fi
 echo "---- serial ($MODE) ----"
 cat "$SERIAL" 2>/dev/null || true
 echo "------------------------"
-if [ "$ok" = 1 ] && [ "$keys_ok" = 0 ]; then
+if [ "$ok" = 1 ] && [ "${EXPECT_EXIT:-0}" = 1 ] && [ "$exited" = 0 ]; then
+    echo "FAIL [$MODE]: QEMU did not terminate after the keys were typed"
+    exit 1
+elif [ "$ok" = 1 ] && [ "$keys_ok" = 0 ]; then
     echo "FAIL [$MODE]: typed keys, but \"$KEYS_EXPECT\" never appeared on serial"
     exit 1
 elif [ "$ok" = 1 ]; then

@@ -56,6 +56,12 @@ static volatile struct limine_executable_address_request exec_addr_request = {
     .revision = 0,
 };
 
+NOVA_USED NOVA_SECTION(".limine_requests")
+static volatile struct limine_rsdp_request rsdp_request = {
+    .id = LIMINE_RSDP_REQUEST_ID,
+    .revision = 0,
+};
+
 /* Delimit the request area so Limine only scans this region. */
 NOVA_USED NOVA_SECTION(".limine_requests_start")
 static volatile uint64_t limine_requests_start_marker[] =
@@ -120,6 +126,9 @@ NOVA_NORETURN void kernel_entry(void)
         cpu_halt_forever();
     }
     boot_info.hhdm_offset = hhdm->offset;
+    /* Base revision >= 4: the RSDP address is already an HHDM pointer. */
+    if (rsdp_request.response)
+        boot_info.acpi_rsdp = rsdp_request.response->address;
     boot_info.kernel_phys_base = ea->physical_base;
     boot_info.kernel_virt_base = ea->virtual_base;
 

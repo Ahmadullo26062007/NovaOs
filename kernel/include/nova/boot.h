@@ -54,6 +54,8 @@ struct boot_info {
     uint64_t    kernel_phys_base;
     uint64_t    kernel_virt_base;
 
+    void       *acpi_rsdp;           /* virtual (HHDM) address, or NULL */
+
     size_t      mem_region_count;
     struct boot_mem_region mem_regions[BOOT_MAX_MEM_REGIONS];
 };

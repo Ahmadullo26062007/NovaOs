@@ -107,7 +107,9 @@ DEPS := $(OBJS:.o=.d)
 
 # ----------------------------------------------------------------- qemu
 QEMU_ACCEL := $(shell [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "-accel kvm -cpu host" || echo "-accel tcg -cpu max")
-QEMU_FLAGS := -M q35 -m 512M $(QEMU_ACCEL) -no-reboot -no-shutdown
+# No -no-shutdown here: QEMU must exit when NovaOS powers off ("exit" in the
+# shell). Reboots really reboot. (The headless tests use their own flags.)
+QEMU_FLAGS := -M q35 -m 512M $(QEMU_ACCEL)
 OVMF_CODE  ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS  ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 
@@ -188,13 +190,17 @@ run-uefi: $(ISO) $(BUILD_DIR)/ovmf_vars.fd
 	    -drive if=pflash,format=raw,unit=1,file=$(BUILD_DIR)/ovmf_vars.fd \
 	    -cdrom $(ISO) -serial stdio
 
-# Boot on BIOS and UEFI, then type shell commands through the emulated PS/2
-# keyboard and check that they were received.
+# Boot on BIOS and UEFI, type shell commands through the emulated PS/2
+# keyboard, and check that "exit" powers QEMU off and "reboot" resets it.
 TEST_KEYS := shift-h i ret u p t i m e ret m e m ret x y z backspace backspace ret
 test: $(ISO)
 	tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test
 	KEYS="$(TEST_KEYS)" KEYS_EXPECT="command: 'x'" \
 	    tools/qemu-test.sh uefi $(ISO) $(BUILD_DIR)/test
+	EXPECT_EXIT=1 KEYS="e x i t ret" KEYS_EXPECT="shutdown requested" \
+	    tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test-exit
+	EXPECT_EXIT=1 KEYS="r e b o o t ret" KEYS_EXPECT="reboot requested" \
+	    tools/qemu-test.sh uefi $(ISO) $(BUILD_DIR)/test-reboot
 
 # Each fault test is built as its own ISO and must produce the expected
 # serial output (an exception report, or continued execution for int3).

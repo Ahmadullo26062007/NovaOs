@@ -3,6 +3,7 @@
 #include <arch/x86_64/cpu.h>
 #include <arch/x86_64/gdt.h>
 #include <arch/x86_64/idt.h>
+#include <nova/acpi.h>
 #include <nova/boot.h>
 #include <nova/console.h>
 #include <nova/format.h>
@@ -13,6 +14,7 @@
 #include <nova/kprintf.h>
 #include <nova/panic.h>
 #include <nova/pmm.h>
+#include <nova/power.h>
 #include <nova/selftest.h>
 #include <nova/string.h>
 #include <nova/timer.h>
@@ -88,7 +90,8 @@ static void run_command(const char *cmd)
     if (cmd[0] == '\0') {
         return;
     } else if (!strcmp(cmd, "help")) {
-        kprintf("commands: help, mem, uptime, irq, clear\n");
+        kprintf("commands: help, mem, uptime, irq, acpi, clear,\n"
+                "          shutdown (or exit, poweroff), reboot\n");
     } else if (!strcmp(cmd, "mem")) {
         struct heap_stats hs;
         heap_get_stats(&hs);
@@ -105,6 +108,27 @@ static void run_command(const char *cmd)
     } else if (!strcmp(cmd, "irq")) {
         kprintf("IRQ0 timer: %lu, IRQ1 keyboard: %lu\n",
                 irq_count(IRQ_TIMER), irq_count(IRQ_KEYBOARD));
+    } else if (!strcmp(cmd, "acpi")) {
+        if (!acpi_available()) {
+            kprintf("ACPI not available\n");
+            return;
+        }
+        const struct acpi_madt_info *m = acpi_madt();
+        kprintf("CPUs: %u (APIC ids:", m->cpu_count);
+        for (uint32_t i = 0; i < m->cpu_count; i++)
+            kprintf(" %u", m->cpu_apic_ids[i]);
+        kprintf("), LAPIC at %#x\n", m->lapic_phys);
+        for (uint32_t i = 0; i < m->ioapic_count; i++)
+            kprintf("I/O APIC %u at %#x, GSI base %u\n", m->ioapics[i].id,
+                    m->ioapics[i].phys_addr, m->ioapics[i].gsi_base);
+        for (uint32_t i = 0; i < m->override_count; i++)
+            kprintf("ISA IRQ %u -> GSI %u\n", m->overrides[i].source_irq,
+                    m->overrides[i].gsi);
+    } else if (!strcmp(cmd, "shutdown") || !strcmp(cmd, "exit") ||
+               !strcmp(cmd, "poweroff")) {
+        power_shutdown();
+    } else if (!strcmp(cmd, "reboot")) {
+        power_reboot();
     } else if (!strcmp(cmd, "clear")) {
         console_clear();
         show_header();
@@ -207,6 +231,14 @@ void kmain(const struct boot_info *info)
     if (!selftest_vmm())
         panic("VMM self test failed (see serial log)");
     status_ok("Paging: own page tables, kernel W^X, NX, WC framebuffer");
+
+    if (acpi_init(info->acpi_rsdp)) {
+        const struct acpi_madt_info *m = acpi_madt();
+        status_ok("ACPI: %u CPU(s), %u I/O APIC(s), power management ready",
+                  m->cpu_count, m->ioapic_count);
+    } else {
+        kprintf("[WARN] ACPI not available: shutdown uses emulator fallbacks\n");
+    }
 
     heap_init();
     if (!selftest_heap())

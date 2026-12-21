@@ -22,10 +22,10 @@ static void emit_padding(struct fmt_state *st, int n, char pad)
 }
 
 static void emit_string(struct fmt_state *st, const char *s, int width,
-                        bool left)
+                        bool left, int precision)
 {
     int len = 0;
-    while (s[len])
+    while (s[len] && (precision < 0 || len < precision))
         len++;
     if (!left)
         emit_padding(st, width - len, ' ');
@@ -103,6 +103,19 @@ int format_v(format_putc_fn out, void *ctx, const char *fmt, va_list ap)
                 width = width * 10 + (*fmt++ - '0');
         }
 
+        int precision = -1;   /* only honoured by %s */
+        if (*fmt == '.') {
+            fmt++;
+            precision = 0;
+            if (*fmt == '*') {
+                precision = va_arg(ap, int);
+                fmt++;
+            } else {
+                while (*fmt >= '0' && *fmt <= '9')
+                    precision = precision * 10 + (*fmt++ - '0');
+            }
+        }
+
         int lng = 0;   /* 0 = int, 1 = long, 2 = long long, 3 = size_t */
         if (*fmt == 'l') {
             lng = 1;
@@ -128,7 +141,7 @@ int format_v(format_putc_fn out, void *ctx, const char *fmt, va_list ap)
         }
         case 's': {
             const char *s = va_arg(ap, const char *);
-            emit_string(&st, s ? s : "(null)", width, left);
+            emit_string(&st, s ? s : "(null)", width, left, precision);
             break;
         }
         case 'd':
