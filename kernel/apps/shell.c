@@ -26,6 +26,7 @@
 #include <nova/timer.h>
 #include <nova/usb.h>
 #include <nova/version.h>
+#include <nova/vfs.h>
 
 static char line[128];
 static size_t len;
@@ -127,6 +128,96 @@ static void cmd_ps(void)
     }
 }
 
+static const char *errstr(int e)
+{
+    switch (-e) {
+    case 2:  return "no such file or directory";
+    case 5:  return "I/O error";
+    case 17: return "already exists";
+    case 20: return "not a directory";
+    case 21: return "is a directory";
+    case 22: return "invalid name or argument";
+    case 28: return "no space left";
+    case 30: return "read-only file system";
+    case 36: return "name too long";
+    case 39: return "directory not empty";
+    default: return "error";
+    }
+}
+
+static void cmd_ls(const char *path)
+{
+    struct vfs_dirent d;
+    size_t i = 0;
+    int r;
+    while (!(r = vfs_readdir(path, i, &d))) {
+        if (d.is_dir)
+            kprintf("  %-28s <dir>\n", d.name);
+        else
+            kprintf("  %-28s %lu\n", d.name, d.size);
+        i++;
+    }
+    if (r != -2 || i == 0) {
+        struct vfs_stat st;
+        if (r == -2 && !vfs_stat(path, &st) && st.is_dir)
+            kprintf("  (empty)\n");
+        else if (r != -2 || vfs_stat(path, &st))
+            kprintf("ls: %s: %s\n", path, errstr(r));
+    }
+}
+
+static void cmd_cat(const char *path)
+{
+    struct file *f;
+    int r = vfs_open(path, O_RDONLY, &f);
+    if (r) {
+        kprintf("cat: %s: %s\n", path, errstr(r));
+        return;
+    }
+    char buf[256];
+    long n;
+    uint64_t total = 0;
+    while ((n = vfs_read(f, buf, sizeof(buf))) > 0 && total < 64 * 1024) {
+        kprintf("%.*s", (int)n, buf);
+        total += (uint64_t)n;
+    }
+    vfs_close(f);
+    if (n < 0)
+        kprintf("\ncat: %s: %s\n", path, errstr((int)n));
+    else if (total && buf[(total - 1) % sizeof(buf)] != '\n')
+        kprintf("\n");
+}
+
+/* "write <path> <text>" / "append <path> <text>" */
+static void cmd_write(const char *args, bool append)
+{
+    char path[VFS_PATH_MAX];
+    size_t n = 0;
+    while (*args && *args != ' ' && n + 1 < sizeof(path))
+        path[n++] = *args++;
+    path[n] = '\0';
+    while (*args == ' ')
+        args++;
+    if (!n) {
+        kprintf("usage: %s <path> <text>\n", append ? "append" : "write");
+        return;
+    }
+    struct file *f;
+    int r = vfs_open(path, O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC), &f);
+    if (r) {
+        kprintf("%s: %s: %s\n", append ? "append" : "write", path, errstr(r));
+        return;
+    }
+    long w = vfs_write(f, args, strlen(args));
+    if (w >= 0)
+        w = vfs_write(f, "\n", 1);
+    vfs_close(f);
+    if (w < 0)
+        kprintf("write: %s: %s\n", path, errstr((int)w));
+    else
+        kprintf("wrote %zu bytes to %s\n", strlen(args) + 1, path);
+}
+
 static void run_command(const char *cmd)
 {
     klog("shell", "command: '%s'", cmd);
@@ -135,7 +226,8 @@ static void run_command(const char *cmd)
     } else if (!strcmp(cmd, "help")) {
         kprintf("commands: help, mem, uptime, irq, acpi, cpus, lspci, lsusb,\n"
                 "          mouse, lsblk, ps, apps, run <name>, kill <pid>,\n"
-                "          beep [hz],\n"
+                "          beep [hz], ls [path], cat <file>, write|append <file> <text>,\n"
+                "          mkdir <dir>, rm <path>,\n"
                 "          readsec <lba> (first disk), clear,\n"
                 "          shutdown (or exit, poweroff), reboot, crash\n");
     } else if (!strcmp(cmd, "mem")) {
@@ -215,7 +307,7 @@ static void run_command(const char *cmd)
         kprintf(program_count() ? "\n" : "no programs\n");
     } else if (!strncmp_prefix(cmd, "run ")) {
         /* "run <program> [argument]"; Windows .exe files go through winrun. */
-        char prog[32];
+        char prog[VFS_PATH_MAX];
         const char *p = cmd + 4, *arg = "";
         size_t n = 0;
         while (*p && *p != ' ' && n + 1 < sizeof(prog))
@@ -225,8 +317,9 @@ static void run_command(const char *cmd)
             p++;
         arg = p;
         int pid;
+        struct vfs_stat st;
         if (n > 4 && !strcmp(prog + n - 4, ".exe")) {
-            if (!program_find(prog))
+            if (prog[0] == '/' ? vfs_stat(prog, &st) != 0 : !program_find(prog))
                 pid = -2;
             else
                 pid = process_spawn_arg("winrun", prog);
@@ -258,6 +351,22 @@ static void run_command(const char *cmd)
             kprintf("beep: frequency must be 20..20000 Hz\n");
         else
             kprintf("beep: %lu Hz, 400 ms on %s\n", hz, audio_device_name());
+    } else if (!strcmp(cmd, "ls") || !strncmp_prefix(cmd, "ls ")) {
+        cmd_ls(cmd[2] ? cmd + 3 : "/");
+    } else if (!strncmp_prefix(cmd, "cat ")) {
+        cmd_cat(cmd + 4);
+    } else if (!strncmp_prefix(cmd, "write ")) {
+        cmd_write(cmd + 6, false);
+    } else if (!strncmp_prefix(cmd, "append ")) {
+        cmd_write(cmd + 7, true);
+    } else if (!strncmp_prefix(cmd, "mkdir ")) {
+        int r = vfs_mkdir(cmd + 6);
+        if (r)
+            kprintf("mkdir: %s: %s\n", cmd + 6, errstr(r));
+    } else if (!strncmp_prefix(cmd, "rm ")) {
+        int r = vfs_unlink(cmd + 3);
+        if (r)
+            kprintf("rm: %s: %s\n", cmd + 3, errstr(r));
     } else if (!strcmp(cmd, "crash")) {
         panic("crash requested from the shell");
     } else if (!strcmp(cmd, "reboot")) {

@@ -13,6 +13,7 @@
 #include <nova/string.h>
 #include <nova/uwin.h>
 #include <nova/audio.h>
+#include <nova/vfs.h>
 
 #define MSR_STAR   0xC0000081u
 #define MSR_LSTAR  0xC0000082u
@@ -75,9 +76,36 @@ static bool copy_user_string(struct process *p, uint64_t src, char *dst, size_t 
 static int64_t sys_file_read(struct process *p, uint64_t name_ptr, uint64_t buf,
                              uint64_t size)
 {
-    char name[32];
+    char name[VFS_PATH_MAX];
     if (!copy_user_string(p, name_ptr, name, sizeof(name)))
         return -E_FAULT;
+    if (name[0] == '/') {                      /* a path: read through the VFS */
+        struct vfs_stat st;
+        int r = vfs_stat(name, &st);
+        if (r)
+            return r;
+        if (st.is_dir)
+            return -E_ISDIR;
+        uint64_t n = size < st.size ? size : st.size;
+        if (n && !vmm_space_check(p->as, buf, n, true))
+            return -E_FAULT;
+        struct file *file;
+        if ((r = vfs_open(name, O_RDONLY, &file)))
+            return r;
+        uint8_t *tmp = kmalloc(4096);
+        uint64_t done = 0;
+        while (tmp && done < n) {
+            size_t chunk = n - done < 4096 ? (size_t)(n - done) : 4096;
+            long got = vfs_read(file, tmp, chunk);
+            if (got <= 0)
+                break;
+            memcpy((uint8_t *)buf + done, tmp, (size_t)got);
+            done += (uint64_t)got;
+        }
+        kfree(tmp);
+        vfs_close(file);
+        return done == n ? (int64_t)st.size : -E_IO;
+    }
     const struct boot_module *m = program_find(name);
     if (!m)
         return -E_NOENT;
@@ -88,8 +116,77 @@ static int64_t sys_file_read(struct process *p, uint64_t name_ptr, uint64_t buf,
     return (int64_t)m->size;
 }
 
+static struct file *fd_get(struct process *p, uint64_t fd)
+{
+    return fd >= 3 && fd < PROCESS_FDS ? p->fds[fd] : NULL;
+}
+
+/* Paths are copied into the kernel before use (max VFS_PATH_MAX). */
+static int64_t user_path(struct process *p, uint64_t ptr, char *out)
+{
+    return copy_user_string(p, ptr, out, VFS_PATH_MAX) ? 0 : -E_FAULT;
+}
+
+static int64_t sys_open(struct process *p, uint64_t path_ptr, uint64_t flags)
+{
+    char path[VFS_PATH_MAX];
+    int64_t r = user_path(p, path_ptr, path);
+    if (r)
+        return r;
+    int fd = 3;
+    while (fd < PROCESS_FDS && p->fds[fd])
+        fd++;
+    if (fd == PROCESS_FDS)
+        return -E_MFILE;
+    struct file *f;
+    r = vfs_open(path, (int)flags, &f);
+    if (r)
+        return r;
+    p->fds[fd] = f;
+    return fd;
+}
+
+/* Bounce buffer: the VFS may sleep (disk I/O), and user pages are only
+ * accessed after validation, in chunks. */
+static int64_t sys_rw(struct process *p, uint64_t fd, uint64_t buf, uint64_t len, bool write)
+{
+    struct file *f = fd_get(p, fd);
+    if (!f)
+        return -E_BADF;
+    if (!vmm_space_check(p->as, buf, len, !write))
+        return -E_FAULT;
+    uint8_t *tmp = kmalloc(4096);
+    if (!tmp)
+        return -E_NOMEM;
+    int64_t done = 0;
+    while ((uint64_t)done < len) {
+        size_t chunk = len - (uint64_t)done < 4096 ? (size_t)(len - (uint64_t)done) : 4096;
+        long r;
+        if (write) {
+            memcpy(tmp, (const uint8_t *)buf + done, chunk);
+            r = vfs_write(f, tmp, chunk);
+        } else {
+            r = vfs_read(f, tmp, chunk);
+            if (r > 0)
+                memcpy((uint8_t *)buf + done, tmp, (size_t)r);
+        }
+        if (r < 0) {
+            if (!done)
+                done = r;
+            break;
+        }
+        done += r;
+        if ((size_t)r < chunk)
+            break;
+    }
+    kfree(tmp);
+    return done;
+}
+
 static int64_t sys_write(struct process *p, uint64_t fd, uint64_t buf, uint64_t len)
 {
+    if (fd >= 3)
+        return sys_rw(p, fd, buf, len, true);
     if (fd != 1 && fd != 2)
         return -E_BADF;
     if (len > 4096)
@@ -212,6 +309,63 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
             ((char *)f->rdi)[n] = '\0';
         }
         r = (int64_t)len;
+        break;
+    }
+    case SYS_OPEN:
+        r = sys_open(p, f->rdi, f->rsi);
+        break;
+    case SYS_READ:
+        r = sys_rw(p, f->rdi, f->rsi, f->rdx, false);
+        break;
+    case SYS_CLOSE: {
+        struct file *file = fd_get(p, f->rdi);
+        if (!file) {
+            r = -E_BADF;
+            break;
+        }
+        p->fds[f->rdi] = NULL;
+        vfs_close(file);
+        r = 0;
+        break;
+    }
+    case SYS_SEEK: {
+        struct file *file = fd_get(p, f->rdi);
+        r = file ? vfs_seek(file, (int64_t)f->rsi, (int)f->rdx) : -E_BADF;
+        break;
+    }
+    case SYS_READDIR:
+    case SYS_STAT: {
+        char path[VFS_PATH_MAX];
+        r = user_path(p, f->rdi, path);
+        if (r)
+            break;
+        if (f->rax == SYS_READDIR) {
+            struct vfs_dirent d;
+            if (!vmm_space_check(p->as, f->rdx, sizeof(d), true)) {
+                r = -E_FAULT;
+                break;
+            }
+            r = vfs_readdir(path, f->rsi, &d);
+            if (!r)
+                memcpy((void *)f->rdx, &d, sizeof(d));
+        } else {
+            struct vfs_stat st;
+            if (!vmm_space_check(p->as, f->rsi, sizeof(st), true)) {
+                r = -E_FAULT;
+                break;
+            }
+            r = vfs_stat(path, &st);
+            if (!r)
+                memcpy((void *)f->rsi, &st, sizeof(st));
+        }
+        break;
+    }
+    case SYS_MKDIR:
+    case SYS_UNLINK: {
+        char path[VFS_PATH_MAX];
+        r = user_path(p, f->rdi, path);
+        if (!r)
+            r = f->rax == SYS_MKDIR ? vfs_mkdir(path) : vfs_unlink(path);
         break;
     }
     case SYS_WIN_DESTROY:

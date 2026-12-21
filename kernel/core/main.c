@@ -7,6 +7,7 @@
 #include <arch/x86_64/fpu.h>
 #include <nova/acpi.h>
 #include <nova/ahci.h>
+#include <nova/vfs.h>
 #include <nova/audio.h>
 #include <nova/blockdev.h>
 #include <nova/boot.h>
@@ -267,6 +268,11 @@ void kmain(const struct boot_info *info)
     int disks = ahci_init();
     status_ok("Storage: AHCI, %d SATA disk(s)", disks);
     selftest_disk();
+    for (size_t i = 0, n = blockdev_count(); i < n; i++)
+        partition_scan(blockdev_get(i));
+    bootfs_mount();
+    int volumes = fat32_mount_all();
+    status_ok("Files: VFS, /apps (boot programs), %d FAT32 volume(s)", volumes);
 
     if (audio_init())
         status_ok("Audio: %s, %d Hz 16-bit stereo", audio_device_name(), AUDIO_RATE);

@@ -276,7 +276,7 @@ int strcmp_s(const char *a, const char *b)
 
 int main(void)
 {
-    char file[64];
+    char file[256];
     if (nova_getarg(file, sizeof(file)) <= 0)
         return fail("usage: run winrun <program.exe>");
 

@@ -25,6 +25,9 @@ struct block_device {
     bool     writable;         /* false = writes refused (safety policy) */
     const struct block_ops *ops;
     void    *priv;
+    uint64_t lba_offset;        /* partitions: start on the parent device */
+    struct block_device *parent; /* partitions: the whole disk */
+    void    *lock;              /* per-disk mutex (shared by its partitions) */
 };
 
 bool blockdev_register(struct block_device *dev);
@@ -34,5 +37,9 @@ struct block_device *blockdev_find(const char *name);
 
 int blockdev_read(struct block_device *dev, uint64_t lba, uint32_t count, void *buf);
 int blockdev_write(struct block_device *dev, uint64_t lba, uint32_t count, const void *buf);
+
+/* Scans the MBR/GPT of a whole disk and registers "<disk>p<N>" devices.
+ * Returns the number of partitions found. */
+int partition_scan(struct block_device *disk);
 
 #endif

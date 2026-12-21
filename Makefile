@@ -201,7 +201,7 @@ QEMU_DEVICES ?= -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb
                 $(QEMU_AUDIO)
 # Sound through the host's PipeWire/PulseAudio (QEMU_AUDIO= to disable).
 QEMU_AUDIO ?= -audiodev pa,id=snd0 -device AC97,audiodev=snd0
-QEMU_FLAGS := -M q35 -m 512M -smp $(QEMU_SMP) $(QEMU_ACCEL) $(QEMU_DEVICES)
+QEMU_FLAGS := -M q35 -m 512M -smp $(QEMU_SMP) $(QEMU_ACCEL) -boot d $(QEMU_DEVICES)
 OVMF_CODE  ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS  ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 
@@ -336,6 +336,7 @@ test: $(ISO)
 	tools/test-games.sh $(ISO) $(BUILD_DIR)/test-games
 	tools/test-audio.sh $(ISO) $(BUILD_DIR)/test-audio
 	tools/test-win32.sh $(ISO) $(BUILD_DIR)/test-win32
+	tools/test-fs.sh $(ISO) $(BUILD_DIR)/test-fs
 	@# Desktop: drag, close, start menu, taskbar focus/minimise, typing; a
 	@# panic on top of the desktop; and text mode (gui=off).
 	tools/test-desktop.sh $(ISO) $(BUILD_DIR)/test-gui

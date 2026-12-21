@@ -66,7 +66,8 @@ if [ -d "$IMAGE" ]; then
     ARGS+=(-drive "if=none,id=fatdir,format=raw,file=fat:$IMAGE,readonly=on"
            -device virtio-blk-pci,drive=fatdir)
 else
-    ARGS+=(-cdrom "$IMAGE")
+    # Boot from the CD even when a test disk with a valid MBR is attached.
+    ARGS+=(-cdrom "$IMAGE" -boot d)
 fi
 
 "$QEMU" "${ARGS[@]}" &

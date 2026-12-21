@@ -27,17 +27,33 @@
 #define SYS_FILE_READ   12
 #define SYS_PROTECT     13
 #define SYS_GETARG      14
+#define SYS_OPEN        15
+#define SYS_READ        16
+#define SYS_CLOSE       17
+#define SYS_SEEK        18
+#define SYS_READDIR     19
+#define SYS_STAT        20
+#define SYS_MKDIR       21
+#define SYS_UNLINK      22
 
 #define PROT_WRITE 1
 #define PROT_EXEC  2
 
 #define E_NOENT  2
+#define E_IO     5
 #define E_BADF   9
 #define E_NOMEM  12
 #define E_FAULT  14
+#define E_EXIST  17
 #define E_NODEV  19
+#define E_NOTDIR 20
+#define E_ISDIR  21
 #define E_INVAL  22
+#define E_MFILE  24
+#define E_NOSPC  28
+#define E_ROFS   30
 #define E_NOSYS  38
+#define E_NOTEMPTY 39
 
 static inline long nova_syscall(long nr, long a1, long a2, long a3)
 {
@@ -62,6 +78,40 @@ int puts(const char *s);
 size_t strlen(const char *s);
 void *memset(void *dst, int c, size_t n);
 void *memcpy(void *restrict dst, const void *restrict src, size_t n);
+
+/* ---- files (VFS) ---- */
+#define O_RDONLY  0x0
+#define O_WRONLY  0x1
+#define O_RDWR    0x2
+#define O_CREAT   0x40
+#define O_TRUNC   0x200
+#define O_APPEND  0x400
+#define SEEK_SET 0
+#define SEEK_CUR 1
+#define SEEK_END 2
+
+struct nova_dirent {
+    char     name[128];
+    uint64_t size;
+    uint32_t is_dir;
+};
+
+struct nova_stat {
+    uint64_t size;
+    uint32_t is_dir;
+    uint32_t readonly;
+};
+
+/* Paths are absolute: "/apps/...", "/disk0/...". Errors are -errno. */
+int  open(const char *path, int flags);
+long read(int fd, void *buf, size_t len);
+int  close(int fd);
+long seek(int fd, long offset, int whence);
+/* index-th entry of a directory: 0 = ok, -E_NOENT = no more entries. */
+int  readdir(const char *path, size_t index, struct nova_dirent *out);
+int  stat(const char *path, struct nova_stat *out);
+int  mkdir(const char *path);
+int  unlink(const char *path);
 
 /* ---- files and arguments ---- */
 /* Reads up to `size` bytes of a file from /boot/apps; returns its total

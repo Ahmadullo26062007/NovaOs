@@ -54,3 +54,15 @@ long nova_protect(void *addr, size_t len, int prot)
 {
     return nova_syscall(SYS_PROTECT, (long)addr, (long)len, prot);
 }
+
+int open(const char *path, int flags) { return (int)nova_syscall(SYS_OPEN, (long)path, flags, 0); }
+long read(int fd, void *buf, size_t len) { return nova_syscall(SYS_READ, fd, (long)buf, (long)len); }
+int close(int fd) { return (int)nova_syscall(SYS_CLOSE, fd, 0, 0); }
+long seek(int fd, long offset, int whence) { return nova_syscall(SYS_SEEK, fd, offset, whence); }
+int readdir(const char *path, size_t index, struct nova_dirent *out)
+{
+    return (int)nova_syscall(SYS_READDIR, (long)path, (long)index, (long)out);
+}
+int stat(const char *path, struct nova_stat *out) { return (int)nova_syscall(SYS_STAT, (long)path, (long)out, 0); }
+int mkdir(const char *path) { return (int)nova_syscall(SYS_MKDIR, (long)path, 0, 0); }
+int unlink(const char *path) { return (int)nova_syscall(SYS_UNLINK, (long)path, 0, 0); }

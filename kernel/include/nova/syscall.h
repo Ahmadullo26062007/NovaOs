@@ -22,7 +22,15 @@
 #define SYS_FILE_READ   12  /* file_read(name, buf, size) -> file size   */
 #define SYS_PROTECT     13  /* protect(addr, len, prot) prot: 1=W 2=X    */
 #define SYS_GETARG      14  /* getarg(buf, size) -> length               */
-#define SYS_COUNT    15
+#define SYS_OPEN        15  /* open(path, flags) -> fd                     */
+#define SYS_READ        16  /* read(fd, buf, len) -> bytes                 */
+#define SYS_CLOSE       17  /* close(fd)                                   */
+#define SYS_SEEK        18  /* seek(fd, offset, whence) -> new position    */
+#define SYS_READDIR     19  /* readdir(path, index, struct vfs_dirent *)   */
+#define SYS_STAT        20  /* stat(path, struct vfs_stat *)               */
+#define SYS_MKDIR       21  /* mkdir(path)                                 */
+#define SYS_UNLINK      22  /* unlink(path)                                */
+#define SYS_COUNT    23
 
 #define PROT_WRITE 1
 #define PROT_EXEC  2
@@ -32,8 +40,17 @@
 #define E_FAULT  14
 #define E_INVAL  22
 #define E_NOENT  2
+#define E_IO     5
+#define E_EXIST  17
 #define E_NODEV  19
+#define E_NOTDIR 20
+#define E_ISDIR  21
+#define E_MFILE  24
+#define E_NOSPC  28
+#define E_ROFS   30
+#define E_NAMETOOLONG 36
 #define E_NOSYS  38
+#define E_NOTEMPTY 39
 
 /* Window events (struct nova_event.type) */
 #define EV_KEY        1   /* data = character */

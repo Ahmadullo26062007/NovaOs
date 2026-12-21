@@ -9,6 +9,7 @@
 #include <nova/string.h>
 #include <nova/vmm.h>
 #include <nova/uwin.h>
+#include <nova/vfs.h>
 
 /* ---- ELF64 ---- */
 struct elf64_ehdr {
@@ -153,26 +154,64 @@ int process_spawn(const char *name)
     return process_spawn_arg(name, "");
 }
 
+/* Reads a whole program file through the VFS (paths start with '/'). */
+static void *read_program_file(const char *path, size_t *size)
+{
+    struct vfs_stat st;
+    if (vfs_stat(path, &st) || st.is_dir || st.size == 0 || st.size > (16u << 20))
+        return NULL;
+    struct file *f;
+    if (vfs_open(path, O_RDONLY, &f))
+        return NULL;
+    void *buf = kmalloc(st.size);
+    if (buf && vfs_read(f, buf, st.size) != (long)st.size) {
+        kfree(buf);
+        buf = NULL;
+    }
+    vfs_close(f);
+    *size = st.size;
+    return buf;
+}
+
 int process_spawn_arg(const char *name, const char *arg)
 {
-    const struct boot_module *m = program_find(name);
-    if (!m)
-        return -2;
+    const void *image;
+    size_t image_size;
+    void *owned = NULL;
+    if (name[0] == '/') {
+        owned = read_program_file(name, &image_size);
+        if (!owned)
+            return -2;
+        image = owned;
+        const char *base = name;
+        for (const char *q = name; *q; q++)
+            if (*q == '/')
+                base = q + 1;
+        name = base;
+    } else {
+        const struct boot_module *m = program_find(name);
+        if (!m)
+            return -2;
+        image = m->data;
+        image_size = m->size;
+    }
+    int ret = -12;
     struct process *p = kcalloc(1, sizeof(*p));
     if (!p)
-        return -12;
+        goto out;
     p->as = vmm_space_create();
     if (!p->as) {
         kfree(p);
-        return -12;
+        goto out;
     }
-    int r = load_elf(p->as, m->data, m->size, &p->entry);
+    int r = load_elf(p->as, image, image_size, &p->entry);
     if (!r)
         r = map_stack(p->as);
     if (r) {
         vmm_space_destroy(p->as);
         kfree(p);
-        return r;
+        ret = r;
+        goto out;
     }
     snprintf(p->name, sizeof(p->name), "%s", name);
     snprintf(p->arg, sizeof(p->arg), "%s", arg);
@@ -187,11 +226,14 @@ int process_spawn_arg(const char *name, const char *arg)
     p->thread = thread_create_for(p->name, process_main, p, p);
     if (!p->thread) {
         process_reap(p);
-        return -12;
+        goto out;
     }
     klog("proc", "started '%s' pid %u (entry %#lx, %zu pages)", p->name, p->pid,
          p->entry, vmm_space_pages(p->as));
-    return (int)p->pid;
+    ret = (int)p->pid;
+out:
+    kfree(owned);
+    return ret;
 }
 
 struct process *process_current(void)
@@ -211,6 +253,8 @@ void process_exit(int code)
 void process_reap(struct process *p)
 {
     uwin_process_exit(p);
+    for (int i = 0; i < PROCESS_FDS; i++)
+        vfs_close(p->fds[i]);                    /* no I/O: write-through */
     uint64_t f = irq_save();
     struct process **pp = &procs;
     while (*pp && *pp != p)

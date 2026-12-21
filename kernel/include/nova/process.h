@@ -14,11 +14,13 @@
 #define USER_STACK_TOP   ((uint64_t)0x00007FFFFFFFF000)
 #define USER_STACK_PAGES 16            /* 64 KiB */
 #define PROCESS_MAX      64
+#define PROCESS_FDS      16
 #define USER_MAP_BASE    ((uint64_t)0x0000100000000000)
 #define USER_MAP_LIMIT   ((uint64_t)64 << 20)   /* 64 MiB per process */
 
 struct address_space;
 struct thread;
+struct file;
 
 struct process {
     uint32_t pid;
@@ -28,6 +30,7 @@ struct process {
     uint64_t entry;
     uint64_t map_next;            /* next free address for SYS_MAP */
     char arg[128];                /* argument string (SYS_GETARG) */
+    struct file *fds[PROCESS_FDS];  /* 0..2 are the console */
     struct process *next;
 };
 
@@ -41,6 +44,7 @@ const char *program_name(size_t i);
  * error: -2 not found, -8 bad executable, -12 out of memory. */
 int process_spawn(const char *name);
 int process_spawn_arg(const char *name, const char *arg);
+/* A path ("/disk0/x.elf") loads the program through the VFS. */
 /* Boot module (file in /boot/apps) by name, or NULL. */
 const struct boot_module *program_find(const char *name);
 /* Terminates the calling process (from a syscall or a fault). */
