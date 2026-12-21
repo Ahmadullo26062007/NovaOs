@@ -8,6 +8,9 @@
 #   KEYS_EXPECT="..."     string that must then appear on serial,
 #   SETTLE=1              seconds to wait before the screenshot,
 #   QEMU_EXTRA="..."      extra QEMU arguments (devices, disks),
+#   MON_CMDS="a;b"        QEMU monitor commands run (in order, ';'-separated)
+#                         once the shell is up, before KEYS (mouse_move,
+#                         device_add, ...),
 #   EXPECT_EXIT=1         after the keys, QEMU must terminate on its own
 #                         (guest power-off; reboot also exits via -no-reboot).
 #
@@ -89,6 +92,10 @@ if [ "$ok" = 1 ] && [ -n "${KEYS:-}" ]; then
         sleep 0.25
     done
     sleep 0.3
+    if [ -n "${MON_CMDS:-}" ]; then
+        IFS=';' read -ra cmds <<< "$MON_CMDS"
+        for c in "${cmds[@]}"; do monitor "$c"; sleep 0.3; done
+    fi
     for k in $KEYS; do monitor "sendkey $k"; sleep 0.08; done
     for ((i = 0; i < 40; i++)); do
         if grep -qF "${KEYS_EXPECT:?KEYS_EXPECT required with KEYS}" "$SERIAL"; then keys_ok=1; break; fi

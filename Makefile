@@ -110,7 +110,10 @@ QEMU_ACCEL := $(shell [ -r /dev/kvm ] && [ -w /dev/kvm ] && echo "-accel kvm -cp
 # No -no-shutdown here: QEMU must exit when NovaOS powers off ("exit" in the
 # shell). Reboots really reboot. (The headless tests use their own flags.)
 QEMU_SMP   ?= 4
-QEMU_FLAGS := -M q35 -m 512M -smp $(QEMU_SMP) $(QEMU_ACCEL)
+# USB keyboard + mouse on an xHCI controller (QEMU then routes the keyboard
+# to USB). Use QEMU_DEVICES= to fall back to the PS/2 keyboard only.
+QEMU_DEVICES ?= -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0
+QEMU_FLAGS := -M q35 -m 512M -smp $(QEMU_SMP) $(QEMU_ACCEL) $(QEMU_DEVICES)
 OVMF_CODE  ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS  ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 
@@ -224,6 +227,18 @@ test: $(ISO)
 	@$(MAKE) -s KTEST=panic iso >/dev/null
 	QEMU_EXTRA="-smp 4" tools/qemu-test.sh bios $(BUILD_DIR)/novaos-ktest-panic.iso \
 	    $(BUILD_DIR)/test-smp-panic "3 of 3 other CPU(s) stopped"
+	@# USB: xHCI + HID keyboard (typing reaches the shell) and mouse; then a
+	@# keyboard hot-plugged at run time, and full-speed (USB 1.1) devices.
+	QEMU_EXTRA="-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0" \
+	    KEYS="l s u s b ret" KEYS_EXPECT="command: 'lsusb'" \
+	    tools/qemu-test.sh uefi $(ISO) $(BUILD_DIR)/test-usb "1 keyboard(s), 1 mouse/mice"
+	QEMU_EXTRA="-device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0" \
+	    MON_CMDS="mouse_move 40 30;mouse_button 1;mouse_button 0;device_add usb-kbd,id=k2,bus=xhci.0" \
+	    KEYS="m o u s e ret" KEYS_EXPECT="mouse: x=40 y=30" \
+	    tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test-usb-hotplug "Welcome to NovaOS!"
+	QEMU_EXTRA="-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,usb_version=1" \
+	    KEYS="u p t i m e ret" KEYS_EXPECT="command: 'uptime'" \
+	    tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test-usb-fs "full-speed device"
 	@# Fallback interrupt hardware (8259 PIC + PIT), forced by a test build.
 	@$(MAKE) -s KTEST=legacy iso >/dev/null
 	KEYS="$(TEST_KEYS)" KEYS_EXPECT="command: 'x'" \

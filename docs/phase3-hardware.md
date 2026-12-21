@@ -1,4 +1,4 @@
-# Phase 3 — Hardware
+# Phase 3 — Hardware (v0.3, yakunlandi)
 
 ## Holat
 
@@ -10,7 +10,7 @@
 | 3.3 PCI enumeration (ECAM / port I/O), BAR'lar, MSI | ✅ |
 | 3.4 Disk: AHCI (SATA) o'qish/yozish, block device qatlami | ✅ (NVMe — keyinroq) |
 | 3.5 SMP: AP'lar, per-CPU GDT/TSS va timer, spinlock'lar, panic NMI | ✅ |
-| 3.6 USB: xHCI + HID klaviatura/sichqoncha | rejada |
+| 3.6 USB: xHCI + HID klaviatura/sichqoncha, hot-plug | ✅ |
 
 ## ACPI — `kernel/acpi/acpi.c`
 
@@ -137,6 +137,37 @@ qo'shni sektorlar o'zgarmaganini tekshiradi. Ikkinchi testda disk modeli
   o'zlari yozardi — chiqish aralashib ketdi, shuning uchun o'zgartirildi.
 - Shell: `cpus`. `make run` endi standart `-smp 4` (`QEMU_SMP=N` bilan o'zgartiriladi).
 
+## USB (3.6) — `kernel/drivers/usb/xhci.c`
+
+- **Kontroller**: PCI `0c:03:30`. BIOS → OS handoff (USB Legacy Support
+  extended capability, SMI'lar o'chiriladi), halt + `HCRST`, `MaxSlotsEn`,
+  DCBAA, scratchpad buferlari (kerak bo'lsa), command ring (`CRCR`),
+  bitta segmentli event ring (`ERST`, `ERDP`), so'ng `RS`.
+- **Ring'lar**: 256 TRB, oxirida toggle-cycle'li Link TRB; TRB'ning cycle
+  biti eng oxirida yoziladi. Event ring'dan o'qilgach `ERDP | EHB` yangilanadi.
+- **Enumeratsiya** (root hub portlari): USB2 port → `PR` reset (`PED` ga
+  hech qachon 1 yozilmaydi — bu portni o'chiradi), USB3 port link training
+  bilan o'zi yoqiladi. Enable Slot → Address Device (slot + EP0 konteksti,
+  32/64 baytli kontekstlar) → device descriptor'ning 8 bayti → kerak bo'lsa
+  Evaluate Context bilan EP0 max packet tuzatiladi → to'liq descriptor →
+  configuration descriptor → `SET_CONFIGURATION`.
+- **HID boot protocol**: interfeys `03/01/01` (klaviatura) yoki `03/01/02`
+  (sichqoncha) → `SET_PROTOCOL(boot)`, `SET_IDLE(0)` → Configure Endpoint
+  (Interrupt IN, interval tezlikka qarab: FS/LS uchun `log2(bInterval·8)`)
+  → Normal TRB'lar bilan endpoint "qurollanadi", har bir hisobotdan keyin
+  qayta qo'yiladi.
+- **Klaviatura**: 8 baytli hisobot, faqat yangi bosilgan tugmalar, US
+  layout, Shift/Ctrl/Caps Lock → umumiy klaviatura buferi (PS/2 bilan
+  bir xil, `drivers/input/input.c`).
+- **Sichqoncha**: dx/dy/tugmalar → ekran chegarasidagi koordinatalar
+  (`nova/mouse.h`); kursor chizish — Phase 4.
+- **Hot-plug**: Port Status Change event'lari bo'yicha yangi qurilma
+  enumeratsiya qilinadi, uzilgani belgilab qo'yiladi.
+- **Rejim**: polling — `usb_poll()` shell siklida (1 kHz timer uyg'otadi).
+  MSI interrupt va tashqi hub'lar — keyinroq.
+- Shell: `lsusb`, `mouse`. `make run` endi USB klaviatura + sichqoncha bilan
+  (`QEMU_DEVICES=` bilan o'chiriladi).
+
 ## Kernel command line
 
 `limine.conf` da ikkinchi menyu yozuvi: **NovaOS (legacy PIC + PIT)** —
@@ -161,10 +192,12 @@ o'z flaglarini ishlatadi (`EXPECT_EXIT=1` rejimida QEMU o'zi yopilishi kerak).
 
 ## Testlar
 
-`make test` (11 ta yuklash): BIOS, UEFI + klaviatura, exit, reboot,
+`make test` (14 ta yuklash): BIOS, UEFI + klaviatura, exit, reboot,
 PCI (bridge + xHCI), PCI legacy (i440fx), AHCI read/write (+ host
 tekshiruvi), read-only disk himoyasi, SMP 4 CPU + `cpus`, SMP panic,
-legacy PIC/PIT + klaviatura. Tugmalar shell tayyor bo'lgach yuboriladi. `NO_KVM=1 tools/qemu-test.sh ...` — KVM'siz
+USB klaviatura+sichqoncha, USB sichqoncha harakati + klaviatura hot-plug,
+full-speed USB, legacy PIC/PIT + klaviatura. Tugmalar va monitor
+buyruqlari (`MON_CMDS`) shell tayyor bo'lgach yuboriladi. `NO_KVM=1 tools/qemu-test.sh ...` — KVM'siz
 (TCG) sinash.
 
 3.1 dan beri `make test` qo'shimcha tekshiradi: `exit` (BIOS) va `reboot` (UEFI)

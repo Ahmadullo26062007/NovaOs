@@ -24,6 +24,8 @@
 #include <nova/smp.h>
 #include <nova/string.h>
 #include <nova/timer.h>
+#include <nova/usb.h>
+#include <nova/mouse.h>
 #include <nova/version.h>
 #include <nova/vmm.h>
 
@@ -146,7 +148,8 @@ static void run_command(const char *cmd)
     if (cmd[0] == '\0') {
         return;
     } else if (!strcmp(cmd, "help")) {
-        kprintf("commands: help, mem, uptime, irq, acpi, cpus, lspci, lsblk,\n"
+        kprintf("commands: help, mem, uptime, irq, acpi, cpus, lspci, lsusb,\n"
+                "          mouse, lsblk,\n"
                 "          readsec <lba> (first disk), clear,\n"
                 "          shutdown (or exit, poweroff), reboot\n");
     } else if (!strcmp(cmd, "mem")) {
@@ -197,6 +200,13 @@ static void run_command(const char *cmd)
                     c->lapic_id, c->online ? "online" : "OFFLINE",
                     c->local_ticks, i == 0 ? " (BSP)" : "");
         }
+    } else if (!strcmp(cmd, "lsusb")) {
+        usb_list();
+    } else if (!strcmp(cmd, "mouse")) {
+        struct mouse_state m;
+        mouse_get(&m);
+        kprintf("mouse: x=%d y=%d buttons=%#x (%lu events)\n", m.x, m.y,
+                m.buttons, m.events);
     } else if (!strcmp(cmd, "lsblk")) {
         if (!blockdev_count())
             kprintf("no block devices\n");
@@ -264,6 +274,7 @@ NOVA_NORETURN static void shell_loop(void)
             last_sec = sec;
             draw_uptime();
         }
+        usb_poll();      /* xHCI runs in polling mode for now */
         cpu_sti_hlt();   /* sleep until the next interrupt */
     }
 }
@@ -400,6 +411,13 @@ void kmain(const struct boot_info *info)
     int disks = ahci_init();
     status_ok("Storage: AHCI, %d SATA disk(s)", disks);
     selftest_disk();
+
+    if (usb_init()) {
+        struct usb_info ui;
+        usb_get_info(&ui);
+        status_ok("USB: xHCI, %u port(s), %u device(s): %u keyboard(s), %u mouse/mice",
+                  ui.ports, ui.devices, ui.keyboards, ui.mice);
+    }
 
     if (keyboard_init())
         status_ok("PS/2 keyboard");

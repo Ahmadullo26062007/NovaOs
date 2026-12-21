@@ -2,8 +2,8 @@
  *
  * The controller's translation bit is enabled so the keyboard's set 2
  * codes arrive as set 1, which the table below decodes for a US layout.
- * The IRQ handler only decodes and pushes characters into a ring buffer;
- * consumers poll keyboard_getchar() outside interrupt context.
+ * The IRQ handler only decodes and pushes characters into the shared
+ * keyboard buffer (drivers/input/input.c).
  */
 #include <stdint.h>
 #include <arch/x86_64/cpu.h>
@@ -18,11 +18,6 @@
 
 #define ST_OUT_FULL 0x01
 #define ST_IN_FULL  0x02
-
-#define BUF_SIZE 128
-
-static volatile char buf[BUF_SIZE];
-static volatile unsigned buf_head, buf_tail;
 
 static bool shift_l, shift_r, ctrl, caps, extended;
 
@@ -83,15 +78,6 @@ static bool ctrl_write_data(uint8_t v)
     return true;
 }
 
-static void push_char(char c)
-{
-    unsigned next = (buf_head + 1) % BUF_SIZE;
-    if (next == buf_tail)
-        return;                      /* buffer full: drop */
-    buf[buf_head] = c;
-    buf_head = next;
-}
-
 static void keyboard_irq(void)
 {
     uint8_t sc = inb(PS2_DATA);
@@ -130,7 +116,7 @@ static void keyboard_irq(void)
         return;
     if (ctrl)
         return;                      /* Ctrl shortcuts: later phases */
-    push_char(c);
+    keyboard_push_char(c);
 }
 
 bool keyboard_init(void)
@@ -163,14 +149,5 @@ bool keyboard_init(void)
 
     irq_register(IRQ_KEYBOARD, keyboard_irq);
     klog("kbd", "PS/2 keyboard ready (config %#x, enable-scan ack %#x)", cfg, ack);
-    return true;
-}
-
-bool keyboard_getchar(char *out)
-{
-    if (buf_tail == buf_head)
-        return false;
-    *out = buf[buf_tail];
-    buf_tail = (buf_tail + 1) % BUF_SIZE;
     return true;
 }
