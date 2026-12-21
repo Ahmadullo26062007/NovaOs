@@ -4,7 +4,7 @@ NovaOS — noldan yozilayotgan, x86_64 uchun mustaqil operatsion tizim.
 Kernel C va Assembly'da yozilgan, Limine bootloader orqali yuklanadi.
 Bu Linux distributivi emas: hech qanday host kutubxonasi kernelga bog'lanmaydi.
 
-**Joriy holat:** Phase 3 — Hardware (boshlandi: ACPI, shutdown/reboot)
+**Joriy holat:** Phase 3 — Hardware (ACPI, shutdown/reboot, I/O APIC, LAPIC timer tayyor)
 
 ## Tez boshlash
 
@@ -47,7 +47,9 @@ NovaOS/
 │   │   ├── gdt.c/.asm          GDT + TSS
 │   │   ├── idt.c, isr.asm      IDT, 256 interrupt stub
 │   │   ├── exceptions.c        CPU exception -> panic + registrlar
-│   │   └── pic.c               8259 PIC + LAPIC virtual wire
+│   │   ├── lapic.c, ioapic.c   LAPIC (EOI, timer), I/O APIC routing
+│   │   ├── pic.c               8259 PIC (fallback)
+│   │   └── irq_arch.c          I/O APIC yoki PIC rejimini tanlash
 │   ├── acpi/                  RSDP/XSDT, FADT, MADT, \_S5
 │   ├── core/                  kmain, kprintf/klog, panic, power, self-testlar
 │   ├── memory/                pmm.c, vmm.c, heap.c
@@ -72,7 +74,7 @@ Batafsil: [docs/building.md](docs/building.md), [docs/phase1-boot.md](docs/phase
 
 1. **Bootable Kernel** — Limine, serial log, framebuffer matn, panic ✅
 2. **Core Kernel** — GDT, IDT, interrupts, PMM, VMM, heap, timer, klaviatura ✅
-3. Hardware — ACPI ✅, I/O APIC, LAPIC timer, PCI, AHCI/NVMe, USB, SMP (jarayonda)
+3. Hardware — ACPI ✅, I/O APIC ✅, LAPIC timer ✅, PCI, AHCI/NVMe, USB, SMP (jarayonda)
 4. Graphics — compositor, window manager, sichqoncha, desktop
 5. Userspace — syscalls, jarayonlar, scheduler, ELF loader
 6. Ilovalar va o'yinlar — SDK, audio, grafik API

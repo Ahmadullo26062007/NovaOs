@@ -85,6 +85,9 @@ API: `kmalloc`, `kcalloc`, `krealloc`, `kfree`, `heap_get_stats`.
 
 ## IRQ — `kernel/interrupts/irq.c`, `kernel/arch/x86_64/pic.c`
 
+> Phase 3.2 dan boshlab bu yo'l faqat fallback (`irq=pic`); asosiy rejim — I/O APIC
+> (`docs/phase3-hardware.md`).
+
 Limine (base revision ≥ 5) LAPIC'ni yoqib, LINT0'ni maskalab qo'yadi, shu
 sababli 8259 PIC uzilishlari CPU'ga yetib bormaydi. Yechim:
 

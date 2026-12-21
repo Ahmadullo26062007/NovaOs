@@ -54,6 +54,7 @@ struct boot_info {
     uint64_t    kernel_phys_base;
     uint64_t    kernel_virt_base;
 
+    const char *cmdline;             /* kernel command line, never NULL */
     void       *acpi_rsdp;           /* virtual (HHDM) address, or NULL */
 
     size_t      mem_region_count;

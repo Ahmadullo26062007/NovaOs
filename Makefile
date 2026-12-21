@@ -201,6 +201,10 @@ test: $(ISO)
 	    tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test-exit
 	EXPECT_EXIT=1 KEYS="r e b o o t ret" KEYS_EXPECT="reboot requested" \
 	    tools/qemu-test.sh uefi $(ISO) $(BUILD_DIR)/test-reboot
+	@# Fallback interrupt hardware (8259 PIC + PIT), forced by a test build.
+	@$(MAKE) -s KTEST=legacy iso >/dev/null
+	KEYS="$(TEST_KEYS)" KEYS_EXPECT="command: 'x'" \
+	    tools/qemu-test.sh bios $(BUILD_DIR)/novaos-ktest-legacy.iso $(BUILD_DIR)/test-legacy
 
 # Each fault test is built as its own ISO and must produce the expected
 # serial output (an exception report, or continued execution for int3).

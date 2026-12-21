@@ -32,5 +32,6 @@ void arch_irq_unmask(unsigned irq);
 void arch_irq_mask(unsigned irq);
 void arch_irq_eoi(unsigned irq);
 bool arch_irq_is_spurious(unsigned irq);
+bool arch_irq_uses_ioapic(void);
 
 #endif

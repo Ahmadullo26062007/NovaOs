@@ -37,6 +37,7 @@ rm -f "$SERIAL" "$SHOT.ppm" "$SHOT.png" "$MON"
 
 ACCEL="-accel tcg -cpu max"
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL="-accel kvm -cpu host"; fi
+[ "${NO_KVM:-0}" = 1 ] && ACCEL="-accel tcg -cpu max"   # force pure emulation
 
 ARGS=(-M q35 -m 512M $ACCEL -no-reboot
       -display none -serial "file:$SERIAL"

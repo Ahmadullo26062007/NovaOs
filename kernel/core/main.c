@@ -3,8 +3,10 @@
 #include <arch/x86_64/cpu.h>
 #include <arch/x86_64/gdt.h>
 #include <arch/x86_64/idt.h>
+#include <arch/x86_64/pit.h>
 #include <nova/acpi.h>
 #include <nova/boot.h>
+#include <nova/cmdline.h>
 #include <nova/console.h>
 #include <nova/format.h>
 #include <nova/framebuffer.h>
@@ -103,11 +105,13 @@ static void run_command(const char *cmd)
                 hs.block_count);
     } else if (!strcmp(cmd, "uptime")) {
         uint64_t ms = timer_uptime_ms();
-        kprintf("uptime: %lu.%03lu s (%lu ticks at %u Hz)\n", ms / 1000,
-                ms % 1000, timer_ticks(), timer_frequency());
+        kprintf("uptime: %lu.%03lu s (%lu ticks, %s at %u Hz)\n", ms / 1000,
+                ms % 1000, timer_ticks(), timer_source(), timer_frequency());
     } else if (!strcmp(cmd, "irq")) {
-        kprintf("IRQ0 timer: %lu, IRQ1 keyboard: %lu\n",
-                irq_count(IRQ_TIMER), irq_count(IRQ_KEYBOARD));
+        kprintf("mode: %s; timer ticks: %lu (%s); IRQ0: %lu, IRQ1 keyboard: %lu\n",
+                arch_irq_uses_ioapic() ? "I/O APIC" : "8259 PIC",
+                timer_ticks(), timer_source(), irq_count(IRQ_TIMER),
+                irq_count(IRQ_KEYBOARD));
     } else if (!strcmp(cmd, "acpi")) {
         if (!acpi_available()) {
             kprintf("ACPI not available\n");
@@ -184,11 +188,40 @@ NOVA_NORETURN static void shell_loop(void)
     }
 }
 
+/* Verifies that ticks arrive and that their rate matches the PIT, which is
+ * an independent reference (catches a badly calibrated LAPIC timer). */
+static void check_timer(void)
+{
+    uint64_t t0 = timer_ticks();
+    for (volatile uint64_t spin = 0; spin < 2000000000ull && timer_ticks() < t0 + 10; spin++)
+        cpu_hlt();
+    if (timer_ticks() < t0 + 10)
+        panic("timer interrupts are not arriving (%s)", timer_source());
+
+    /* 5 x 10 ms PIT windows = 50 ms; ticks keep counting via interrupts. */
+    uint64_t start = timer_ticks();
+    for (int i = 0; i < 5; i++)
+        if (!pit_delay_us(10000))
+            panic("PIT channel 2 does not respond");
+    uint64_t got = timer_ticks() - start;
+    uint64_t expect = (uint64_t)timer_frequency() * 50 / 1000;
+    klog("timer", "check: %lu ticks in 50 ms PIT window (expected ~%lu)", got, expect);
+    if (got < expect / 2 || got > expect * 2)
+        panic("timer rate is wrong: %lu ticks in 50 ms, expected ~%lu", got, expect);
+}
+
 /* ---------------------------------------------------------------- kmain */
 
 void kmain(const struct boot_info *info)
 {
+    cmdline_init(info->cmdline);
+#ifdef NOVA_KTEST
+    /* Test build that exercises the fallback interrupt hardware. */
+    if (!strcmp(NOVA_KTEST, "legacy"))
+        cmdline_append("irq=pic timer=pit");
+#endif
     klog("boot", "%s %s kernel starting", NOVA_OS_NAME, NOVA_VERSION_STRING);
+    klog("boot", "command line: '%s'", cmdline_get());
     klog("boot", "bootloader: %s %s",
          info->bootloader_name ? info->bootloader_name : "unknown",
          info->bootloader_version ? info->bootloader_version : "");
@@ -248,12 +281,10 @@ void kmain(const struct boot_info *info)
     irq_init();
     timer_init(TIMER_HZ);
     cpu_sti();
-    uint64_t t0 = timer_ticks();
-    for (volatile uint64_t spin = 0; spin < 2000000000ull && timer_ticks() < t0 + 10; spin++)
-        cpu_hlt();
-    if (timer_ticks() < t0 + 10)
-        panic("timer interrupts are not arriving (IRQ0)");
-    status_ok("Interrupts on; PIT timer at %u Hz", timer_frequency());
+    check_timer();
+    status_ok("Interrupts: %s; timer: %s at %u Hz",
+              arch_irq_uses_ioapic() ? "I/O APIC" : "8259 PIC",
+              timer_source(), timer_frequency());
 
     if (keyboard_init())
         status_ok("PS/2 keyboard");
