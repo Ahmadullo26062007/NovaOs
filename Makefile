@@ -12,13 +12,21 @@
 # Options:
 #   TOOLCHAIN=llvm  (default) clang + ld.lld
 #   TOOLCHAIN=gnu   gcc + GNU ld (fallback, no cross toolchain needed)
-#   PANIC_TEST=1    kernel panics on purpose after boot (tests the handler)
+#   KTEST=<name>    build a kernel that runs a fault test after boot:
+#                   panic, int3, divzero, pagefault, wx, nx, ud
 
 .SUFFIXES:
 SHELL := /bin/bash
 
 # ----------------------------------------------------------------- toolchain
 TOOLCHAIN ?= llvm
+
+# V=1 shows full compiler command lines.
+ifeq ($(V),1)
+  Q :=
+else
+  Q := @
+endif
 
 ifeq ($(TOOLCHAIN),llvm)
   CC := clang
@@ -37,11 +45,14 @@ XORRISO ?= xorriso
 QEMU    ?= qemu-system-x86_64
 
 # ----------------------------------------------------------------- paths
+# Every build variant (toolchain, KTEST) gets its own objects, kernel and ISO,
+# so switching variants never leaves a stale kernel behind.
 BUILD_DIR   := build
-OBJ_DIR     := $(BUILD_DIR)/obj-$(TOOLCHAIN)$(if $(filter 1,$(PANIC_TEST)),-panictest)
-ISO_ROOT    := $(BUILD_DIR)/iso_root
-KERNEL      := $(BUILD_DIR)/novaos.elf
-ISO         := $(BUILD_DIR)/novaos.iso
+VARIANT     := $(if $(filter gnu,$(TOOLCHAIN)),-gnu)$(if $(KTEST),-ktest-$(KTEST))
+OBJ_DIR     := $(BUILD_DIR)/obj-$(TOOLCHAIN)$(if $(KTEST),-ktest-$(KTEST))
+ISO_ROOT    := $(BUILD_DIR)/iso_root$(VARIANT)
+KERNEL      := $(BUILD_DIR)/novaos$(VARIANT).elf
+ISO         := $(BUILD_DIR)/novaos$(VARIANT).iso
 
 THIRD_PARTY := third_party
 LIMINE_DIR  := $(THIRD_PARTY)/limine
@@ -79,8 +90,8 @@ endif
 
 CPPFLAGS := -I kernel/include -I $(LIMINE_PROTO_DIR)/include \
             -isystem $(CC_INCLUDE) -MMD -MP
-ifeq ($(PANIC_TEST),1)
-  CPPFLAGS += -DNOVA_PANIC_TEST
+ifneq ($(KTEST),)
+  CPPFLAGS += -DNOVA_KTEST='"$(KTEST)"'
 endif
 
 LDFLAGS := -m elf_x86_64 -nostdlib -static -z max-page-size=0x1000 \
@@ -101,31 +112,26 @@ OVMF_CODE  ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS  ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 
 # ----------------------------------------------------------------- targets
-.PHONY: all kernel iso run run-uefi test deps check-tools clean distclean
+.PHONY: all kernel iso run run-uefi test test-faults deps check-tools clean distclean
 
 all: kernel
 
 kernel: $(KERNEL)
 
-# The stamp file changes whenever the build variant (toolchain, PANIC_TEST)
-# changes, forcing a relink even though each variant has its own up-to-date
-# objects. It is rewritten only when its content actually differs.
-BUILD_CONFIG := $(BUILD_DIR)/.build-config
-BUILD_CONFIG_TEXT := TOOLCHAIN=$(TOOLCHAIN) PANIC_TEST=$(PANIC_TEST)
-$(shell mkdir -p $(BUILD_DIR); [ "$$(cat $(BUILD_CONFIG) 2>/dev/null)" = "$(BUILD_CONFIG_TEXT)" ] || echo "$(BUILD_CONFIG_TEXT)" > $(BUILD_CONFIG))
-
-$(KERNEL): $(OBJS) $(LINKER_SCRIPT) $(BUILD_CONFIG)
+$(KERNEL): $(OBJS) $(LINKER_SCRIPT)
 	@mkdir -p $(dir $@)
-	$(LD) $(LDFLAGS) $(OBJS) -o $@
+	$(Q)$(LD) $(LDFLAGS) $(OBJS) -o $@
 	@echo "  KERNEL  $@"
 
 $(OBJ_DIR)/%.c.o: %.c $(LIMINE_H)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+	@echo "  CC      $<"
+	$(Q)$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/%.asm.o: %.asm
 	@mkdir -p $(dir $@)
-	$(NASM) $(NASMFLAGS) $< -o $@
+	@echo "  NASM    $<"
+	$(Q)$(NASM) $(NASMFLAGS) $< -o $@
 
 -include $(DEPS)
 
@@ -165,7 +171,7 @@ $(ISO): $(KERNEL) boot/limine.conf $(LIMINE_TOOL)
 	    -efi-boot-part --efi-boot-image --protective-msdos-label \
 	    $(ISO_ROOT) -o $@ 2>&1 | grep -v '^xorriso : UPDATE' || true
 	@test -s $@ || { echo "error: ISO was not created"; exit 1; }
-	./$(LIMINE_TOOL) bios-install $@
+	./$(LIMINE_TOOL) bios-install $@ >/dev/null
 	@echo "  ISO     $@"
 
 # --- QEMU -----------------------------------------------------------------
@@ -182,9 +188,18 @@ run-uefi: $(ISO) $(BUILD_DIR)/ovmf_vars.fd
 	    -drive if=pflash,format=raw,unit=1,file=$(BUILD_DIR)/ovmf_vars.fd \
 	    -cdrom $(ISO) -serial stdio
 
-test: $(ISO) $(BUILD_DIR)/ovmf_vars.fd
+# Boot on BIOS and UEFI, then type shell commands through the emulated PS/2
+# keyboard and check that they were received.
+TEST_KEYS := shift-h i ret u p t i m e ret m e m ret x y z backspace backspace ret
+test: $(ISO)
 	tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test
-	tools/qemu-test.sh uefi $(ISO) $(BUILD_DIR)/test
+	KEYS="$(TEST_KEYS)" KEYS_EXPECT="command: 'x'" \
+	    tools/qemu-test.sh uefi $(ISO) $(BUILD_DIR)/test
+
+# Each fault test is built as its own ISO and must produce the expected
+# serial output (an exception report, or continued execution for int3).
+test-faults:
+	@tools/test-faults.sh
 
 # --- housekeeping ---------------------------------------------------------
 check-tools:

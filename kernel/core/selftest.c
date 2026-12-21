@@ -1,0 +1,151 @@
+/* NovaOS — self tests run on every boot (cheap) and opt-in fault tests. */
+#include <stdint.h>
+#include <arch/x86_64/cpu.h>
+#include <nova/heap.h>
+#include <nova/kprintf.h>
+#include <nova/panic.h>
+#include <nova/pmm.h>
+#include <nova/selftest.h>
+#include <nova/string.h>
+#include <nova/vmm.h>
+
+#define CHECK(cond)                                                   \
+    do {                                                              \
+        if (!(cond)) {                                                \
+            klog("test", "FAILED: %s (%s:%d)", #cond, __FILE__, __LINE__); \
+            return false;                                             \
+        }                                                             \
+    } while (0)
+
+bool selftest_pmm(void)
+{
+    size_t before = pmm_free_count();
+    uint64_t a = pmm_alloc_page(), b = pmm_alloc_page(), c = pmm_alloc_pages(4);
+    CHECK(a && b && c);
+    CHECK(a != b && (a % PAGE_SIZE) == 0 && (c % PAGE_SIZE) == 0);
+    CHECK(c + 4 * PAGE_SIZE <= a || a + PAGE_SIZE <= c);   /* no overlap */
+    CHECK(pmm_free_count() == before - 6);
+
+    /* The memory must be really usable through the HHDM. */
+    uint64_t *p = phys_to_virt(a);
+    p[0] = 0x1122334455667788ull;
+    p[511] = ~p[0];
+    CHECK(p[0] == 0x1122334455667788ull && p[511] == ~0x1122334455667788ull);
+
+    pmm_free_page(a);
+    pmm_free_page(b);
+    pmm_free_pages(c, 4);
+    CHECK(pmm_free_count() == before);
+    klog("test", "pmm: alloc/free/contiguous OK");
+    return true;
+}
+
+extern char __text_start[], __rodata_start[];
+
+bool selftest_vmm(void)
+{
+    /* Kernel text must translate to the physical kernel image. */
+    CHECK(vmm_translate((uint64_t)__text_start) != (uint64_t)-1);
+
+    /* Map a fresh page at an unused address, use it, unmap it. */
+    uint64_t virt = VMM_HEAP_BASE + VMM_HEAP_MAX - PAGE_SIZE;
+    uint64_t phys = pmm_alloc_page();
+    CHECK(phys);
+    CHECK(vmm_translate(virt) == (uint64_t)-1);
+    CHECK(vmm_map_page(virt, phys, VMM_WRITE));
+    CHECK(vmm_translate(virt + 0x123) == phys + 0x123);
+    volatile uint32_t *v = (volatile uint32_t *)virt;
+    *v = 0xC0FFEE;
+    CHECK(*(volatile uint32_t *)phys_to_virt(phys) == 0xC0FFEE);
+    CHECK(vmm_unmap_page(virt) == phys);
+    CHECK(vmm_translate(virt) == (uint64_t)-1);
+    pmm_free_page(phys);
+    klog("test", "vmm: translate/map/unmap OK");
+    return true;
+}
+
+bool selftest_heap(void)
+{
+    struct heap_stats s0, s1;
+    heap_get_stats(&s0);
+
+    void *ptrs[32];
+    for (int i = 0; i < 32; i++) {
+        size_t sz = (size_t)(i * 37 + 1);
+        ptrs[i] = kmalloc(sz);
+        CHECK(ptrs[i] && ((uintptr_t)ptrs[i] & 15) == 0);
+        memset(ptrs[i], i, sz);
+    }
+    for (int i = 0; i < 32; i++) {
+        uint8_t *b = ptrs[i];
+        CHECK(b[0] == i && b[i * 37] == i);      /* no overlap */
+    }
+    /* Free every other block, then the rest: everything must coalesce. */
+    for (int i = 0; i < 32; i += 2)
+        kfree(ptrs[i]);
+    for (int i = 1; i < 32; i += 2)
+        kfree(ptrs[i]);
+
+    /* Larger than the initial heap: forces growth. */
+    uint8_t *big = kmalloc(256 * 1024);
+    CHECK(big);
+    big[0] = 1;
+    big[256 * 1024 - 1] = 2;
+    big = krealloc(big, 300 * 1024);
+    CHECK(big && big[0] == 1 && big[256 * 1024 - 1] == 2);
+    kfree(big);
+
+    uint32_t *z = kcalloc(100, sizeof(uint32_t));
+    CHECK(z && z[0] == 0 && z[99] == 0);
+    kfree(z);
+
+    heap_get_stats(&s1);
+    CHECK(s1.used_bytes == s0.used_bytes);
+    CHECK(s1.free_block_count == 1);
+    klog("test", "heap: alloc/free/coalesce/grow/realloc OK (%zu KiB mapped)",
+         s1.mapped_bytes >> 10);
+    return true;
+}
+
+/* ---------------------------------------------------------------- KTEST */
+
+#ifdef NOVA_KTEST
+static const char rodata_victim[16] = "read-only data";
+static uint8_t data_victim[16];   /* filled with 'ret' at run time */
+
+void ktest_run(void)
+{
+    const char *t = NOVA_KTEST;
+    klog("ktest", "running fault test '%s'", t);
+
+    if (!strcmp(t, "panic")) {
+        panic("panic test requested (built with KTEST=panic)");
+    } else if (!strcmp(t, "int3")) {
+        __asm__ volatile("int3");
+        klog("ktest", "int3: execution continued after breakpoint");
+    } else if (!strcmp(t, "divzero")) {
+        volatile int zero = 0;
+        volatile int r = 42 / zero;
+        (void)r;
+    } else if (!strcmp(t, "pagefault")) {
+        volatile uint64_t *bad = (volatile uint64_t *)0xdead0000ull;
+        (void)*bad;
+    } else if (!strcmp(t, "wx")) {
+        /* Writing to .rodata must fault: kernel W^X is enforced. */
+        *(volatile char *)&rodata_victim[0] = 'X';
+    } else if (!strcmp(t, "nx")) {
+        /* Executing writable data must fault: NX is enforced. The runtime
+         * store keeps the array in .data/.bss (never folded into .rodata). */
+        *(volatile uint8_t *)&data_victim[0] = 0xC3;   /* ret */
+        klog("ktest", "jumping to data at %p", (void *)data_victim);
+        ((void (*)(void))(uintptr_t)data_victim)();
+    } else if (!strcmp(t, "ud")) {
+        __asm__ volatile("ud2");
+    } else {
+        panic("unknown KTEST '%s'", t);
+    }
+    klog("ktest", "test '%s' finished without a fatal fault", t);
+}
+#else
+void ktest_run(void) {}
+#endif

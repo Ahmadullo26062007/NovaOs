@@ -8,10 +8,11 @@
 #define NOVA_BOOT_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 struct boot_framebuffer {
-    void    *address;       /* virtual address of pixel 0,0 */
+    void    *address;       /* virtual (HHDM) address of pixel 0,0 */
     uint64_t width;         /* pixels */
     uint64_t height;        /* pixels */
     uint64_t pitch;         /* bytes per scanline */
@@ -21,13 +22,43 @@ struct boot_framebuffer {
     uint8_t  blue_size, blue_shift;
 };
 
+enum boot_mem_type {
+    BOOT_MEM_USABLE = 0,
+    BOOT_MEM_RESERVED,
+    BOOT_MEM_ACPI_RECLAIMABLE,
+    BOOT_MEM_ACPI_NVS,
+    BOOT_MEM_BAD,
+    BOOT_MEM_BOOTLOADER_RECLAIMABLE,  /* boot stack, boot_info strings... */
+    BOOT_MEM_KERNEL_AND_MODULES,
+    BOOT_MEM_FRAMEBUFFER,
+    BOOT_MEM_RESERVED_MAPPED,
+};
+
+struct boot_mem_region {
+    uint64_t base;      /* physical */
+    uint64_t length;    /* bytes */
+    uint32_t type;      /* enum boot_mem_type */
+};
+
+#define BOOT_MAX_MEM_REGIONS 256
+
 struct boot_info {
     const char *bootloader_name;     /* may be NULL */
     const char *bootloader_version;  /* may be NULL */
     uint64_t    base_revision;       /* Limine base revision actually used */
+
     bool        has_framebuffer;
     struct boot_framebuffer framebuffer;
+
+    uint64_t    hhdm_offset;         /* virt = phys + hhdm_offset */
+    uint64_t    kernel_phys_base;
+    uint64_t    kernel_virt_base;
+
+    size_t      mem_region_count;
+    struct boot_mem_region mem_regions[BOOT_MAX_MEM_REGIONS];
 };
+
+const char *boot_mem_type_name(uint32_t type);
 
 /* Generic kernel entry point, called by the architecture entry code. */
 __attribute__((noreturn)) void kmain(const struct boot_info *info);

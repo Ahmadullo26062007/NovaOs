@@ -1,0 +1,41 @@
+/* NovaOS — virtual memory manager (x86_64 4-level paging).
+ *
+ * Kernel address space layout:
+ *   0xffff800000000000  HHDM: direct map of physical memory (Limine offset)
+ *   0xffffc00000000000  kernel heap        (grows up, see heap.c)
+ *   0xffffd00000000000  MMIO mappings      (bump-allocated, uncached)
+ *   0xffffffff80000000  kernel image       (W^X per segment)
+ */
+#ifndef NOVA_VMM_H
+#define NOVA_VMM_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <nova/boot.h>
+
+#define VMM_HEAP_BASE ((uint64_t)0xffffc00000000000)
+#define VMM_HEAP_MAX  ((uint64_t)1 << 30)           /* 1 GiB heap window */
+#define VMM_MMIO_BASE ((uint64_t)0xffffd00000000000)
+#define VMM_MMIO_MAX  ((uint64_t)1 << 32)
+
+/* Mapping flags */
+#define VMM_WRITE  (1u << 0)
+#define VMM_EXEC   (1u << 1)
+#define VMM_USER   (1u << 2)
+#define VMM_WC     (1u << 3)   /* write-combining (framebuffers) */
+#define VMM_UC     (1u << 4)   /* strong uncached (MMIO registers) */
+
+void vmm_init(const struct boot_info *info);
+
+/* Maps one 4 KiB page. Allocates page tables as needed.
+ * Returns false if a page table could not be allocated. */
+bool vmm_map_page(uint64_t virt, uint64_t phys, uint32_t flags);
+/* Unmaps one 4 KiB page; returns its physical address (0 if unmapped). */
+uint64_t vmm_unmap_page(uint64_t virt);
+/* Physical address backing `virt`, or (uint64_t)-1 if unmapped. */
+uint64_t vmm_translate(uint64_t virt);
+/* Maps a device register range uncached and returns its virtual address. */
+void *vmm_map_mmio(uint64_t phys, size_t size);
+
+#endif

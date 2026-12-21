@@ -13,6 +13,11 @@
 #include <nova/kprintf.h>
 #include <nova/serial.h>
 
+_Static_assert(LIMINE_MEMMAP_FRAMEBUFFER == BOOT_MEM_FRAMEBUFFER &&
+               LIMINE_MEMMAP_RESERVED_MAPPED == BOOT_MEM_RESERVED_MAPPED &&
+               LIMINE_MEMMAP_BOOTLOADER_RECLAIMABLE == BOOT_MEM_BOOTLOADER_RECLAIMABLE,
+               "boot_mem_type must mirror Limine memmap types");
+
 /* Base revision 6 is the newest revision specified by the protocol shipped
  * with Limine 11.x. */
 #define NOVA_LIMINE_BASE_REVISION 6
@@ -30,6 +35,24 @@ static volatile struct limine_framebuffer_request framebuffer_request = {
 NOVA_USED NOVA_SECTION(".limine_requests")
 static volatile struct limine_bootloader_info_request bootloader_info_request = {
     .id = LIMINE_BOOTLOADER_INFO_REQUEST_ID,
+    .revision = 0,
+};
+
+NOVA_USED NOVA_SECTION(".limine_requests")
+static volatile struct limine_hhdm_request hhdm_request = {
+    .id = LIMINE_HHDM_REQUEST_ID,
+    .revision = 0,
+};
+
+NOVA_USED NOVA_SECTION(".limine_requests")
+static volatile struct limine_memmap_request memmap_request = {
+    .id = LIMINE_MEMMAP_REQUEST_ID,
+    .revision = 0,
+};
+
+NOVA_USED NOVA_SECTION(".limine_requests")
+static volatile struct limine_executable_address_request exec_addr_request = {
+    .id = LIMINE_EXECUTABLE_ADDRESS_REQUEST_ID,
     .revision = 0,
 };
 
@@ -87,6 +110,34 @@ NOVA_NORETURN void kernel_entry(void)
             .blue_shift = f->blue_mask_shift,
         };
     }
+
+    /* Memory layout: everything below is mandatory for Phase 2. */
+    struct limine_hhdm_response *hhdm = hhdm_request.response;
+    struct limine_memmap_response *mm = memmap_request.response;
+    struct limine_executable_address_response *ea = exec_addr_request.response;
+    if (!hhdm || !mm || !ea) {
+        klog("boot", "FATAL: missing HHDM/memmap/executable-address response");
+        cpu_halt_forever();
+    }
+    boot_info.hhdm_offset = hhdm->offset;
+    boot_info.kernel_phys_base = ea->physical_base;
+    boot_info.kernel_virt_base = ea->virtual_base;
+
+    size_t n = mm->entry_count;
+    if (n > BOOT_MAX_MEM_REGIONS) {
+        klog("boot", "warning: %zu memory map entries, keeping first %d",
+             n, BOOT_MAX_MEM_REGIONS);
+        n = BOOT_MAX_MEM_REGIONS;
+    }
+    for (size_t i = 0; i < n; i++) {
+        /* Limine's type numbers match enum boot_mem_type one-to-one. */
+        boot_info.mem_regions[i] = (struct boot_mem_region){
+            .base = mm->entries[i]->base,
+            .length = mm->entries[i]->length,
+            .type = (uint32_t)mm->entries[i]->type,
+        };
+    }
+    boot_info.mem_region_count = n;
 
     kmain(&boot_info);
 }

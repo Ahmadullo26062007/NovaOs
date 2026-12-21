@@ -59,8 +59,7 @@ Panic ichida panic bo'lsa — darhol to'xtaydi.
 
 ## Ma'lum cheklovlar (Phase 1)
 
-- IDT yo'q: CPU exception (masalan page fault) triple fault → reboot'ga olib
-  keladi (QEMU `-no-reboot` bilan to'xtaydi). Phase 2 da tuzatiladi.
+- ~~IDT yo'q~~ — Phase 2 da qo'shildi (`docs/phase2-core.md`).
 - Faqat 32 bpp framebuffer va ASCII 0x20–0x7E belgilar.
 - Konsolda shadow buffer yo'q — scroll to'g'ridan-to'g'ri VRAM'dan o'qiydi
   (sekin, lekin boot log uchun yetarli).

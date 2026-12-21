@@ -27,5 +27,10 @@ void console_write_centered(const char *s);
 /* Moves the cursor to a pixel row (top margin is not applied). */
 void console_set_y(uint32_t y);
 uint32_t console_line_height(void);
+uint32_t console_glyph_width(void);
+/* Draws text at a pixel position without moving the cursor ('\n' is not
+ * interpreted). Uses the current scale. */
+void console_draw_at(uint32_t x, uint32_t y, const char *s, uint32_t fg,
+                     uint32_t bg);
 
 #endif

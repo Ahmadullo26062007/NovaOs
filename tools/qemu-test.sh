@@ -3,6 +3,11 @@
 #
 #   tools/qemu-test.sh <bios|uefi> <image> <out-dir> [expect-string]
 #
+# Optional environment:
+#   KEYS="h i ret"        QEMU key names typed after boot (via the monitor),
+#   KEYS_EXPECT="..."     string that must then appear on serial,
+#   SETTLE=1              seconds to wait before the screenshot.
+#
 # <image> is an ISO, or (UEFI only) a directory exposed as a read-only FAT
 # drive — handy when xorriso is not installed yet.
 #
@@ -64,7 +69,17 @@ for ((i = 0; i < TIMEOUT * 4; i++)); do
     sleep 0.25
 done
 
-sleep 0.5   # let the last frame land in the framebuffer
+keys_ok=1
+if [ "$ok" = 1 ] && [ -n "${KEYS:-}" ]; then
+    keys_ok=0
+    for k in $KEYS; do monitor "sendkey $k"; sleep 0.08; done
+    for ((i = 0; i < 40; i++)); do
+        if grep -qF "${KEYS_EXPECT:?KEYS_EXPECT required with KEYS}" "$SERIAL"; then keys_ok=1; break; fi
+        sleep 0.25
+    done
+fi
+
+sleep "${SETTLE:-0.5}"   # let the last frame land in the framebuffer
 monitor "screendump $SHOT.ppm"
 sleep 0.5
 monitor "quit"
@@ -79,8 +94,11 @@ fi
 echo "---- serial ($MODE) ----"
 cat "$SERIAL" 2>/dev/null || true
 echo "------------------------"
-if [ "$ok" = 1 ]; then
-    echo "PASS [$MODE]: found \"$EXPECT\" on serial; screenshot: $SHOT.png"
+if [ "$ok" = 1 ] && [ "$keys_ok" = 0 ]; then
+    echo "FAIL [$MODE]: typed keys, but \"$KEYS_EXPECT\" never appeared on serial"
+    exit 1
+elif [ "$ok" = 1 ]; then
+    echo "PASS [$MODE]: found \"$EXPECT\"${KEYS:+ and \"$KEYS_EXPECT\"} on serial; screenshot: $SHOT.png"
 else
     echo "FAIL [$MODE]: \"$EXPECT\" not seen within ${TIMEOUT}s"
     exit 1

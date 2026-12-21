@@ -1,37 +1,166 @@
 /* NovaOS — architecture-independent kernel entry. */
+#include <stdarg.h>
+#include <arch/x86_64/cpu.h>
+#include <arch/x86_64/gdt.h>
+#include <arch/x86_64/idt.h>
 #include <nova/boot.h>
 #include <nova/console.h>
+#include <nova/format.h>
 #include <nova/framebuffer.h>
+#include <nova/heap.h>
+#include <nova/irq.h>
+#include <nova/keyboard.h>
 #include <nova/kprintf.h>
 #include <nova/panic.h>
+#include <nova/pmm.h>
+#include <nova/selftest.h>
+#include <nova/string.h>
+#include <nova/timer.h>
 #include <nova/version.h>
-#include <arch/x86_64/cpu.h>
+#include <nova/vmm.h>
 
-static void show_boot_screen(void)
+#define TIMER_HZ 1000
+
+/* Prints "[ OK ] message" on screen and the message on serial. */
+static void status_ok(const char *fmt, ...) NOVA_PRINTF(1, 2);
+static void status_ok(const char *fmt, ...)
 {
-    uint32_t line = 16 * 2;   /* height of a scale-2 text line */
-    uint32_t block_h = line * 2 + 16 * 2 + 16 * 2;
-    uint32_t top = fb_height() > block_h * 2 ? fb_height() / 2 - block_h : 24;
-
-    console_set_y(top);
-
-    console_set_color(CONSOLE_ACCENT, CONSOLE_BG);
-    console_set_scale(4);
-    console_write_centered("NOVA OS");
+    char msg[160];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
 
     console_set_color(CONSOLE_DIM, CONSOLE_BG);
-    console_set_scale(2);
-    console_write_centered("Version " NOVA_VERSION_STRING);
-    console_write_centered("");
+    console_write("[ ");
+    console_set_color(CONSOLE_OK, CONSOLE_BG);
+    console_write("OK");
+    console_set_color(CONSOLE_DIM, CONSOLE_BG);
+    console_write(" ] ");
+    console_set_color(CONSOLE_FG, CONSOLE_BG);
+    console_write(msg);
+    console_write("\n");
+    klog("ok", "%s", msg);
+}
 
+static void show_header(void)
+{
+    console_set_color(CONSOLE_ACCENT, CONSOLE_BG);
+    console_set_scale(3);
+    console_write_centered("NOVA OS");
+    console_set_scale(1);
+    console_set_color(CONSOLE_DIM, CONSOLE_BG);
+    console_write_centered("Version " NOVA_VERSION_STRING);
+    console_write("\n");
+}
+
+static void show_welcome(void)
+{
+    console_write("\n");
+    console_set_scale(2);
     console_set_color(CONSOLE_OK, CONSOLE_BG);
     console_write_centered("Kernel initialized successfully.");
-
     console_set_color(CONSOLE_FG, CONSOLE_BG);
     console_write_centered("Welcome to NovaOS!");
-
     console_set_scale(1);
+    console_set_color(CONSOLE_DIM, CONSOLE_BG);
+    console_write_centered("Type 'help' and press Enter.");
+    console_write("\n");
+
+    klog("kernel", "NOVA OS");
+    klog("kernel", "Version " NOVA_VERSION_STRING);
+    klog("kernel", "Kernel initialized successfully.");
+    klog("kernel", "Welcome to NovaOS!");
 }
+
+/* ---------------------------------------------------------- mini shell */
+
+static void prompt(void)
+{
+    console_set_color(CONSOLE_ACCENT, CONSOLE_BG);
+    console_write("nova> ");
+    console_set_color(CONSOLE_FG, CONSOLE_BG);
+}
+
+static void run_command(const char *cmd)
+{
+    klog("shell", "command: '%s'", cmd);
+    if (cmd[0] == '\0') {
+        return;
+    } else if (!strcmp(cmd, "help")) {
+        kprintf("commands: help, mem, uptime, irq, clear\n");
+    } else if (!strcmp(cmd, "mem")) {
+        struct heap_stats hs;
+        heap_get_stats(&hs);
+        kprintf("physical: %zu / %zu pages free (%zu MiB free)\n",
+                pmm_free_count(), pmm_total_pages(),
+                (size_t)((pmm_free_count() * PAGE_SIZE) >> 20));
+        kprintf("heap: %zu KiB mapped, %zu B used, %zu B free in %zu blocks\n",
+                hs.mapped_bytes >> 10, hs.used_bytes, hs.free_bytes,
+                hs.block_count);
+    } else if (!strcmp(cmd, "uptime")) {
+        uint64_t ms = timer_uptime_ms();
+        kprintf("uptime: %lu.%03lu s (%lu ticks at %u Hz)\n", ms / 1000,
+                ms % 1000, timer_ticks(), timer_frequency());
+    } else if (!strcmp(cmd, "irq")) {
+        kprintf("IRQ0 timer: %lu, IRQ1 keyboard: %lu\n",
+                irq_count(IRQ_TIMER), irq_count(IRQ_KEYBOARD));
+    } else if (!strcmp(cmd, "clear")) {
+        console_clear();
+        show_header();
+    } else {
+        kprintf("unknown command: %s\n", cmd);
+    }
+}
+
+static void draw_uptime(void)
+{
+    char s[32];
+    uint64_t sec = timer_uptime_ms() / 1000;
+    snprintf(s, sizeof(s), "up %02lu:%02lu:%02lu", sec / 3600, (sec / 60) % 60,
+             sec % 60);
+    uint32_t x = fb_width() - 24 - (uint32_t)strlen(s) * console_glyph_width();
+    console_draw_at(x, 8, s, CONSOLE_DIM, CONSOLE_BG);
+}
+
+NOVA_NORETURN static void shell_loop(void)
+{
+    char line[128];
+    size_t len = 0;
+    uint64_t last_sec = (uint64_t)-1;
+
+    prompt();
+    for (;;) {
+        char c;
+        while (keyboard_getchar(&c)) {
+            klog("kbd", "key '%c' (%u)", c >= ' ' ? c : '?', (unsigned)c);
+            if (c == '\n') {
+                console_putc('\n');
+                line[len] = '\0';
+                run_command(line);
+                len = 0;
+                prompt();
+            } else if (c == '\b') {
+                if (len) {
+                    len--;
+                    console_putc('\b');
+                }
+            } else if (len + 1 < sizeof(line) && c >= ' ') {
+                line[len++] = c;
+                console_putc(c);
+            }
+        }
+
+        uint64_t sec = timer_uptime_ms() / 1000;
+        if (sec != last_sec) {
+            last_sec = sec;
+            draw_uptime();
+        }
+        cpu_sti_hlt();   /* sleep until the next interrupt */
+    }
+}
+
+/* ---------------------------------------------------------------- kmain */
 
 void kmain(const struct boot_info *info)
 {
@@ -39,33 +168,67 @@ void kmain(const struct boot_info *info)
     klog("boot", "bootloader: %s %s",
          info->bootloader_name ? info->bootloader_name : "unknown",
          info->bootloader_version ? info->bootloader_version : "");
-    klog("boot", "limine base revision: %lu", info->base_revision);
+    klog("boot", "limine base revision: %lu, HHDM offset %#lx, kernel at %#lx (phys %#lx)",
+         info->base_revision, info->hhdm_offset, info->kernel_virt_base,
+         info->kernel_phys_base);
+    for (size_t i = 0; i < info->mem_region_count; i++) {
+        const struct boot_mem_region *r = &info->mem_regions[i];
+        klog("mem", "%016lx-%016lx %s", r->base, r->base + r->length,
+             boot_mem_type_name(r->type));
+    }
 
     if (!info->has_framebuffer)
         panic("no framebuffer provided by the bootloader");
-
     const struct boot_framebuffer *fb = &info->framebuffer;
     klog("fb", "%lux%lu, %u bpp, pitch %lu, addr %p",
          fb->width, fb->height, fb->bpp, fb->pitch, fb->address);
-
     if (!fb_init(fb))
         panic("framebuffer initialisation failed");
     if (!console_init())
         panic("console initialisation failed");
-    klog("fb", "console ready");
 
-    show_boot_screen();
+    show_header();
+    status_ok("Framebuffer %lux%lu, %u bpp", fb->width, fb->height, fb->bpp);
 
-    /* Same text on the serial port, so automated tests can check it. */
-    klog("kernel", "NOVA OS");
-    klog("kernel", "Version " NOVA_VERSION_STRING);
-    klog("kernel", "Kernel initialized successfully.");
-    klog("kernel", "Welcome to NovaOS!");
+    gdt_init();
+    status_ok("GDT + TSS loaded (IST stacks for #DF, NMI, #MC)");
 
-#ifdef NOVA_PANIC_TEST
-    panic("panic test requested (built with PANIC_TEST=1)");
-#endif
+    idt_init();
+    status_ok("IDT: 256 interrupt vectors, CPU exception handlers");
 
-    klog("kernel", "nothing left to do, halting CPU");
-    cpu_halt_forever();
+    pmm_init(info);
+    if (!selftest_pmm())
+        panic("PMM self test failed (see serial log)");
+    status_ok("Physical memory: %zu MiB usable, %zu MiB free",
+              (size_t)((pmm_total_pages() * PAGE_SIZE) >> 20),
+              (size_t)((pmm_free_count() * PAGE_SIZE) >> 20));
+
+    vmm_init(info);
+    if (!selftest_vmm())
+        panic("VMM self test failed (see serial log)");
+    status_ok("Paging: own page tables, kernel W^X, NX, WC framebuffer");
+
+    heap_init();
+    if (!selftest_heap())
+        panic("heap self test failed (see serial log)");
+    status_ok("Kernel heap: kmalloc/kfree self test passed");
+
+    irq_init();
+    timer_init(TIMER_HZ);
+    cpu_sti();
+    uint64_t t0 = timer_ticks();
+    for (volatile uint64_t spin = 0; spin < 2000000000ull && timer_ticks() < t0 + 10; spin++)
+        cpu_hlt();
+    if (timer_ticks() < t0 + 10)
+        panic("timer interrupts are not arriving (IRQ0)");
+    status_ok("Interrupts on; PIT timer at %u Hz", timer_frequency());
+
+    if (keyboard_init())
+        status_ok("PS/2 keyboard");
+    else
+        kprintf("[FAIL] PS/2 keyboard not found\n");
+
+    show_welcome();
+    ktest_run();
+    shell_loop();
 }

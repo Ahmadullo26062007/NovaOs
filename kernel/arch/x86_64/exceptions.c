@@ -1,0 +1,86 @@
+/* NovaOS — CPU exception reporting.
+ *
+ * Phase 2 has no recoverable faults yet (no demand paging, no user mode),
+ * so every exception except #BP is fatal and produces a panic with a full
+ * register dump. #BP (int3) is logged and execution continues, which makes
+ * it a cheap way to verify the whole interrupt path.
+ */
+#include <stdint.h>
+#include <arch/x86_64/cpu.h>
+#include <arch/x86_64/idt.h>
+#include <nova/format.h>
+#include <nova/kprintf.h>
+#include <nova/panic.h>
+
+static const char *const names[32] = {
+    "Divide Error (#DE)",           "Debug (#DB)",
+    "Non-Maskable Interrupt (NMI)", "Breakpoint (#BP)",
+    "Overflow (#OF)",               "Bound Range Exceeded (#BR)",
+    "Invalid Opcode (#UD)",         "Device Not Available (#NM)",
+    "Double Fault (#DF)",           "Coprocessor Segment Overrun",
+    "Invalid TSS (#TS)",            "Segment Not Present (#NP)",
+    "Stack-Segment Fault (#SS)",    "General Protection (#GP)",
+    "Page Fault (#PF)",             "Reserved (15)",
+    "x87 Floating-Point (#MF)",     "Alignment Check (#AC)",
+    "Machine Check (#MC)",          "SIMD Floating-Point (#XM)",
+    "Virtualization (#VE)",         "Control Protection (#CP)",
+    "Reserved (22)",                "Reserved (23)",
+    "Reserved (24)",                "Reserved (25)",
+    "Reserved (26)",                "Reserved (27)",
+    "Hypervisor Injection (#HV)",   "VMM Communication (#VC)",
+    "Security (#SX)",               "Reserved (31)",
+};
+
+const char *exception_name(uint64_t vector)
+{
+    return vector < 32 ? names[vector] : "Interrupt";
+}
+
+/* Decodes the page-fault error code into a short human-readable form. */
+static void describe_page_fault(char *buf, size_t size, uint64_t err)
+{
+    snprintf(buf, size, "%s, %s access, %s mode%s%s",
+             (err & 1) ? "protection violation" : "page not present",
+             (err & 16) ? "instruction fetch" : (err & 2) ? "write" : "read",
+             (err & 4) ? "user" : "kernel",
+             (err & 8) ? ", reserved bit set" : "",
+             (err & 32) ? ", protection key" : "");
+}
+
+void exception_handle(struct interrupt_frame *f)
+{
+    if (f->vector == 3) {
+        klog("int", "breakpoint (#BP) at rip=%p — continuing", (void *)f->rip);
+        return;
+    }
+
+    char detail[1024];
+    int n = 0;
+
+    if (f->vector == 14) {
+        char pf[128];
+        describe_page_fault(pf, sizeof(pf), f->error_code);
+        n += snprintf(detail + n, sizeof(detail) - n,
+                      "CR2 (fault address) = %p\n%s\n\n",
+                      (void *)read_cr2(), pf);
+    }
+
+    n += snprintf(detail + n, sizeof(detail) - n,
+        "RIP=%016lx  CS=%04lx  RFLAGS=%016lx  ERR=%lx\n"
+        "RSP=%016lx  SS=%04lx  CR3=%016lx\n"
+        "RAX=%016lx  RBX=%016lx  RCX=%016lx\n"
+        "RDX=%016lx  RSI=%016lx  RDI=%016lx\n"
+        "RBP=%016lx  R8 =%016lx  R9 =%016lx\n"
+        "R10=%016lx  R11=%016lx  R12=%016lx\n"
+        "R13=%016lx  R14=%016lx  R15=%016lx",
+        f->rip, f->cs, f->rflags, f->error_code,
+        f->rsp, f->ss, read_cr3(),
+        f->rax, f->rbx, f->rcx,
+        f->rdx, f->rsi, f->rdi,
+        f->rbp, f->r8, f->r9,
+        f->r10, f->r11, f->r12,
+        f->r13, f->r14, f->r15);
+
+    panic("CPU exception %lu: %s\n\n%s", f->vector, exception_name(f->vector),
+          detail);
+}

@@ -113,6 +113,12 @@ void console_putc(char c)
     case '\r':
         cur_x = MARGIN_X;
         return;
+    case '\b':
+        if (cur_x >= MARGIN_X + glyph_w()) {
+            cur_x -= glyph_w();
+            fb_fill_rect(cur_x, cur_y, glyph_w(), glyph_h(), bg);
+        }
+        return;
     case '\t': {
         uint32_t tab = glyph_w() * 4;
         cur_x = MARGIN_X + ((cur_x - MARGIN_X) / tab + 1) * tab;
@@ -152,4 +158,23 @@ void console_write_centered(const char *s)
     for (uint32_t i = 0; i < len; i++)
         console_putc(s[i]);
     newline();
+}
+
+void console_draw_at(uint32_t x, uint32_t y, const char *s, uint32_t text_fg,
+                     uint32_t text_bg)
+{
+    if (!con_ok)
+        return;
+    uint32_t save_fg = fg, save_bg = bg;
+    fg = text_fg;
+    bg = text_bg;
+    for (; *s; s++, x += glyph_w())
+        draw_glyph(*s, x, y);
+    fg = save_fg;
+    bg = save_bg;
+}
+
+uint32_t console_glyph_width(void)
+{
+    return glyph_w();
 }

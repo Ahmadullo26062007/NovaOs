@@ -27,7 +27,7 @@ void panic_at(const char *file, int line, const char *fmt, ...)
         cpu_halt_forever();
     panic_in_progress = 1;
 
-    char msg[256];
+    char msg[1536];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);

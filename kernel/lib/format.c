@@ -78,10 +78,12 @@ int format_v(format_putc_fn out, void *ctx, const char *fmt, va_list ap)
         }
         fmt++;
 
-        bool left = false, zero = false;
+        bool left = false, zero = false, alt = false;
         for (;; fmt++) {
             if (*fmt == '-')
                 left = true;
+            else if (*fmt == '#')
+                alt = true;
             else if (*fmt == '0')
                 zero = true;
             else
@@ -159,7 +161,7 @@ int format_v(format_putc_fn out, void *ctx, const char *fmt, va_list ap)
                 v = va_arg(ap, unsigned int);
             unsigned base = *fmt == 'u' ? 10 : 16;
             emit_number(&st, v, false, base, *fmt == 'X', width, left, zero,
-                        NULL);
+                        (alt && base == 16) ? "0x" : NULL);
             break;
         }
         case 'p': {
