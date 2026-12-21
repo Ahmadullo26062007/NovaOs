@@ -113,7 +113,7 @@ USER_CFLAGS := $(TARGET_FLAGS) -std=gnu11 -O2 -g -pipe \
     -Wall -Wextra -Werror -Wno-unused-parameter \
     -ffreestanding -fno-builtin -nostdinc -isystem $(CC_INCLUDE) \
     -fno-stack-protector -fno-PIC -fno-pie -fno-lto \
-    -m64 -march=x86-64 -mno-80387 -mno-mmx -mno-sse -mno-sse2 \
+    -m64 -march=x86-64 \
     -I userspace/include -I kernel/include -MMD -MP
 USER_LIB_OBJS := $(USER_OBJ_DIR)/crt0.asm.o $(USER_OBJ_DIR)/libnova.c.o \
                  $(USER_OBJ_DIR)/format.c.o $(USER_OBJ_DIR)/string.c.o

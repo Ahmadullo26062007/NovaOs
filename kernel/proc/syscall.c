@@ -1,6 +1,7 @@
 /* NovaOS — system call setup and dispatch. */
 #include <stdint.h>
 #include <arch/x86_64/cpu.h>
+#include <arch/x86_64/fpu.h>
 #include <arch/x86_64/gdt.h>
 #include <nova/heap.h>
 #include <nova/kprintf.h>
@@ -39,8 +40,14 @@ void syscall_init(void)
 }
 
 /* Scheduler hook: next thread's kernel stack and address space. */
-void arch_thread_switch(struct thread *next)
+void arch_thread_switch(struct thread *prev, struct thread *next)
 {
+    /* The kernel never touches x87/SSE, so the registers still hold prev's
+     * user state here. */
+    if (prev->fpu && prev->state != T_DEAD)
+        fpu_save(prev->fpu);
+    if (next->fpu)
+        fpu_restore(next->fpu);
     if (next->kstack) {
         uint64_t top = (uint64_t)next->kstack + KSTACK_SIZE;
         tss_set_rsp0(top);

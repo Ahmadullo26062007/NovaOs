@@ -1,5 +1,6 @@
 /* NovaOS — scheduler (see nova/sched.h). */
 #include <arch/x86_64/cpu.h>
+#include <arch/x86_64/fpu.h>
 #include <nova/format.h>
 #include <nova/heap.h>
 #include <nova/kprintf.h>
@@ -25,8 +26,9 @@ static uint32_t next_tid;
 static bool running;
 static uint64_t switches;
 
-__attribute__((weak)) void arch_thread_switch(struct thread *next)
+__attribute__((weak)) void arch_thread_switch(struct thread *prev, struct thread *next)
 {
+    (void)prev;
     (void)next;
 }
 
@@ -81,6 +83,7 @@ static void free_zombie(void)
         if (z->proc)
             process_reap(z->proc);       /* address space, process slot */
         kfree(z->kstack);
+        kfree(z->fpu);
         if (z != &boot_thread)
             kfree(z);
     }
@@ -116,7 +119,7 @@ static void schedule(void)
     next->state = T_RUNNING;
     current = next;
     switches++;
-    arch_thread_switch(next);
+    arch_thread_switch(prev, next);
     context_switch(&prev->rsp, next->rsp);
     /* Back in `prev` (possibly much later). */
     free_zombie();
@@ -144,6 +147,7 @@ void sched_init(void)
     boot_thread.tid = next_tid++;
     snprintf(boot_thread.name, sizeof(boot_thread.name), "kmain");
     boot_thread.state = T_RUNNING;
+    boot_thread.fpu = fpu_alloc_state();
     boot_thread.all_next = NULL;
     all_threads = &boot_thread;
     current = &boot_thread;
@@ -193,6 +197,7 @@ struct thread *thread_create_for(const char *name, void (*fn)(void *), void *arg
     }
     snprintf(t->name, sizeof(t->name), "%s", name);
     t->kstack = stack;
+    t->fpu = fpu_alloc_state();
 
     /* Initial frame consumed by context_switch: r15 r14 r13 r12 rbx rbp ret */
     uint64_t *sp = (uint64_t *)((uint8_t *)stack + KSTACK_SIZE);

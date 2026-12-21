@@ -7,6 +7,7 @@
  * interrupt-driven idle loop (the scheduler arrives in Phase 5).
  */
 #include <arch/x86_64/cpu.h>
+#include <arch/x86_64/fpu.h>
 #include <arch/x86_64/gdt.h>
 #include <arch/x86_64/idt.h>
 #include <arch/x86_64/lapic.h>
@@ -58,6 +59,7 @@ NOVA_NORETURN static void ap_main(uint64_t arg)
 
     vmm_init_cpu();                       /* first: our tables + PAT */
     gdt_load_cpu(c->arch);
+    fpu_init_cpu(false);
     idt_load();
     lapic_init_ap();
     bool timer = lapic_timer_start_ap();

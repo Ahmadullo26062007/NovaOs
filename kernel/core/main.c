@@ -4,6 +4,7 @@
 #include <arch/x86_64/gdt.h>
 #include <arch/x86_64/idt.h>
 #include <arch/x86_64/pit.h>
+#include <arch/x86_64/fpu.h>
 #include <nova/acpi.h>
 #include <nova/ahci.h>
 #include <nova/blockdev.h>
@@ -242,6 +243,7 @@ void kmain(const struct boot_info *info)
     check_cpu_timers();
     status_ok("SMP: %u of %u CPU(s) online", up, smp_cpu_count());
 
+    fpu_init_cpu(true);
     sched_init();
     if (!selftest_sched())
         panic("scheduler self test failed (see serial log)");

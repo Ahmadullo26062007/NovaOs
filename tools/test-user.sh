@@ -6,7 +6,7 @@ ISO=${1:?iso}
 OUT=${2:-build/test-user}
 
 k() { local w out=""; for w in "$@"; do out+="$(echo "$w" | sed 's/./& /g')spc "; done; echo "${out% spc } ret"; }
-KEYS="$(k run hello) $(k run badptr) $(k run crash) $(k run peek) $(k run spin) $(k uptime) $(k run counter) $(k ps)"
+KEYS="$(k run fputest) $(k run fputest) $(k run hello) $(k run badptr) $(k run crash) $(k run peek) $(k run spin) $(k uptime) $(k run counter) $(k ps)"
 
 QEMU_EXTRA="-smp 4" KEYS="$KEYS" KEYS_EXPECT="counter[" SETTLE=4 \
     tools/qemu-test.sh uefi "$ISO" "$OUT" "desktop started"
@@ -25,6 +25,9 @@ check "spin["
 check "command: 'uptime'"
 check "counter[" 
 check "'counter' exited with code 5"
+n_ok=$(grep -c "fputest\[[0-9]*\]: OK" "$LOG" || true)
+if [ "$n_ok" = 2 ]; then echo "  ok: two concurrent fputest runs exact (FPU state saved)"; else echo "  MISSING: 2 x fputest OK (got $n_ok)"; fail=1; fi
+grep -qF "WRONG after" "$LOG" && { echo "  FAIL: FPU state corrupted"; fail=1; }
 grep -qF "isolation is BROKEN" "$LOG" && { echo "  FAIL: peek read kernel memory"; fail=1; }
 grep -qF "must never appear" "$LOG" && { echo "  FAIL: crash survived"; fail=1; }
 

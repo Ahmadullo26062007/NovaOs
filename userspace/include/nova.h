@@ -1,8 +1,8 @@
 /* NovaOS SDK — userspace API (Phase 5).
  *
  * Programs are static ELF64 executables linked at 0x400000 with
- * userspace/user.ld. Floating point / SSE is not available yet: the kernel
- * does not save FPU state, so build with -mno-sse -mno-mmx -mno-80387.
+ * userspace/user.ld. x87 and SSE/SSE2 floating point are available (the
+ * kernel saves them per thread); AVX is not enabled.
  */
 #ifndef NOVA_USER_H
 #define NOVA_USER_H

@@ -32,6 +32,7 @@ struct thread {
     uint64_t ticks;               /* timer ticks spent running */
     int exit_code;
     struct process *proc;         /* NULL for kernel threads */
+    void *fpu;                    /* FXSAVE area (NULL: no FPU support) */
     struct thread *next;          /* ready queue / sleep list */
     struct thread *all_next;      /* list of all threads */
 };
@@ -62,7 +63,7 @@ uint64_t sched_switch_count(void);
 
 /* Architecture hook: called with the next thread before switching to it
  * (address space, kernel stack for ring 3 entry). */
-void arch_thread_switch(struct thread *next);
+void arch_thread_switch(struct thread *prev, struct thread *next);
 /* Process hook: frees a dead process' resources (after the switch). */
 void process_reap(struct process *p);
 
