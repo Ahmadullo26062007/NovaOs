@@ -387,6 +387,8 @@ void kmain(const struct boot_info *info)
     if (!selftest_heap())
         panic("heap self test failed (see serial log)");
     status_ok("Kernel heap: kmalloc/kfree self test passed");
+    if (!selftest_gfx())
+        panic("graphics self test failed (see serial log)");
 
     irq_init();
     timer_init(TIMER_HZ);

@@ -12,7 +12,22 @@
 #define CONSOLE_OK        0x7ddc8cu
 #define CONSOLE_DIM       0x6b7590u
 
+/* Where the console draws. The default target is the framebuffer. */
+struct console_target {
+    uint32_t width, height;     /* pixels */
+    uint32_t margin;            /* text inset on every side */
+    void *ctx;
+    void (*fill)(void *ctx, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                 uint32_t rgb);
+    /* Moves rows [src_y, src_y + h) to dst_y. */
+    void (*move_rows)(void *ctx, uint32_t dst_y, uint32_t src_y, uint32_t h);
+    /* Optional: called for every changed rectangle. */
+    void (*damage)(void *ctx, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+};
+
 bool console_init(void);        /* requires fb_init() first */
+/* Redirects output (NULL = back to the framebuffer); resets the cursor. */
+void console_set_target(struct console_target *t);
 bool console_ready(void);
 void console_clear(void);
 void console_putc(char c);

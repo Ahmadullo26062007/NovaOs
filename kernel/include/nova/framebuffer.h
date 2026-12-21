@@ -17,5 +17,9 @@ void fb_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb);
 void fb_clear(uint32_t rgb);
 /* Moves the rows [src_y, src_y + h) to dst_y (used for scrolling). */
 void fb_move_rows(uint32_t dst_y, uint32_t src_y, uint32_t h);
+/* Copies the rectangle (x, y, w, h) of a full-screen 0x00RRGGBB buffer to
+ * the same position on screen, converting the pixel format if needed. */
+void fb_blit_xrgb(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                  const uint32_t *src, uint32_t src_stride);
 
 #endif

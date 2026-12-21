@@ -62,6 +62,7 @@ void panic_at(const char *file, int line, const char *fmt, ...)
     serial_write("System halted.\n");
 
     if (console_ready()) {
+        console_set_target(NULL);   /* draw straight to the framebuffer */
         console_set_color(PANIC_FG, PANIC_BG);
         console_clear();
         console_set_scale(2);

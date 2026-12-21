@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <arch/x86_64/cpu.h>
 #include <nova/blockdev.h>
+#include <nova/gfx.h>
 #include <nova/heap.h>
 #include <nova/kprintf.h>
 #include <nova/panic.h>
@@ -105,6 +106,40 @@ bool selftest_heap(void)
     CHECK(s1.free_block_count == 1);
     klog("test", "heap: alloc/free/coalesce/grow/realloc OK (%zu KiB mapped)",
          s1.mapped_bytes >> 10);
+    return true;
+}
+
+bool selftest_gfx(void)
+{
+    struct rect a = rect_make(0, 0, 10, 10), b = rect_make(5, 5, 10, 10);
+    struct rect i = rect_intersect(a, b), u = rect_union(a, b);
+    CHECK(i.x == 5 && i.y == 5 && i.w == 5 && i.h == 5);
+    CHECK(u.x == 0 && u.y == 0 && u.w == 15 && u.h == 15);
+    CHECK(rect_empty(rect_intersect(a, rect_make(20, 20, 5, 5))));
+
+    struct surface s;
+    CHECK(surface_alloc(&s, 16, 8));
+    gfx_fill(&s, rect_make(-5, -5, 100, 100), RGB(1, 2, 3));     /* clipped */
+    CHECK(s.px[0] == RGB(1, 2, 3) && s.px[16 * 8 - 1] == RGB(1, 2, 3));
+
+    s.clip = rect_make(4, 2, 4, 2);                              /* clip rect */
+    gfx_fill(&s, rect_make(0, 0, 16, 8), RGB(9, 9, 9));
+    CHECK(s.px[2 * 16 + 4] == RGB(9, 9, 9) && s.px[2 * 16 + 3] == RGB(1, 2, 3));
+    CHECK(s.px[4 * 16 + 4] == RGB(1, 2, 3));
+    surface_reset_clip(&s);
+
+    gfx_fill(&s, rect_make(0, 0, 16, 8), RGB(0, 0, 0));          /* blending */
+    gfx_fill_blend(&s, rect_make(0, 0, 1, 1), ARGB(128, 255, 255, 255));
+    uint32_t v = s.px[0] & 0xFF;
+    CHECK(v >= 127 && v <= 129);
+
+    struct surface sub = surface_sub(&s, rect_make(8, 4, 8, 4)); /* sub-surface */
+    gfx_fill(&sub, rect_make(0, 0, 1, 1), RGB(7, 7, 7));
+    CHECK(s.px[4 * 16 + 8] == RGB(7, 7, 7));
+
+    CHECK(gfx_text_width("abc", 2) == 48 && gfx_font_height(1) == 16);
+    surface_free(&s);
+    klog("test", "gfx: rect math, clipping, blending, sub-surfaces OK");
     return true;
 }
 

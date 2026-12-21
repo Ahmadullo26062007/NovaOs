@@ -91,3 +91,27 @@ void fb_move_rows(uint32_t dst_y, uint32_t src_y, uint32_t h)
             (uint8_t *)fb.address + (uint64_t)src_y * fb.pitch,
             (size_t)h * fb.pitch);
 }
+
+void fb_blit_xrgb(uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                  const uint32_t *src, uint32_t src_stride)
+{
+    if (!fb_ok || x >= fb.width || y >= fb.height)
+        return;
+    if (w > fb.width - x)
+        w = (uint32_t)fb.width - x;
+    if (h > fb.height - y)
+        h = (uint32_t)fb.height - y;
+
+    bool native = fb.red_size == 8 && fb.red_shift == 16 && fb.green_size == 8 &&
+                  fb.green_shift == 8 && fb.blue_size == 8 && fb.blue_shift == 0;
+    for (uint32_t row = 0; row < h; row++) {
+        const uint32_t *s = src + (uint64_t)(y + row) * src_stride + x;
+        volatile uint32_t *d = row_ptr(y + row) + x;
+        if (native) {
+            memcpy((void *)d, s, (size_t)w * 4);
+        } else {
+            for (uint32_t i = 0; i < w; i++)
+                d[i] = to_native(s[i]);
+        }
+    }
+}
