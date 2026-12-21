@@ -1,6 +1,7 @@
 /* NovaOS — self tests run on every boot (cheap) and opt-in fault tests. */
 #include <stdint.h>
 #include <arch/x86_64/cpu.h>
+#include <nova/blockdev.h>
 #include <nova/heap.h>
 #include <nova/kprintf.h>
 #include <nova/panic.h>
@@ -105,6 +106,75 @@ bool selftest_heap(void)
     klog("test", "heap: alloc/free/coalesce/grow/realloc OK (%zu KiB mapped)",
          s1.mapped_bytes >> 10);
     return true;
+}
+
+/* Disk test: runs only on the special image made by tools/test-disk.py
+ * (signature in sector 0), so it can never touch a real disk's data. */
+#define TD_SIGNATURE   "NOVAOS-TESTDISK"
+#define TD_READ_COUNT  300          /* > one 64 KiB bounce buffer */
+#define TD_WRITE_LBA   1000
+#define TD_WRITE_COUNT 3
+
+static uint8_t td_read_byte(uint64_t k, unsigned i)
+{
+    if (i < 8)
+        return (uint8_t)(k >> (8 * i));
+    return (uint8_t)(k + i);
+}
+
+static uint8_t td_write_byte(uint64_t k, unsigned i)
+{
+    return (uint8_t)((k * 7 + i) ^ 0xA5);
+}
+
+int selftest_disk(void)
+{
+    for (size_t d = 0; d < blockdev_count(); d++) {
+        struct block_device *dev = blockdev_get(d);
+        if (dev->sector_size != 512)
+            continue;
+        uint8_t *buf = kmalloc(TD_READ_COUNT * 512);
+        CHECK(buf);
+        if (blockdev_read(dev, 0, 1, buf) != 0 ||
+            memcmp(buf, TD_SIGNATURE, sizeof(TD_SIGNATURE)) != 0) {
+            kfree(buf);
+            continue;                       /* not the test disk */
+        }
+        klog("test", "%s: test disk found, running read/write test", dev->name);
+
+        /* Multi-command read (sectors 1..300) against the known pattern. */
+        CHECK(blockdev_read(dev, 1, TD_READ_COUNT, buf) == 0);
+        for (unsigned s = 0; s < TD_READ_COUNT; s++)
+            for (unsigned i = 0; i < 512; i++)
+                CHECK(buf[s * 512 + i] == td_read_byte(s + 1, i));
+
+        /* Read-only disk (safety policy): the write must be refused. */
+        if (!dev->writable) {
+            CHECK(blockdev_write(dev, TD_WRITE_LBA, TD_WRITE_COUNT, buf) == -2);
+            kfree(buf);
+            klog("test", "disk self-test: PASS (%s, read-only: write refused)", dev->name);
+            return 1;
+        }
+
+        /* Write, read back, compare. */
+        for (unsigned s = 0; s < TD_WRITE_COUNT; s++)
+            for (unsigned i = 0; i < 512; i++)
+                buf[s * 512 + i] = td_write_byte(TD_WRITE_LBA + s, i);
+        CHECK(blockdev_write(dev, TD_WRITE_LBA, TD_WRITE_COUNT, buf) == 0);
+        memset(buf, 0, TD_WRITE_COUNT * 512);
+        CHECK(blockdev_read(dev, TD_WRITE_LBA, TD_WRITE_COUNT, buf) == 0);
+        for (unsigned s = 0; s < TD_WRITE_COUNT; s++)
+            for (unsigned i = 0; i < 512; i++)
+                CHECK(buf[s * 512 + i] == td_write_byte(TD_WRITE_LBA + s, i));
+
+        /* Out-of-range access must be refused. */
+        CHECK(blockdev_read(dev, dev->sector_count, 1, buf) != 0);
+
+        kfree(buf);
+        klog("test", "disk self-test: PASS (%s)", dev->name);
+        return 1;
+    }
+    return 0;
 }
 
 /* ---------------------------------------------------------------- KTEST */

@@ -7,6 +7,9 @@
 bool selftest_pmm(void);
 bool selftest_vmm(void);
 bool selftest_heap(void);
+/* Read/write test on the image made by tools/test-disk.py, if attached.
+ * Returns 1 = passed, 0 = no test disk, false/0 on failure is logged. */
+int selftest_disk(void);
 
 /* Runs the fault test selected at build time with `make KTEST=<name>`.
  * Does nothing when no test was selected. */

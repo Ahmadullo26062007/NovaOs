@@ -4,7 +4,7 @@ NovaOS — noldan yozilayotgan, x86_64 uchun mustaqil operatsion tizim.
 Kernel C va Assembly'da yozilgan, Limine bootloader orqali yuklanadi.
 Bu Linux distributivi emas: hech qanday host kutubxonasi kernelga bog'lanmaydi.
 
-**Joriy holat:** Phase 3 — Hardware (ACPI, shutdown/reboot, I/O APIC, LAPIC timer, PCI tayyor)
+**Joriy holat:** Phase 3 — Hardware (ACPI, shutdown/reboot, I/O APIC, LAPIC timer, PCI, AHCI tayyor)
 
 ## Tez boshlash
 
@@ -20,7 +20,8 @@ make test-faults          # exception/himoya testlari (7 ta alohida kernel)
 
 ### NovaOS ichida va QEMU'dan chiqish
 
-Shell buyruqlari: `help`, `mem`, `uptime`, `irq`, `acpi`, `lspci`, `clear`,
+Shell buyruqlari: `help`, `mem`, `uptime`, `irq`, `acpi`, `lspci`, `lsblk`,
+`readsec <lba>`, `clear`,
 `exit` / `shutdown` / `poweroff` (ACPI orqali o'chirish — QEMU oynasi yopiladi),
 `reboot`.
 
@@ -54,7 +55,7 @@ NovaOS/
 │   ├── core/                  kmain, kprintf/klog, panic, power, self-testlar
 │   ├── memory/                pmm.c, vmm.c, heap.c
 │   ├── interrupts/            umumiy IRQ jadvali
-│   ├── drivers/               serial, timer (LAPIC/PIT), input (PS/2), pci
+│   ├── drivers/               serial, timer, input (PS/2), pci, storage (AHCI), block
 │   ├── graphics/              framebuffer, matn konsoli, Terminus shrifti
 │   ├── lib/                   memcpy/memset/..., printf formatlovchi
 │   ├── include/nova/          kernelning umumiy headerlari
@@ -74,13 +75,15 @@ Batafsil: [docs/building.md](docs/building.md), [docs/phase1-boot.md](docs/phase
 
 1. **Bootable Kernel** — Limine, serial log, framebuffer matn, panic ✅
 2. **Core Kernel** — GDT, IDT, interrupts, PMM, VMM, heap, timer, klaviatura ✅
-3. Hardware — ACPI ✅, I/O APIC ✅, LAPIC timer ✅, PCI ✅, AHCI/NVMe, USB, SMP (jarayonda)
+3. Hardware — ACPI ✅, I/O APIC ✅, LAPIC timer ✅, PCI ✅, AHCI ✅, NVMe, USB, SMP (jarayonda)
 4. Graphics — compositor, window manager, sichqoncha, desktop
 5. Userspace — syscalls, jarayonlar, scheduler, ELF loader
 6. Ilovalar va o'yinlar — SDK, audio, grafik API
 7. Windows moslik qatlami — PE loader, Win32 API
 
 ## Xavfsizlik
+
+Disk drayveri faqat QEMU disklariga yozadi (yoki `disk-write=yes` aniq berilsa).
 
 NovaOS hozircha **faqat QEMU'da** sinovdan o'tkaziladi. Build tizimi hech qachon
 diskka yozmaydi, bootloader o'rnatmaydi va root talab qilmaydi.

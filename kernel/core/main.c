@@ -5,6 +5,8 @@
 #include <arch/x86_64/idt.h>
 #include <arch/x86_64/pit.h>
 #include <nova/acpi.h>
+#include <nova/ahci.h>
+#include <nova/blockdev.h>
 #include <nova/boot.h>
 #include <nova/cmdline.h>
 #include <nova/console.h>
@@ -87,13 +89,64 @@ static void prompt(void)
     console_set_color(CONSOLE_FG, CONSOLE_BG);
 }
 
+/* Returns 0 if `s` starts with `prefix` (strncmp-like convention). */
+static int strncmp_prefix(const char *s, const char *prefix)
+{
+    while (*prefix)
+        if (*s++ != *prefix++)
+            return 1;
+    return 0;
+}
+
+static void cmd_readsec(const char *arg)
+{
+    uint64_t lba = 0;
+    if (!*arg) {
+        kprintf("usage: readsec <lba>\n");
+        return;
+    }
+    for (; *arg; arg++) {
+        if (*arg < '0' || *arg > '9') {
+            kprintf("readsec: '%s' is not a number\n", arg);
+            return;
+        }
+        lba = lba * 10 + (uint64_t)(*arg - '0');
+    }
+    struct block_device *b = blockdev_get(0);
+    if (!b) {
+        kprintf("no disk\n");
+        return;
+    }
+    uint8_t *buf = kmalloc(b->sector_size);
+    if (!buf)
+        return;
+    if (blockdev_read(b, lba, 1, buf) != 0) {
+        kprintf("%s: read of LBA %lu failed\n", b->name, lba);
+    } else {
+        kprintf("%s LBA %lu:\n", b->name, lba);
+        for (int row = 0; row < 4; row++) {
+            kprintf("%04x ", row * 16);
+            for (int i = 0; i < 16; i++)
+                kprintf(" %02x", buf[row * 16 + i]);
+            kprintf("  ");
+            for (int i = 0; i < 16; i++) {
+                char c = (char)buf[row * 16 + i];
+                kprintf("%c", (c >= 32 && c < 127) ? c : '.');
+            }
+            kprintf("\n");
+        }
+    }
+    kfree(buf);
+}
+
 static void run_command(const char *cmd)
 {
     klog("shell", "command: '%s'", cmd);
     if (cmd[0] == '\0') {
         return;
     } else if (!strcmp(cmd, "help")) {
-        kprintf("commands: help, mem, uptime, irq, acpi, lspci, clear,\n"
+        kprintf("commands: help, mem, uptime, irq, acpi, lspci, lsblk,\n"
+                "          readsec <lba> (first disk), clear,\n"
                 "          shutdown (or exit, poweroff), reboot\n");
     } else if (!strcmp(cmd, "mem")) {
         struct heap_stats hs;
@@ -136,6 +189,17 @@ static void run_command(const char *cmd)
                     d->vendor_id, d->device_id,
                     pci_class_name(d->class_code, d->subclass, d->prog_if));
         }
+    } else if (!strcmp(cmd, "lsblk")) {
+        if (!blockdev_count())
+            kprintf("no block devices\n");
+        for (size_t i = 0; i < blockdev_count(); i++) {
+            struct block_device *b = blockdev_get(i);
+            kprintf("%s  %lu MiB  %u B/sector  %s  %s\n", b->name,
+                    (b->sector_count * b->sector_size) >> 20, b->sector_size,
+                    b->writable ? "rw" : "ro", b->model);
+        }
+    } else if (!strncmp_prefix(cmd, "readsec ")) {
+        cmd_readsec(cmd + 8);
     } else if (!strcmp(cmd, "shutdown") || !strcmp(cmd, "exit") ||
                !strcmp(cmd, "poweroff")) {
         power_shutdown();
@@ -301,6 +365,10 @@ void kmain(const struct boot_info *info)
                   pci_uses_ecam() ? "ECAM" : "legacy I/O",
                   ahci ? ", AHCI controller present" : "");
     }
+
+    int disks = ahci_init();
+    status_ok("Storage: AHCI, %d SATA disk(s)", disks);
+    selftest_disk();
 
     if (keyboard_init())
         status_ok("PS/2 keyboard");

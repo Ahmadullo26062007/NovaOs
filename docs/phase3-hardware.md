@@ -8,7 +8,7 @@
 | 3.1 Shutdown / reboot (`exit`, `shutdown`, `reboot`) | ✅ |
 | 3.2 I/O APIC + LAPIC timer (PIC/PIT fallback bilan) | ✅ |
 | 3.3 PCI enumeration (ECAM / port I/O), BAR'lar, MSI | ✅ |
-| 3.4 Disk: AHCI (SATA), keyin NVMe | rejada |
+| 3.4 Disk: AHCI (SATA) o'qish/yozish, block device qatlami | ✅ (NVMe — keyinroq) |
 | 3.5 SMP: qolgan yadrolarni ishga tushirish | rejada |
 | 3.6 USB: xHCI + HID klaviatura/sichqoncha | rejada |
 
@@ -74,6 +74,48 @@ QEMU q35 natijasi: host bridge, VGA, e1000e, ISA bridge (ICH9), AHCI
 (`00:1f.2`), SMBus; `make test` qo'shimcha ravishda root port ortidagi xHCI'ni
 (`01:00.0`) va MCFG'siz i440fx mashinasini sinaydi.
 
+## Disk: AHCI (3.4) — `kernel/drivers/storage/ahci.c`
+
+- PCI class `01:06:01` qidiriladi, ABAR (BAR5) UC map qilinadi, MMIO va bus
+  master yoqiladi. BIOS/OS handoff (`CAP2.BOH` bo'lsa), so'ng HBA reset —
+  firmware boot vaqtida kontrollerni ishlatgan bo'lishi mumkin.
+- Har bir implement qilingan port: link (`SSTS.DET = 3`, `IPM = 1`) →
+  command list / FIS / command table / 64 KiB bounce buffer (DMA, kerak
+  bo'lsa < 4 GiB) → `FRE`, `ST` → signature. **Muhim:** `PxSIG` faqat FIS
+  receive yoqilgandan keyin keladigan birinchi D2H FIS bilan yangilanadi —
+  shuning uchun signature port sozlangandan keyin o'qiladi.
+- `IDENTIFY`: model, LBA48 sektorlar soni, logical sector size.
+  `READ/WRITE DMA EXT` (LBA48), yozishdan keyin `FLUSH CACHE EXT`.
+- Bitta slot, sinxron, polling; har bir buyruqqa 5 s timeout, `PxIS.TFES` va
+  `TFD.ERR` tekshiriladi. ATAPI (CD/DVD) aniqlanadi, lekin hozircha
+  ishlatilmaydi. Interrupt (MSI) va NCQ — keyinroq.
+
+### Yozish xavfsizligi
+
+Disk faqat **model nomi "QEMU" bilan boshlansa** yoki cmdline'da
+`disk-write=yes` bo'lsa yoziladigan bo'ladi. Aks holda block qatlami har
+qanday yozishni rad etadi (`-2`). Shu tufayli haqiqiy kompyuterda NovaOS
+tasodifan diskka yoza olmaydi.
+
+### Block qatlami — `kernel/drivers/block/blockdev.c`
+
+`struct block_device` (nom, model, sektor o'lchami/soni, `writable`, ops).
+`blockdev_read/write` chegaralarni va yozish siyosatini tekshiradi.
+DMA: `kernel/memory/dma.c` (`dma_alloc/dma_free`).
+Shell: `lsblk`, `readsec <lba>`.
+
+### Disk testi
+
+`tools/test-disk.py create` 16 MiB image yaratadi (sektor 0 da imzo
+`NOVAOS-TESTDISK`, qolganlarida ma'lum naqsh). Kernel imzoni ko'rsa
+`selftest_disk()` ishlaydi: 300 sektorni (bir nechta buyruq) o'qib
+tekshiradi, 1000–1002 sektorlarga yozadi va qayta o'qib solishtiradi,
+diapazondan tashqari o'qish rad etilishini tekshiradi. QEMU yopilgach host
+tomonda `test-disk.py verify` ma'lumot haqiqatan faylga yozilganini va
+qo'shni sektorlar o'zgarmaganini tekshiradi. Ikkinchi testda disk modeli
+`ACME-REAL-DISK` — yozish rad etilishi va image o'zgarmasligi
+(`test-disk.py untouched`) tekshiriladi.
+
 ## Kernel command line
 
 `limine.conf` da ikkinchi menyu yozuvi: **NovaOS (legacy PIC + PIT)** —
@@ -98,8 +140,9 @@ o'z flaglarini ishlatadi (`EXPECT_EXIT=1` rejimida QEMU o'zi yopilishi kerak).
 
 ## Testlar
 
-`make test` (7 ta yuklash): BIOS, UEFI + klaviatura, exit, reboot,
-PCI (bridge + xHCI), PCI legacy (i440fx), legacy PIC/PIT + klaviatura. `NO_KVM=1 tools/qemu-test.sh ...` — KVM'siz
+`make test` (9 ta yuklash): BIOS, UEFI + klaviatura, exit, reboot,
+PCI (bridge + xHCI), PCI legacy (i440fx), AHCI read/write (+ host
+tekshiruvi), read-only disk himoyasi, legacy PIC/PIT + klaviatura. `NO_KVM=1 tools/qemu-test.sh ...` — KVM'siz
 (TCG) sinash.
 
 3.1 dan beri `make test` qo'shimcha tekshiradi: `exit` (BIOS) va `reboot` (UEFI)

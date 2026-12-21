@@ -207,6 +207,16 @@ test: $(ISO)
 	    tools/qemu-test.sh uefi $(ISO) $(BUILD_DIR)/test-pci "01:00.0 1b36:000d"
 	QEMU_EXTRA="-M pc" \
 	    tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test-pci-legacy "using legacy 0xCF8/0xCFC"
+	@# AHCI: read/write test on a generated image, verified on the host; a disk
+	@# with a non-QEMU model must stay read-only and untouched.
+	python3 tools/test-disk.py create $(BUILD_DIR)/test-disk.img
+	QEMU_EXTRA="-drive id=td,file=$(BUILD_DIR)/test-disk.img,format=raw,if=none -device ide-hd,drive=td,bus=ide.4" \
+	    tools/qemu-test.sh uefi $(ISO) $(BUILD_DIR)/test-disk "disk self-test: PASS (sata0)"
+	python3 tools/test-disk.py verify $(BUILD_DIR)/test-disk.img
+	python3 tools/test-disk.py create $(BUILD_DIR)/test-disk-ro.img
+	QEMU_EXTRA="-drive id=td,file=$(BUILD_DIR)/test-disk-ro.img,format=raw,if=none -device ide-hd,drive=td,bus=ide.4,model=ACME-REAL-DISK" \
+	    tools/qemu-test.sh bios $(ISO) $(BUILD_DIR)/test-disk-ro "read-only: write refused"
+	python3 tools/test-disk.py untouched $(BUILD_DIR)/test-disk-ro.img
 	@# Fallback interrupt hardware (8259 PIC + PIT), forced by a test build.
 	@$(MAKE) -s KTEST=legacy iso >/dev/null
 	KEYS="$(TEST_KEYS)" KEYS_EXPECT="command: 'x'" \
