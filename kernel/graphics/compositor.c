@@ -5,6 +5,7 @@
  * taskbar/menu, cursor) with the surface clip set to that rectangle, and
  * flushes only those rectangles to the framebuffer.
  */
+#include <arch/x86_64/cpu.h>
 #include <nova/display.h>
 #include <nova/kprintf.h>
 #include <nova/version.h>
@@ -92,6 +93,10 @@ void compositor_init(struct surface *b)
     compositor_damage(rect_make(0, 0, back->w, back->h));
 }
 
+static void damage_locked(struct rect r);
+
+/* May be called from any thread (e.g. console output of a process), so the
+ * list is updated with interrupts off (scheduling is single-CPU). */
 void compositor_damage(struct rect r)
 {
     if (!back)
@@ -99,6 +104,13 @@ void compositor_damage(struct rect r)
     r = rect_intersect(r, rect_make(0, 0, back->w, back->h));
     if (rect_empty(r))
         return;
+    uint64_t f = irq_save();
+    damage_locked(r);
+    irq_restore(f);
+}
+
+static void damage_locked(struct rect r)
+{
     for (int i = 0; i < damage_count; i++) {
         if (rect_overlaps(damage[i], r)) {
             damage[i] = rect_union(damage[i], r);
@@ -133,10 +145,12 @@ void compositor_render(void)
         return;
     /* Copy the list: drawing must not see rectangles added meanwhile. */
     struct rect list[MAX_DAMAGE];
+    uint64_t f = irq_save();
     int n = damage_count;
     for (int i = 0; i < n; i++)
         list[i] = damage[i];
     damage_count = 0;
+    irq_restore(f);
 
     for (int i = 0; i < n; i++) {
         struct rect r = list[i];

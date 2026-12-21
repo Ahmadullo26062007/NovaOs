@@ -8,6 +8,7 @@ bool selftest_pmm(void);
 bool selftest_vmm(void);
 bool selftest_heap(void);
 bool selftest_gfx(void);
+bool selftest_sched(void);
 /* Read/write test on the image made by tools/test-disk.py, if attached.
  * Returns 1 = passed, 0 = no test disk, false/0 on failure is logged. */
 int selftest_disk(void);

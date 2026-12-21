@@ -15,6 +15,7 @@
 #include <nova/kprintf.h>
 #include <nova/mouse.h>
 #include <nova/power.h>
+#include <nova/sched.h>
 #include <nova/smp.h>
 #include <nova/string.h>
 #include <nova/timer.h>
@@ -557,6 +558,6 @@ void desktop_run(void)
         }
 
         compositor_render();
-        cpu_sti_hlt();
+        sched_sleep_ms(1);      /* ~1 kHz input polling; idle otherwise */
     }
 }

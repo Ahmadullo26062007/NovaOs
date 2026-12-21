@@ -4,6 +4,7 @@
 #include <arch/x86_64/idt.h>
 #include <nova/compiler.h>
 #include <nova/kprintf.h>
+#include <nova/sched.h>
 
 struct NOVA_PACKED idt_gate {
     uint16_t offset_low;
@@ -75,6 +76,8 @@ void interrupt_dispatch(struct interrupt_frame *frame)
     interrupt_handler_t h = handlers[frame->vector];
     if (h) {
         h(frame);
+        /* Handlers send their EOI themselves, so switching here is safe. */
+        sched_preempt_point();
         return;
     }
     if (frame->vector < 32) {

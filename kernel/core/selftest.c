@@ -4,6 +4,8 @@
 #include <nova/blockdev.h>
 #include <nova/gfx.h>
 #include <nova/heap.h>
+#include <nova/sched.h>
+#include <nova/timer.h>
 #include <nova/kprintf.h>
 #include <nova/panic.h>
 #include <nova/pmm.h>
@@ -140,6 +142,62 @@ bool selftest_gfx(void)
     CHECK(gfx_text_width("abc", 2) == 48 && gfx_font_height(1) == 16);
     surface_free(&s);
     klog("test", "gfx: rect math, clipping, blending, sub-surfaces OK");
+    return true;
+}
+
+/* Scheduler: one thread yields cooperatively, one spins without ever
+ * yielding — the spinner only makes progress if preemption works, and the
+ * yielder only runs while the spinner exists if the spinner is preempted. */
+static volatile uint64_t st_coop, st_spin;
+static volatile bool st_stop;
+
+static void st_coop_main(void *arg)
+{
+    (void)arg;
+    while (!st_stop) {
+        st_coop++;
+        sched_yield();
+    }
+}
+
+static void st_spin_main(void *arg)
+{
+    (void)arg;
+    while (!st_stop)
+        st_spin++;
+}
+
+static int st_exit_main(void *arg)
+{
+    (void)arg;
+    return 42;
+}
+
+bool selftest_sched(void)
+{
+    uint64_t sw0 = sched_switch_count();
+    struct thread *a = thread_create("test-coop", st_coop_main, NULL);
+    struct thread *b = thread_create("test-spin", st_spin_main, NULL);
+    CHECK(a && b);
+
+    sched_sleep_ms(100);                       /* let them compete */
+    uint64_t coop = st_coop, spin = st_spin;
+    st_stop = true;
+    sched_sleep_ms(30);                        /* let them exit */
+
+    CHECK(coop > 0);
+    CHECK(spin > 0);
+    CHECK(sched_switch_count() - sw0 >= 10);   /* time slices really rotate */
+
+    /* Threads must be gone (freed) after exiting. */
+    for (size_t i = 0; sched_thread_at(i); i++) {
+        struct thread *t = sched_thread_at(i);
+        CHECK(strcmp(t->name, "test-coop") && strcmp(t->name, "test-spin"));
+    }
+    CHECK(thread_create("test-exit", (void (*)(void *))st_exit_main, NULL));
+    sched_sleep_ms(5);
+    klog("test", "sched: preemption + yield + sleep + exit OK "
+         "(coop %lu, spin %lu, %lu switches)", coop, spin, sched_switch_count() - sw0);
     return true;
 }
 

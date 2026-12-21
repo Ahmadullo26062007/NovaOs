@@ -5,6 +5,7 @@
 #include <nova/cmdline.h>
 #include <nova/kprintf.h>
 #include <nova/panic.h>
+#include <nova/sched.h>
 #include <nova/timer.h>
 
 static volatile uint64_t ticks;
@@ -14,6 +15,7 @@ static const char *source = "none";
 void timer_tick(void)
 {
     ticks++;
+    sched_tick();
 }
 
 void timer_init(uint32_t hz)
@@ -42,6 +44,10 @@ uint64_t timer_uptime_ms(void)
 
 void timer_sleep_ms(uint64_t ms)
 {
+    if (sched_running()) {
+        sched_sleep_ms(ms);
+        return;
+    }
     kassert(cpu_interrupts_enabled());
     uint64_t until = timer_uptime_ms() + ms;
     while (timer_uptime_ms() < until)

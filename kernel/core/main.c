@@ -24,6 +24,7 @@
 #include <nova/selftest.h>
 #include <nova/wm.h>
 #include <nova/shell.h>
+#include <nova/sched.h>
 #include <nova/smp.h>
 #include <nova/string.h>
 #include <nova/timer.h>
@@ -107,8 +108,8 @@ NOVA_NORETURN static void text_mode_loop(void)
             last_sec = sec;
             draw_uptime();
         }
-        usb_poll();      /* xHCI runs in polling mode for now */
-        cpu_sti_hlt();   /* sleep until the next interrupt */
+        usb_poll();         /* xHCI runs in polling mode for now */
+        sched_sleep_ms(1);  /* give the CPU to other threads / idle */
     }
 }
 
@@ -236,6 +237,11 @@ void kmain(const struct boot_info *info)
     uint32_t up = smp_start_aps(info);
     check_cpu_timers();
     status_ok("SMP: %u of %u CPU(s) online", up, smp_cpu_count());
+
+    sched_init();
+    if (!selftest_sched())
+        panic("scheduler self test failed (see serial log)");
+    status_ok("Scheduler: preemptive round-robin, %d ms slice", SCHED_SLICE_MS);
 
     pci_init();
     {
