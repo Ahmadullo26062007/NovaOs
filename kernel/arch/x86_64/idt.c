@@ -78,6 +78,7 @@ void interrupt_dispatch(struct interrupt_frame *frame)
         h(frame);
         /* Handlers send their EOI themselves, so switching here is safe. */
         sched_preempt_point();
+        sched_check_kill(frame->cs);     /* safe point: returning to ring 3 */
         return;
     }
     if (frame->vector < 32) {

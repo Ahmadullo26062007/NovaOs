@@ -23,6 +23,7 @@
 #define PTE_PWT   (1ull << 3)
 #define PTE_PCD   (1ull << 4)
 #define PTE_PS    (1ull << 7)
+#define PTE_NONE  (1ull << 9)   /* software: PROT_NONE page, frame kept, P=0 */
 #define PTE_NX    (1ull << 63)
 #define PTE_ADDR  0x000ffffffffff000ull
 
@@ -315,6 +316,12 @@ bool vmm_space_map(struct address_space *as, uint64_t virt, uint64_t phys,
     if (virt >= VMM_USER_TOP)
         return false;
     uint64_t f = spin_lock_irqsave(&vmm_lock);
+    /* Never silently replace a page that holds a frame (it would leak). */
+    uint64_t *old = walk_in(as->pml4, ALIGN_DOWN(virt, PAGE_SIZE), 0, false, false);
+    if (old && (*old & (PTE_P | PTE_NONE))) {
+        spin_unlock_irqrestore(&vmm_lock, f);
+        return false;
+    }
     bool ok = map_4k_in(as->pml4, ALIGN_DOWN(virt, PAGE_SIZE), phys, flags | VMM_USER);
     if (ok)
         as->user_pages++;
@@ -386,7 +393,7 @@ void vmm_space_destroy(struct address_space *as)
                     continue;
                 uint64_t *pt = phys_to_virt(e2 & PTE_ADDR);
                 for (size_t i1 = 0; i1 < 512; i1++)
-                    if (pt[i1] & PTE_P)
+                    if (pt[i1] & (PTE_P | PTE_NONE))
                         pmm_free_page(pt[i1] & PTE_ADDR);
                 pmm_free_page(e2 & PTE_ADDR);
             }
@@ -403,22 +410,67 @@ size_t vmm_space_pages(const struct address_space *as)
     return as->user_pages;
 }
 
-/* Changes the permissions of mapped user pages (frames are kept). */
+/* User leaf PTE that holds a frame (present or PROT_NONE), or NULL. */
+static uint64_t *user_leaf(struct address_space *as, uint64_t virt)
+{
+    if (virt >= VMM_USER_TOP)
+        return NULL;
+    uint64_t *pte = walk_in(as->pml4, virt, 0, false, false);
+    return (pte && (*pte & (PTE_P | PTE_NONE))) ? pte : NULL;
+}
+
+/* Changes the permissions of mapped user pages (frames are kept).
+ * VMM_NONE makes them inaccessible (any access faults) without freeing. */
 bool vmm_space_protect(struct address_space *as, uint64_t virt, size_t len,
                        uint32_t flags)
 {
     if ((flags & VMM_WRITE) && (flags & VMM_EXEC))
         return false;                            /* W^X */
-    if (!vmm_space_check(as, virt, len, false))
+    if (len == 0 || virt >= VMM_USER_TOP || len > VMM_USER_TOP - virt)
         return false;
     uint64_t f = spin_lock_irqsave(&vmm_lock);
-    for (uint64_t p = ALIGN_DOWN(virt, PAGE_SIZE); p < virt + len; p += PAGE_SIZE) {
-        uint64_t *pte = walk_in(as->pml4, p, 0, false, false);
+    uint64_t start = ALIGN_DOWN(virt, PAGE_SIZE), end = virt + len;
+    for (uint64_t p = start; p < end; p += PAGE_SIZE)
+        if (!user_leaf(as, p)) {
+            spin_unlock_irqrestore(&vmm_lock, f);
+            return false;
+        }
+    for (uint64_t p = start; p < end; p += PAGE_SIZE) {
+        uint64_t *pte = user_leaf(as, p);
         uint64_t frame = *pte & PTE_ADDR;
-        *pte = frame | leaf_flags(flags | VMM_USER);
+        *pte = (flags & VMM_NONE) ? (frame | PTE_NONE)
+                                  : (frame | leaf_flags(flags | VMM_USER));
         if (read_cr3() == as->pml4_phys)
             invlpg(p);
     }
     spin_unlock_irqrestore(&vmm_lock, f);
     return true;
+}
+
+/* Unmaps and frees every page in the range that holds a frame. */
+size_t vmm_space_unmap(struct address_space *as, uint64_t virt, size_t len)
+{
+    if (len == 0 || virt >= VMM_USER_TOP || len > VMM_USER_TOP - virt)
+        return 0;
+    size_t freed = 0;
+    uint64_t f = spin_lock_irqsave(&vmm_lock);
+    for (uint64_t p = ALIGN_DOWN(virt, PAGE_SIZE); p < virt + len; p += PAGE_SIZE) {
+        uint64_t *pte = user_leaf(as, p);
+        if (!pte)
+            continue;
+        pmm_free_page(*pte & PTE_ADDR);
+        *pte = 0;
+        if (read_cr3() == as->pml4_phys)
+            invlpg(p);
+        freed++;
+        if (as->user_pages)
+            as->user_pages--;
+    }
+    spin_unlock_irqrestore(&vmm_lock, f);
+    return freed;
+}
+
+bool vmm_space_mapped(struct address_space *as, uint64_t virt)
+{
+    return user_leaf(as, virt) != NULL;
 }

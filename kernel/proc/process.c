@@ -32,9 +32,10 @@ struct elf64_phdr {
 
 #define USER_MIN_ADDR 0x10000ull       /* keep the low 64 KiB unmapped */
 
-extern void user_enter(uint64_t rip, uint64_t rsp);
+extern void user_enter(uint64_t rip, uint64_t rsp, uint64_t arg);
 
 static const struct boot_info *boot;
+static void destroy_process(struct process *p);
 static struct process *procs;
 static uint32_t next_pid = 1;
 
@@ -146,7 +147,7 @@ static void process_main(void *arg)
 {
     struct process *p = arg;
     vmm_space_activate(p->as);                 /* already done by the switch */
-    user_enter(p->entry, USER_STACK_TOP - 16);
+    user_enter(p->entry, USER_STACK_TOP - 16, 0);
 }
 
 int process_spawn(const char *name)
@@ -215,7 +216,6 @@ int process_spawn_arg(const char *name, const char *arg)
     }
     snprintf(p->name, sizeof(p->name), "%s", name);
     snprintf(p->arg, sizeof(p->arg), "%s", arg);
-    p->map_next = USER_MAP_BASE;
 
     uint64_t f = irq_save();
     p->pid = next_pid++;
@@ -223,9 +223,16 @@ int process_spawn_arg(const char *name, const char *arg)
     procs = p;
     irq_restore(f);
 
+    /* Hold interrupts so the thread cannot run before it is registered. */
+    f = irq_save();
     p->thread = thread_create_for(p->name, process_main, p, p);
+    if (p->thread) {
+        p->threads = p->thread;
+        p->nthreads = 1;
+    }
+    irq_restore(f);
     if (!p->thread) {
-        process_reap(p);
+        destroy_process(p);
         goto out;
     }
     klog("proc", "started '%s' pid %u (entry %#lx, %zu pages)", p->name, p->pid,
@@ -241,17 +248,42 @@ struct process *process_current(void)
     return sched_current()->proc;
 }
 
+/* Ends the whole process: every other thread is asked to exit (they leave
+ * at their next return to user mode), then the caller exits. */
 void process_exit(int code)
 {
     struct process *p = process_current();
-    if (p)
-        klog("proc", "pid %u '%s' exited with code %d", p->pid, p->name, code);
+    if (p) {
+        uint64_t f = irq_save();
+        bool first = !p->exiting;
+        p->exiting = true;
+        for (struct thread *t = p->threads; t; t = t->proc_next)
+            if (t != sched_current())
+                thread_kill(t, code);
+        irq_restore(f);
+        if (first)
+            klog("proc", "pid %u '%s' exited with code %d", p->pid, p->name, code);
+    }
     thread_exit(code);
 }
 
-/* Called by the scheduler once the process' thread is off the CPU. */
-void process_reap(struct process *p)
+void process_thread_exit(int code)
 {
+    struct process *p = process_current();
+    uint64_t f = irq_save();
+    uint32_t alive = 0;
+    for (struct thread *t = p->threads; t; t = t->proc_next)
+        if (t->state != T_DEAD && !t->kill_pending)
+            alive++;
+    irq_restore(f);
+    if (alive <= 1)
+        process_exit(code);                      /* last thread: whole process */
+    thread_exit(code);
+}
+
+static void destroy_process(struct process *p)
+{
+    klog("proc", "pid %u '%s' gone, resources freed", p->pid, p->name);
     uwin_process_exit(p);
     for (int i = 0; i < PROCESS_FDS; i++)
         vfs_close(p->fds[i]);                    /* no I/O: write-through */
@@ -266,12 +298,33 @@ void process_reap(struct process *p)
     kfree(p);
 }
 
+/* Scheduler hook: thread t (of t->proc) has been freed. Runs after the
+ * switch away from it, with interrupts disabled. */
+void process_reap(struct thread *t)
+{
+    struct process *p = t->proc;
+    struct thread **pp = &p->threads;
+    while (*pp && *pp != t)
+        pp = &(*pp)->proc_next;
+    if (*pp)
+        *pp = t->proc_next;
+    if (p->thread == t)
+        p->thread = p->threads;
+    if (--p->nthreads == 0)
+        destroy_process(p);
+}
+
 int process_kill(uint32_t pid)
 {
     for (struct process *p = procs; p; p = p->next) {
-        if (p->pid == pid) {
-            klog("proc", "killing pid %u '%s'", pid, p->name);
-            return thread_kill(p->thread, -9) ? 0 : -3;
+        if (p->pid == pid && !p->exiting) {
+            klog("proc", "killing pid %u '%s' (%u thread(s))", pid, p->name, p->nthreads);
+            uint64_t f = irq_save();
+            p->exiting = true;
+            for (struct thread *t = p->threads; t; t = t->proc_next)
+                thread_kill(t, -9);
+            irq_restore(f);
+            return 0;
         }
     }
     return -3;
@@ -285,22 +338,173 @@ struct process *process_at(size_t index)
     return p;
 }
 
-uint64_t process_map(struct process *p, uint64_t bytes)
+/* ------------------------------------------------------------ mmap */
+
+static bool region_free(struct process *p, uint64_t start, uint64_t end)
 {
-    if (bytes == 0 || bytes > USER_MAP_LIMIT)
-        return 0;
-    uint64_t size = ALIGN_UP(bytes, PAGE_SIZE);
-    if (p->map_next + size > USER_MAP_BASE + USER_MAP_LIMIT)
-        return 0;
-    uint64_t base = p->map_next;
-    for (uint64_t off = 0; off < size; off += PAGE_SIZE) {
-        uint64_t frame = pmm_alloc_page_zeroed();
-        if (!frame || !vmm_space_map(p->as, base + off, frame, VMM_WRITE)) {
-            if (frame)
-                pmm_free_page(frame);
-            return 0;   /* pages mapped so far are freed with the process */
+    for (uint32_t i = 0; i < p->nregions; i++)
+        if (start < p->regions[i].end && p->regions[i].start < end)
+            return false;
+    return true;
+}
+
+static bool region_add(struct process *p, uint64_t start, uint64_t end)
+{
+    if (p->nregions >= PROCESS_REGIONS)
+        return false;
+    uint32_t i = 0;
+    while (i < p->nregions && p->regions[i].start < start)
+        i++;
+    for (uint32_t j = p->nregions; j > i; j--)
+        p->regions[j] = p->regions[j - 1];
+    p->regions[i].start = start;
+    p->regions[i].end = end;
+    p->nregions++;
+    return true;
+}
+
+/* Removes [start, end) from the bookkeeping, splitting regions if needed. */
+static bool region_remove(struct process *p, uint64_t start, uint64_t end)
+{
+    for (uint32_t i = 0; i < p->nregions; i++) {
+        uint64_t s0 = p->regions[i].start, e0 = p->regions[i].end;
+        if (end <= s0 || start >= e0)
+            continue;
+        if (start > s0 && end < e0) {               /* hole in the middle */
+            if (p->nregions >= PROCESS_REGIONS)
+                return false;
+            p->regions[i].end = start;
+            region_add(p, end, e0);
+            return true;
+        }
+        if (start <= s0 && end >= e0) {             /* whole region */
+            for (uint32_t j = i; j + 1 < p->nregions; j++)
+                p->regions[j] = p->regions[j + 1];
+            p->nregions--;
+            i--;
+        } else if (start <= s0) {
+            p->regions[i].start = end;
+        } else {
+            p->regions[i].end = start;
         }
     }
-    p->map_next = base + size;
-    return base;
+    return true;
+}
+
+int64_t process_munmap(struct process *p, uint64_t addr, uint64_t len)
+{
+    if ((addr & (PAGE_SIZE - 1)) || len == 0 || addr >= VMM_USER_TOP ||
+        len > VMM_USER_TOP - addr)
+        return -22;
+    len = ALIGN_UP(len, PAGE_SIZE);
+    if (!region_remove(p, addr, addr + len))
+        return -12;
+    size_t pages = vmm_space_unmap(p->as, addr, len);
+    uint64_t bytes = (uint64_t)pages * PAGE_SIZE;
+    p->mapped_bytes = bytes > p->mapped_bytes ? 0 : p->mapped_bytes - bytes;
+    return 0;
+}
+
+int64_t process_mmap(struct process *p, uint64_t addr, uint64_t len, uint32_t prot,
+                     bool fixed)
+{
+    if (len == 0 || len > USER_MAP_LIMIT)
+        return -22;
+    if ((prot & VMM_WRITE) && (prot & VMM_EXEC))
+        return -22;                              /* W^X */
+    len = ALIGN_UP(len, PAGE_SIZE);
+    if (p->mapped_bytes + len > USER_MAP_LIMIT)
+        return -12;
+
+    uint64_t base;
+    if (fixed) {
+        if ((addr & (PAGE_SIZE - 1)) || addr < 0x10000 || addr >= VMM_USER_TOP ||
+            len > VMM_USER_TOP - addr)
+            return -22;
+        base = addr;
+        int64_t r = process_munmap(p, base, len);   /* replaces old mappings */
+        if (r)
+            return r;
+    } else {
+        /* First fit in the mmap window, starting after the hint if any. */
+        base = (addr >= USER_MAP_BASE && addr < USER_MAP_END) ? ALIGN_UP(addr, PAGE_SIZE)
+                                                             : USER_MAP_BASE;
+        for (uint32_t i = 0; i < p->nregions; i++)
+            if (base < p->regions[i].end && p->regions[i].start < base + len)
+                base = p->regions[i].end;
+        while (!region_free(p, base, base + len))
+            for (uint32_t i = 0; i < p->nregions; i++)
+                if (base < p->regions[i].end && p->regions[i].start < base + len)
+                    base = p->regions[i].end;
+        if (base + len > USER_MAP_END)
+            return -12;
+    }
+
+    for (uint64_t off = 0; off < len; off += PAGE_SIZE) {
+        uint64_t frame = pmm_alloc_page_zeroed();
+        if (!frame || !vmm_space_map(p->as, base + off,
+                                     frame, (prot & VMM_NONE) ? VMM_WRITE : prot)) {
+            if (frame)
+                pmm_free_page(frame);
+            vmm_space_unmap(p->as, base, off);
+            return -12;
+        }
+    }
+    if ((prot & VMM_NONE) && !vmm_space_protect(p->as, base, len, VMM_NONE)) {
+        vmm_space_unmap(p->as, base, len);
+        return -12;
+    }
+    if (base >= USER_MAP_BASE && base + len <= USER_MAP_END && !region_add(p, base, base + len)) {
+        vmm_space_unmap(p->as, base, len);
+        return -12;
+    }
+    p->mapped_bytes += len;
+    return (int64_t)base;
+}
+
+uint64_t process_map(struct process *p, uint64_t bytes)
+{
+    int64_t r = process_mmap(p, 0, bytes, VMM_WRITE, false);
+    return r < 0 ? 0 : (uint64_t)r;
+}
+
+/* ------------------------------------------------------------ threads */
+
+struct thread_start {
+    uint64_t entry, stack, arg;
+};
+
+static void user_thread_main(void *arg)
+{
+    struct thread_start st = *(struct thread_start *)arg;
+    kfree(arg);
+    user_enter(st.entry, st.stack, st.arg);
+}
+
+int64_t process_thread_create(struct process *p, uint64_t entry, uint64_t stack,
+                              uint64_t arg)
+{
+    if (entry >= VMM_USER_TOP || stack >= VMM_USER_TOP || stack < 0x10000)
+        return -22;
+    if (p->exiting || p->nthreads >= PROCESS_THREADS)
+        return -11;                              /* EAGAIN */
+    struct thread_start *st = kmalloc(sizeof(*st));
+    if (!st)
+        return -12;
+    st->entry = entry;
+    st->stack = stack;
+    st->arg = arg;
+    uint64_t f = irq_save();
+    struct thread *t = thread_create_for(p->name, user_thread_main, st, p);
+    if (t) {
+        t->proc_next = p->threads;
+        p->threads = t;
+        p->nthreads++;
+    }
+    irq_restore(f);
+    if (!t) {
+        kfree(st);
+        return -12;
+    }
+    return t->tid;
 }

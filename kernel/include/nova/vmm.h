@@ -28,6 +28,7 @@
 #define VMM_USER   (1u << 2)
 #define VMM_WC     (1u << 3)   /* write-combining (framebuffers) */
 #define VMM_UC     (1u << 4)   /* strong uncached (MMIO registers) */
+#define VMM_NONE   (1u << 5)   /* vmm_space_protect: no access (PROT_NONE) */
 
 void vmm_init(const struct boot_info *info);
 /* Switches an application processor to the kernel page tables + PAT. */
@@ -59,7 +60,11 @@ uint64_t vmm_space_translate(struct address_space *as, uint64_t virt);
 /* Loads the space into CR3 (NULL = kernel-only page tables). */
 void vmm_space_activate(struct address_space *as);
 size_t vmm_space_pages(const struct address_space *as);
-/* New permissions (VMM_WRITE / VMM_EXEC, never both) for mapped user pages. */
+/* Frees the frames of every mapped page in the range; returns the count. */
+size_t vmm_space_unmap(struct address_space *as, uint64_t virt, size_t len);
+/* True if the page holds a frame (accessible or PROT_NONE). */
+bool vmm_space_mapped(struct address_space *as, uint64_t virt);
+/* New permissions (VMM_WRITE / VMM_EXEC, never both; VMM_NONE = no access). */
 bool vmm_space_protect(struct address_space *as, uint64_t virt, size_t len,
                        uint32_t flags);
 

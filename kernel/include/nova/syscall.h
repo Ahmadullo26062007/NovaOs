@@ -30,12 +30,33 @@
 #define SYS_STAT        20  /* stat(path, struct vfs_stat *)               */
 #define SYS_MKDIR       21  /* mkdir(path)                                 */
 #define SYS_UNLINK      22  /* unlink(path)                                */
-#define SYS_COUNT    23
+#define SYS_MMAP        23  /* mmap(addr, len, prot, flags) -> addr        */
+#define SYS_MUNMAP      24  /* munmap(addr, len)                           */
+#define SYS_MPROTECT    25  /* mprotect(addr, len, prot)                   */
+#define SYS_THREAD_CREATE 26 /* thread_create(entry, stack, arg) -> tid    */
+#define SYS_THREAD_EXIT 27  /* thread_exit(code)                           */
+#define SYS_FUTEX       28  /* futex(addr, op, value, timeout_ms)          */
+#define SYS_SET_TLS     29  /* set_tls(base): FS base of this thread       */
+#define SYS_GETTID      30
+#define SYS_COUNT    31
+
+/* POSIX-style protection and mapping flags (mmap family) */
+#define MPROT_READ   1
+#define MPROT_WRITE  2
+#define MPROT_EXEC   4
+#define MAP_PRIVATE  0x02
+#define MAP_FIXED    0x10
+#define MAP_ANONYMOUS 0x20
+
+#define FUTEX_WAIT 0
+#define FUTEX_WAKE 1
 
 #define PROT_WRITE 1
 #define PROT_EXEC  2
 
 #define E_BADF   9
+#define E_AGAIN  11
+#define E_INTR   4
 #define E_NOMEM  12
 #define E_FAULT  14
 #define E_INVAL  22
@@ -51,6 +72,7 @@
 #define E_NAMETOOLONG 36
 #define E_NOSYS  38
 #define E_NOTEMPTY 39
+#define E_TIMEDOUT 110
 
 /* Window events (struct nova_event.type) */
 #define EV_KEY        1   /* data = character */

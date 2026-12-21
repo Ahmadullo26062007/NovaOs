@@ -4,7 +4,7 @@ NovaOS — noldan yozilayotgan, x86_64 uchun mustaqil operatsion tizim.
 Kernel C va Assembly'da yozilgan, Limine bootloader orqali yuklanadi.
 Bu Linux distributivi emas: hech qanday host kutubxonasi kernelga bog'lanmaydi.
 
-**Joriy holat:** v0.8 — Phase 8.1: VFS va FAT32 (o'qish/yozish, uzun nomlar), MBR/GPT, fayl syscall'lari. Oldingi bosqichlar: 1–7.
+**Joriy holat:** v0.8 — Phase 8.1–8.2: FAT32 fayl tizimi; `mmap`, thread'lar, futex, TLS. Oldingi bosqichlar: 1–7.
 
 ## Tez boshlash
 
@@ -25,7 +25,7 @@ tugmasi — start menyu. QEMU oynasida sichqonchani ishlatish uchun oyna ichiga
 bosing; sichqonchani qaytarib olish — **Ctrl+Alt+G**.
 
 Shell buyruqlari: `help`, `mem`, `uptime`, `irq`, `acpi`, `cpus`, `lspci`, `lsusb`,
-`mouse`, `lsblk`, `ls`, `cat`, `write`, `append`, `mkdir`, `rm`, `ps`, `apps`, `run <nom>` (masalan `run snake`, `run winhello.exe`), `kill <pid>`, `beep`,
+`mouse`, `lsblk`, `ls`, `cat`, `write`, `append`, `mkdir`, `rm`, `ps`, `apps`, `killall <nom>`, `run <nom>` (masalan `run snake`, `run winhello.exe`), `kill <pid>`, `beep`,
 `readsec <lba>`, `clear`, `crash`,
 `exit` / `shutdown` / `poweroff` (ACPI orqali o'chirish — QEMU oynasi yopiladi),
 `reboot`.

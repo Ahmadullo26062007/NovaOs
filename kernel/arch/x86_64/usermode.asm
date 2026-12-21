@@ -17,7 +17,8 @@ syscall_user_rsp:   resq 1
 
 section .text
 
-; void user_enter(uint64_t rip, uint64_t rsp)  — never returns
+; void user_enter(uint64_t rip, uint64_t rsp, uint64_t arg) — never returns.
+; `arg` arrives in rdi (first argument of the user entry function).
 global user_enter
 user_enter:
     cli
@@ -26,13 +27,13 @@ user_enter:
     push 0x202              ; RFLAGS: IF=1
     push USER_CS
     push rdi                ; user RIP
+    mov rdi, rdx            ; argument for the user code
     ; Do not leak kernel values to user mode.
     xor eax, eax
     xor ebx, ebx
     xor ecx, ecx
     xor edx, edx
     xor esi, esi
-    xor edi, edi
     xor ebp, ebp
     xor r8d, r8d
     xor r9d, r9d

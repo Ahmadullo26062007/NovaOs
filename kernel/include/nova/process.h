@@ -6,6 +6,7 @@
 #ifndef NOVA_PROCESS_H
 #define NOVA_PROCESS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <nova/boot.h>
@@ -15,8 +16,11 @@
 #define USER_STACK_PAGES 16            /* 64 KiB */
 #define PROCESS_MAX      64
 #define PROCESS_FDS      16
+#define PROCESS_REGIONS  128
+#define PROCESS_THREADS  64
 #define USER_MAP_BASE    ((uint64_t)0x0000100000000000)
-#define USER_MAP_LIMIT   ((uint64_t)64 << 20)   /* 64 MiB per process */
+#define USER_MAP_END     ((uint64_t)0x0000200000000000)   /* mmap window */
+#define USER_MAP_LIMIT   ((uint64_t)256 << 20)            /* 256 MiB per process */
 
 struct address_space;
 struct thread;
@@ -26,9 +30,15 @@ struct process {
     uint32_t pid;
     char name[32];
     struct address_space *as;
-    struct thread *thread;
+    struct thread *thread;        /* main thread */
+    struct thread *threads;       /* all threads (linked by proc_next) */
+    uint32_t nthreads;            /* threads not yet freed */
+    bool exiting;
     uint64_t entry;
-    uint64_t map_next;            /* next free address for SYS_MAP */
+    /* mmap window bookkeeping: sorted, non-overlapping [start, end) */
+    uint32_t nregions;
+    struct { uint64_t start, end; } regions[PROCESS_REGIONS];
+    uint64_t mapped_bytes;
     char arg[128];                /* argument string (SYS_GETARG) */
     struct file *fds[PROCESS_FDS];  /* 0..2 are the console */
     struct process *next;
@@ -52,6 +62,17 @@ NOVA_NORETURN void process_exit(int code);
 int process_kill(uint32_t pid);
 /* Maps `bytes` of zeroed RW memory; returns the address or 0. */
 uint64_t process_map(struct process *p, uint64_t bytes);
+
+/* mmap family (anonymous memory). prot: VMM_* flags or VMM_NONE.
+ * Returns the address or a negative errno. */
+int64_t process_mmap(struct process *p, uint64_t addr, uint64_t len, uint32_t prot,
+                     bool fixed);
+int64_t process_munmap(struct process *p, uint64_t addr, uint64_t len);
+/* New user thread starting at entry(arg) on `stack`; returns its tid. */
+int64_t process_thread_create(struct process *p, uint64_t entry, uint64_t stack,
+                              uint64_t arg);
+/* Ends only the calling thread (the process ends with its last thread). */
+NOVA_NORETURN void process_thread_exit(int code);
 struct process *process_current(void);
 
 /* Iteration for "ps". */

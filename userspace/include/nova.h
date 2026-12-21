@@ -35,13 +35,23 @@
 #define SYS_STAT        20
 #define SYS_MKDIR       21
 #define SYS_UNLINK      22
+#define SYS_MMAP        23
+#define SYS_MUNMAP      24
+#define SYS_MPROTECT    25
+#define SYS_THREAD_CREATE 26
+#define SYS_THREAD_EXIT 27
+#define SYS_FUTEX       28
+#define SYS_SET_TLS     29
+#define SYS_GETTID      30
 
 #define PROT_WRITE 1
 #define PROT_EXEC  2
 
 #define E_NOENT  2
 #define E_IO     5
+#define E_INTR   4
 #define E_BADF   9
+#define E_AGAIN  11
 #define E_NOMEM  12
 #define E_FAULT  14
 #define E_EXIST  17
@@ -54,6 +64,7 @@
 #define E_ROFS   30
 #define E_NOSYS  38
 #define E_NOTEMPTY 39
+#define E_TIMEDOUT 110
 
 static inline long nova_syscall(long nr, long a1, long a2, long a3)
 {
@@ -61,6 +72,20 @@ static inline long nova_syscall(long nr, long a1, long a2, long a3)
     __asm__ volatile("syscall"
                      : "=a"(ret)
                      : "a"(nr), "D"(a1), "S"(a2), "d"(a3)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
+static inline long nova_syscall6(long nr, long a1, long a2, long a3, long a4,
+                                 long a5, long a6)
+{
+    long ret;
+    register long r10 __asm__("r10") = a4;
+    register long r8 __asm__("r8") = a5;
+    register long r9 __asm__("r9") = a6;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(nr), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9)
                      : "rcx", "r11", "memory");
     return ret;
 }
@@ -121,6 +146,62 @@ long nova_file_read(const char *name, void *buf, size_t size);
 long nova_getarg(char *buf, size_t size);
 /* Page permissions: 0 = read-only, PROT_WRITE, PROT_EXEC (never both). */
 long nova_protect(void *addr, size_t len, int prot);
+
+/* ---- virtual memory (anonymous mappings) ---- */
+#define PROT_NONE  0
+#define PROT_READ  1
+/* PROT_WRITE / PROT_EXEC values below are shared with nova_protect(). */
+#define MAP_PRIVATE   0x02
+#define MAP_FIXED     0x10
+#define MAP_ANONYMOUS 0x20
+#define MAP_FAILED ((void *)-1)
+#define PAGE_SIZE 4096
+
+/* prot uses PROT_READ (1) | MPROT_WRITE (2) | MPROT_EXEC (4); PROT_NONE = 0.
+ * W and X together are refused (W^X). */
+#define MPROT_WRITE 2
+#define MPROT_EXEC  4
+void *mmap(void *addr, size_t len, int prot, int flags);
+int munmap(void *addr, size_t len);
+int mprotect(void *addr, size_t len, int prot);
+
+/* ---- threads, futex, TLS ---- */
+#define FUTEX_WAIT 0
+#define FUTEX_WAKE 1
+/* WAIT: sleep while *addr == val (timeout_ms 0 = forever) -> 0, -E_AGAIN,
+ * -E_TIMEDOUT. WAKE: wake up to val waiters -> count. */
+long futex(volatile uint32_t *addr, int op, uint32_t val, uint64_t timeout_ms);
+int gettid(void);
+__attribute__((noreturn)) void thread_exit(int code);
+
+typedef struct nova_thread {
+    volatile uint32_t done;
+    int result;
+    int tid;
+    int (*fn)(void *);
+    void *arg;
+    void *stack;              /* mapping incl. the guard page */
+    size_t stack_size;
+} nova_thread;
+
+/* 64 KiB stack with a PROT_NONE guard page below it. 0 or -errno. */
+int nova_thread_create(nova_thread *t, int (*fn)(void *), void *arg);
+/* Waits for the thread to finish; returns fn's result. */
+int nova_thread_join(nova_thread *t);
+
+typedef struct { volatile uint32_t state; } nova_mutex;   /* zero = unlocked */
+void nova_mutex_lock(nova_mutex *m);
+void nova_mutex_unlock(nova_mutex *m);
+
+/* Thread-local storage: FS base. By convention the first word of a TLS
+ * block points to itself, so nova_tls() can read it from %fs:0. */
+int nova_set_tls(void *block);
+static inline void *nova_tls(void)
+{
+    void *p;
+    __asm__ volatile("mov %%fs:0, %0" : "=r"(p));
+    return p;
+}
 
 /* ---- memory ---- */
 void *nova_map(size_t bytes);        /* zeroed pages from the kernel */

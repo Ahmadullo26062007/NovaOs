@@ -268,6 +268,20 @@ int selftest_processes(void)
     sched_sleep_ms(30);
     CHECK(process_kill((uint32_t)pid) == 0);
     CHECK(wait_no_processes(500));
+
+    /* Multi-threaded process with threads blocked in futex waits. */
+    bool have_hang = false;
+    for (size_t i = 0; i < program_count(); i++)
+        if (!strcmp(program_name(i), "threadhang"))
+            have_hang = true;
+    if (have_hang) {
+        pid = process_spawn("threadhang");
+        CHECK(pid > 0);
+        sched_sleep_ms(60);
+        CHECK(process_at(0) && process_at(0)->nthreads == 4);
+        CHECK(process_kill((uint32_t)pid) == 0);
+        CHECK(wait_no_processes(500));
+    }
     CHECK(process_spawn("nosuchprogram") == -2);
 
     heap_get_stats(&h1);

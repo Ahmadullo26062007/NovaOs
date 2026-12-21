@@ -18,6 +18,7 @@ static struct thread *current;
 static struct thread *idle;
 static struct thread *ready_head, *ready_tail;
 static struct thread *sleepers;
+static struct thread *blocked;          /* futex waiters */
 static struct thread *all_threads;
 static struct thread *zombies;         /* dead threads, freed after a switch */
 static volatile bool need_resched;
@@ -68,9 +69,9 @@ static void all_remove(struct thread *t)
 
 /* ------------------------------------------------------------ switching */
 
-__attribute__((weak)) void process_reap(struct process *p)
+__attribute__((weak)) void process_reap(struct thread *t)
 {
-    (void)p;
+    (void)t;
 }
 
 /* Runs on a different stack than any of the zombies. */
@@ -81,7 +82,7 @@ static void free_zombie(void)
         zombies = z->next;
         all_remove(z);
         if (z->proc)
-            process_reap(z->proc);       /* address space, process slot */
+            process_reap(z);             /* address space with the last thread */
         kfree(z->kstack);
         kfree(z->fpu);
         if (z != &boot_thread)
@@ -270,6 +271,18 @@ void sched_tick(void)
         }
     }
 
+    pp = &blocked;
+    while (*pp) {
+        struct thread *t = *pp;
+        if (t->wake_ms && t->wake_ms <= now) {
+            *pp = t->next;
+            t->wait_result = -110;
+            ready_push(t);
+        } else {
+            pp = &t->next;
+        }
+    }
+
     if (current == idle && ready_head)
         need_resched = true;
     else if (slice_left && --slice_left == 0)
@@ -290,40 +303,67 @@ struct thread *sched_thread_at(size_t index)
     return t;
 }
 
-/* Removes a thread that is not running from wherever it waits and frees it
- * at the next switch. Single-CPU scheduling: the target cannot be running
- * unless it is the caller. */
 bool thread_kill(struct thread *t, int code)
 {
-    if (t == current) {
-        thread_exit(code);
-    }
+    if (!t->proc)
+        return false;
     uint64_t f = irq_save();
-    bool found = false;
-    struct thread **pp;
-    if (t->state == T_READY) {
-        for (pp = &ready_head; *pp; pp = &(*pp)->next)
-            if (*pp == t) {
-                *pp = t->next;
-                found = true;
-                break;
-            }
-        ready_tail = NULL;
-        for (struct thread *r = ready_head; r; r = r->next)
-            ready_tail = r;
-    } else if (t->state == T_SLEEPING) {
-        for (pp = &sleepers; *pp; pp = &(*pp)->next)
-            if (*pp == t) {
-                *pp = t->next;
-                found = true;
-                break;
-            }
+    if (t->state == T_DEAD || t->kill_pending) {
+        irq_restore(f);
+        return t->state != T_DEAD;
     }
-    if (found) {
-        t->exit_code = code;
-        t->state = T_DEAD;
-        add_zombie(t);
+    t->kill_pending = true;
+    t->exit_code = code;
+    /* Interrupt a sleep / futex wait so it notices soon. */
+    if (t->state == T_SLEEPING || t->state == T_BLOCKED) {
+        struct thread **pp = t->state == T_SLEEPING ? &sleepers : &blocked;
+        for (; *pp; pp = &(*pp)->next)
+            if (*pp == t) {
+                *pp = t->next;
+                t->wait_result = -4;             /* EINTR */
+                ready_push(t);
+                break;
+            }
     }
     irq_restore(f);
-    return found;
+    return true;
+}
+
+void sched_check_kill(uint64_t cs)
+{
+    if ((cs & 3) == 3 && running && current->kill_pending)
+        thread_exit(current->exit_code);
+}
+
+int sched_block_locked(uint64_t key1, uint64_t key2, uint64_t timeout_ms)
+{
+    current->wait_key1 = key1;
+    current->wait_key2 = key2;
+    current->wait_result = 0;
+    current->wake_ms = timeout_ms ? timer_uptime_ms() + timeout_ms : 0;
+    current->state = T_BLOCKED;
+    current->next = blocked;
+    blocked = current;
+    schedule();
+    return current->wait_result;
+}
+
+int sched_wake(uint64_t key1, uint64_t key2, int max)
+{
+    uint64_t f = irq_save();
+    int n = 0;
+    struct thread **pp = &blocked;
+    while (*pp && n < max) {
+        struct thread *t = *pp;
+        if (t->wait_key1 == key1 && t->wait_key2 == key2) {
+            *pp = t->next;
+            t->wait_result = 0;
+            ready_push(t);
+            n++;
+        } else {
+            pp = &t->next;
+        }
+    }
+    irq_restore(f);
+    return n;
 }

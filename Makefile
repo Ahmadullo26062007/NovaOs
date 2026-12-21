@@ -120,6 +120,7 @@ USER_CFLAGS := $(TARGET_FLAGS) -std=gnu11 -O2 -g -pipe \
     -I userspace/include -I kernel/include -MMD -MP
 USER_LIB_OBJS := $(USER_OBJ_DIR)/crt0.asm.o $(USER_OBJ_DIR)/libnova.c.o \
                  $(USER_OBJ_DIR)/gfx.c.o $(USER_OBJ_DIR)/audio.c.o \
+                 $(USER_OBJ_DIR)/thread.c.o \
                  $(USER_OBJ_DIR)/format.c.o \
                  $(USER_OBJ_DIR)/string.c.o $(USER_OBJ_DIR)/font_terminus16.c.o
 USER_APPS := $(sort $(basename $(notdir $(wildcard userspace/apps/*.c))))
@@ -337,6 +338,7 @@ test: $(ISO)
 	tools/test-audio.sh $(ISO) $(BUILD_DIR)/test-audio
 	tools/test-win32.sh $(ISO) $(BUILD_DIR)/test-win32
 	tools/test-fs.sh $(ISO) $(BUILD_DIR)/test-fs
+	tools/test-threads.sh $(ISO) $(BUILD_DIR)/test-threads
 	@# Desktop: drag, close, start menu, taskbar focus/minimise, typing; a
 	@# panic on top of the desktop; and text mode (gui=off).
 	tools/test-desktop.sh $(ISO) $(BUILD_DIR)/test-gui

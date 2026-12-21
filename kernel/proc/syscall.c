@@ -18,6 +18,7 @@
 #define MSR_STAR   0xC0000081u
 #define MSR_LSTAR  0xC0000082u
 #define MSR_FMASK  0xC0000084u
+#define MSR_FS_BASE 0xC0000100u
 #define EFER_SCE   (1ull << 0)
 
 /* Matches the push order in usermode.asm (lowest address first). */
@@ -58,6 +59,8 @@ void arch_thread_switch(struct thread *prev, struct thread *next)
         syscall_kernel_rsp = top;
     }
     vmm_space_activate(next->proc ? next->proc->as : NULL);
+    if (next->proc || prev->fs_base)
+        wrmsr(MSR_FS_BASE, next->fs_base);      /* user TLS (kernel ignores FS) */
 }
 
 /* Copies a NUL-terminated user string (validated byte by byte). */
@@ -181,6 +184,38 @@ static int64_t sys_rw(struct process *p, uint64_t fd, uint64_t buf, uint64_t len
     }
     kfree(tmp);
     return done;
+}
+
+static uint32_t posix_prot(uint64_t prot, bool *ok)
+{
+    *ok = (prot & ~7ull) == 0 && !((prot & MPROT_WRITE) && (prot & MPROT_EXEC));
+    if (!(prot & (MPROT_READ | MPROT_WRITE | MPROT_EXEC)))
+        return VMM_NONE;
+    return ((prot & MPROT_WRITE) ? VMM_WRITE : 0) | ((prot & MPROT_EXEC) ? VMM_EXEC : 0);
+}
+
+static int64_t sys_futex(struct process *p, uint64_t addr, uint64_t op, uint64_t val,
+                         uint64_t timeout_ms)
+{
+    if ((addr & 3) || !vmm_space_check(p->as, addr, 4, false))
+        return -E_FAULT;
+    if (op == FUTEX_WAKE)
+        return sched_wake((uint64_t)p, addr, val > 0x7FFFFFFF ? 0x7FFFFFFF : (int)val);
+    if (op != FUTEX_WAIT)
+        return -E_INVAL;
+    /* Check and block atomically (single-CPU scheduling, interrupts off). */
+    uint64_t f = irq_save();
+    if (*(volatile uint32_t *)addr != (uint32_t)val) {
+        irq_restore(f);
+        return -E_AGAIN;
+    }
+    if (sched_current()->kill_pending) {
+        irq_restore(f);
+        return -E_INTR;
+    }
+    int r = sched_block_locked((uint64_t)p, addr, timeout_ms);
+    irq_restore(f);
+    return r;
 }
 
 static int64_t sys_write(struct process *p, uint64_t fd, uint64_t buf, uint64_t len)
@@ -368,6 +403,46 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
             r = f->rax == SYS_MKDIR ? vfs_mkdir(path) : vfs_unlink(path);
         break;
     }
+    case SYS_MMAP: {
+        bool ok;
+        uint32_t prot = posix_prot(f->rdx, &ok);
+        if (!ok || !(f->r10 & MAP_ANONYMOUS)) {
+            r = -E_INVAL;                        /* file mappings: later */
+            break;
+        }
+        r = process_mmap(p, f->rdi, f->rsi, prot, f->r10 & MAP_FIXED);
+        break;
+    }
+    case SYS_MUNMAP:
+        r = process_munmap(p, f->rdi, f->rsi);
+        break;
+    case SYS_MPROTECT: {
+        bool ok;
+        uint32_t prot = posix_prot(f->rdx, &ok);
+        r = ok && !(f->rdi & 0xFFF) && vmm_space_protect(p->as, f->rdi, f->rsi, prot)
+            ? 0 : -E_INVAL;
+        break;
+    }
+    case SYS_THREAD_CREATE:
+        r = process_thread_create(p, f->rdi, f->rsi, f->rdx);
+        break;
+    case SYS_THREAD_EXIT:
+        process_thread_exit((int)f->rdi);
+    case SYS_FUTEX:
+        r = sys_futex(p, f->rdi, f->rsi, f->rdx, f->r10);
+        break;
+    case SYS_SET_TLS:
+        if (f->rdi >= VMM_USER_TOP) {
+            r = -E_INVAL;
+            break;
+        }
+        sched_current()->fs_base = f->rdi;
+        wrmsr(MSR_FS_BASE, f->rdi);
+        r = 0;
+        break;
+    case SYS_GETTID:
+        r = sched_current()->tid;
+        break;
     case SYS_WIN_DESTROY:
         r = uwin_destroy(p, (uint32_t)f->rdi);
         break;
@@ -375,5 +450,8 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
         r = -E_NOSYS;
         break;
     }
+    /* Safe point: no kernel locks are held on the way back to user mode. */
+    if (sched_current()->kill_pending)
+        thread_exit(sched_current()->exit_code);
     return (uint64_t)r;
 }

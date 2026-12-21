@@ -3,7 +3,7 @@
 | Qadam | Holat |
 |---|---|
 | 8.1 VFS + FAT32 (o'qish/yozish, LFN), MBR/GPT, fayl syscall'lari | ✅ |
-| 8.2 `mmap/munmap/mprotect`, thread'lar + `futex`, user TLS | rejada |
+| 8.2 `mmap/munmap/mprotect`, thread'lar + `futex`, user TLS, xavfsiz kill | ✅ |
 | 8.3 Ko'p yadroli scheduling, SMAP/SMEP | rejada |
 | 8.4 libc porti (mlibc) | rejada |
 | 8.5 PE DLL loader + o'z `ntdll` → Wine PE DLL'lari | rejada |
@@ -77,3 +77,60 @@ Topilgan xatolar: partition device'ning o'z `write` funksiyasi yo'qligi
 sababli yozish rad etilardi (tekshiruv disk darajasiga ko'chirildi);
 GPT test diskidagi himoya MBR'i tufayli SeaBIOS CD o'rniga diskdan
 yuklanishga urinardi (`-boot d`).
+
+## 8.2 Xotira, thread'lar, futex, TLS
+
+### System call'lar
+
+| # | Nomi | Tavsif |
+|---|---|---|
+| 23 | `mmap(addr, len, prot, flags)` | anonim xotira (`MAP_ANONYMOUS` shart), `MAP_FIXED` eski sahifalarni almashtiradi; nol bilan to'ldirilgan; jarayonga 256 MiB |
+| 24 | `munmap(addr, len)` | sahifalarni bo'shatadi (o'rtadan "teshik" ochish ham mumkin) |
+| 25 | `mprotect(addr, len, prot)` | `PROT_READ/WRITE/EXEC`, `PROT_NONE`; W+X rad etiladi |
+| 26 | `thread_create(entry, stack, arg)` | yangi thread `entry(arg)` (rdi) bilan |
+| 27 | `thread_exit(code)` | faqat shu thread; oxirgisi bo'lsa — butun jarayon |
+| 28 | `futex(addr, op, val, timeout_ms)` | `WAIT` (atomik tekshiruv, `EAGAIN`, `ETIMEDOUT`), `WAKE` |
+| 29 | `set_tls(base)` | thread'ning FS base'i (almashishda tiklanadi) |
+| 30 | `gettid()` | |
+
+`exit` (0) endi butun jarayonni tugatadi; har qanday thread'dagi xato ham.
+
+### Dizayn
+
+- **mmap oynasi** `0x100000000000–0x200000000000`: tartiblangan hududlar
+  ro'yxati, first-fit; `MAP_FIXED` oynadan tashqarida ham ishlaydi (Wine
+  va PE image'lar uchun kerak). `SYS_MAP` endi `mmap` ustida.
+- **`PROT_NONE`**: PTE "present" emas, lekin dasturiy bit (`PTE_NONE`)
+  frame'ni saqlaydi — ruxsatni qaytarish va bo'shatish mumkin. Thread
+  steklarining guard sahifasi shunday.
+- **Futex**: kalit = (jarayon, manzil); tekshiruv va bloklanish
+  interruptlar o'chiq holda (yagona CPU scheduling) — "yo'qolgan uyg'otish"
+  bo'lmaydi. `BLOCKED` holat, timeout'lar `sched_tick` da.
+- **Kechiktirilgan kill**: `thread_kill` faqat bayroq qo'yadi va uyqu/futex
+  kutishini uzadi; thread o'zini **user mode'ga qaytish nuqtasida**
+  (syscall oxiri yoki interruptdan ring 3 ga qaytish) tugatadi. Avvalgi
+  "darhol bo'shatish" kernel ichida (masalan, VFS mutex'ini ushlab turgan)
+  thread'ni o'ldirib, lock'ni abadiy qulflab qo'yishi mumkin edi.
+- Jarayon oxirgi thread'i bo'shatilganda yo'q qilinadi (oynalar, fayllar,
+  address space).
+
+### SDK
+
+`mmap/munmap/mprotect`, `futex`, `nova_thread_create/join` (64 KiB stek +
+`PROT_NONE` guard sahifa), `nova_mutex_lock/unlock` (uch holatli futex
+mutex), `nova_set_tls` / `nova_tls()` (`%fs:0` — o'ziga ko'rsatkich),
+`nova_syscall6`. Shell: `killall <nom>`; `ps` `blocked` holatini ko'rsatadi.
+
+### Testlar — `tools/test-threads.sh` (+ boot self-test)
+
+- `threadtest` (17 tekshiruv): mmap/zero/mprotect/W+X/munmap teshik/
+  MAP_FIXED/katta mmap rad; futex `EAGAIN`, 50 ms timeout, bo'sh wake;
+  4 thread × 100 000 inkrement mutex ostida = 400 000; har bir thread
+  o'z TLS'ini saqlaydi; kernel stekli thread rad etiladi.
+- `memfault`: read-only sahifaga yozish → jarayon o'ladi.
+- `guard`: thread steki guard sahifaga tegadi → butun jarayon (join'da
+  bloklangan asosiy thread bilan) o'ladi.
+- `threadhang` + `killall`: futex'da bloklangan 3 thread + uxlayotgan
+  asosiy thread to'liq tozalanadi.
+- Boot self-test: `threadhang` ni o'ldirgandan keyin PMM va heap aniq
+  avvalgi holatda.
