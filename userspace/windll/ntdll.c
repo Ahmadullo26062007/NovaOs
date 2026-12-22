@@ -710,7 +710,19 @@ HANDLE nova_process_heap(void) { return peb ? peb->ProcessHeap : NULL; }
 
 void nova_exc_entry(void);                           /* ntdll_asm.S */
 
-DLLEXPORT NTSTATUS NTAPI NovaProcessInit(const struct nova_ldr_ops *ops, PVOID exe_base)
+/* UTF-16 copy of an ASCII string in a UNICODE_STRING (heap memory). */
+static void ustr_init(UNICODE_STRING *u, const char *a)
+{
+    size_t n = a ? strlen(a) : 0;
+    u->Buffer = RtlAllocateHeap(peb->ProcessHeap, HEAP_ZERO_MEMORY, (n + 1) * 2);
+    for (size_t i = 0; u->Buffer && i < n; i++)
+        u->Buffer[i] = (unsigned char)a[i];
+    u->Length = (USHORT)(n * 2);
+    u->MaximumLength = (USHORT)((n + 1) * 2);
+}
+
+DLLEXPORT NTSTATUS NTAPI NovaProcessInit(const struct nova_ldr_ops *ops, PVOID exe_base,
+                                         const char *image_path, const char *cmdline)
 {
     if (peb)
         return STATUS_INVALID_PARAMETER;             /* once per process */
@@ -720,6 +732,16 @@ DLLEXPORT NTSTATUS NTAPI NovaProcessInit(const struct nova_ldr_ops *ops, PVOID e
         return STATUS_NO_MEMORY;
     peb->ImageBaseAddress = exe_base;
     peb->ProcessHeap = RtlCreateHeap(HEAP_GROWABLE, NULL, 0, 0, NULL, NULL);
+    if (!peb->ProcessHeap)
+        return STATUS_NO_MEMORY;
+    RTL_USER_PROCESS_PARAMETERS *pp =
+        RtlAllocateHeap(peb->ProcessHeap, HEAP_ZERO_MEMORY, sizeof(*pp));
+    if (pp) {
+        ustr_init(&pp->ImagePathName, image_path);
+        ustr_init(&pp->CommandLine, cmdline);
+        ustr_init(&pp->CurrentDirectory, "C:\\");
+        peb->ProcessParameters = pp;
+    }
     TEB *teb = peb->ProcessHeap ? teb_new() : NULL;
     if (!teb)
         return STATUS_NO_MEMORY;
@@ -1019,7 +1041,298 @@ DLLEXPORT NTSTATUS NTAPI NovaLdrGetProcedureAddress(HMODULE module, const char *
                         : STATUS_NOT_IMPLEMENTED;
 }
 
+DLLEXPORT NTSTATUS NTAPI NovaLdrGetModuleName(HMODULE module, char *buf, ULONG size)
+{
+    return ldr.get_module_name ? ldr.get_module_name(module, buf, size) : STATUS_NOT_IMPLEMENTED;
+}
+
 DLLEXPORT NTSTATUS NTAPI NovaLdrUnloadDll(HMODULE module)
 {
     return ldr.unload_dll ? ldr.unload_dll(module) : STATUS_NOT_IMPLEMENTED;
+}
+
+/* ------------------------------------------------------------ Wine debug channels
+ *
+ * Wine's PE DLLs print FIXME/ERR/WARN/TRACE through these. NovaOS shows
+ * fixme and err (useful to see what a DLL misses), not warn/trace. */
+
+struct wine_debug_channel { unsigned char flags; char name[15]; };
+
+static void dbg_write(const char *s, size_t n);
+DLLEXPORT unsigned char __cdecl __wine_dbg_get_channel_flags(struct wine_debug_channel *ch)
+{
+    unsigned char f = (1 << 0) | (1 << 1);           /* __WINE_DBCL_FIXME | __WINE_DBCL_ERR */
+    if (ch)
+        ch->flags = f;                               /* clears the "not initialised" bit */
+    return f;
+}
+
+static void dbg_write(const char *s, size_t n)
+{
+    IO_STATUS_BLOCK io;
+    NtWriteFile(NOVA_HANDLE_STDERR, NULL, NULL, NULL, &io, s, (ULONG)n, NULL, NULL);
+}
+
+DLLEXPORT int __cdecl __wine_dbg_header(int cls, struct wine_debug_channel *ch, const char *function)
+{
+    static const char *const names[] = { "fixme", "err", "warn", "trace" };
+    /* The macros only look at the channel byte (all bits set until the
+     * channel is initialised); the header decides, -1 = suppressed. */
+    unsigned char flags = ch ? ch->flags : 0;
+    if (ch && (flags & 0x80))
+        flags = __wine_dbg_get_channel_flags(ch);
+    if (cls < 0 || cls > 3 || !(flags & (1 << cls)))
+        return -1;
+    char buf[128];
+    size_t n = 0;
+    const char *parts[] = { "wine:", cls >= 0 && cls < 4 ? names[cls] : "dbg", ":",
+                            ch ? ch->name : "", ":", function ? function : "", " " };
+    for (size_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++)
+        for (const char *p = parts[i]; *p && n < sizeof(buf); p++)
+            buf[n++] = *p;
+    dbg_write(buf, n);
+    return (int)n;
+}
+
+DLLEXPORT int __cdecl __wine_dbg_output(const char *str)
+{
+    size_t n = strlen(str);
+    dbg_write(str, n);
+    return (int)n;
+}
+
+/* Wine formats into a temporary buffer that must survive the call. */
+DLLEXPORT const char *__cdecl __wine_dbg_strdup(const char *str)
+{
+    static char ring[4096];
+    static volatile int pos_lock;
+    static size_t pos;
+    size_t n = strlen(str) + 1;
+    if (n > 1024)
+        return "(...)";
+    lock(&pos_lock);
+    if (pos + n > sizeof(ring))
+        pos = 0;
+    char *d = ring + pos;
+    pos += n;
+    unlock(&pos_lock);
+    memcpy(d, str, n);
+    return d;
+}
+
+/* ------------------------------------------------------------ critical sections
+ *
+ * RTL_CRITICAL_SECTION is 40 bytes; NovaOS uses LockCount as a futex word
+ * with the Windows value for "free", -1 (statically initialised sections,
+ * e.g. in Wine's DLLs, start that way): -1 free, 0 locked, 1 locked with
+ * waiters. RecursionCount and OwningThread keep their Windows meaning. */
+
+typedef struct {
+    PVOID DebugInfo;
+    volatile LONG LockCount;
+    LONG RecursionCount;
+    HANDLE OwningThread;
+    HANDLE LockSemaphore;
+    ULONG_PTR SpinCount;
+} RTL_CRITICAL_SECTION;
+
+/* Like Windows, a critical section gets a debug-info block (code such as
+ * Wine's writes DebugInfo->Spare[0] to name its locks), unless
+ * RTL_CRITICAL_SECTION_FLAG_NO_DEBUG_INFO asks for none: then it is -1. */
+#define CS_NO_DEBUG_INFO 0x01000000
+#define CS_DEBUG_SIZE    0x40
+
+DLLEXPORT NTSTATUS NTAPI RtlInitializeCriticalSectionEx(RTL_CRITICAL_SECTION *cs, ULONG spin,
+                                                        ULONG flags)
+{
+    memset(cs, 0, sizeof(*cs));
+    cs->LockCount = -1;
+    cs->SpinCount = spin & 0xFFFFFF;
+    if (flags & CS_NO_DEBUG_INFO) {
+        cs->DebugInfo = (PVOID)(LONG_PTR)-1;
+    } else {
+        uint64_t *d = RtlAllocateHeap(peb->ProcessHeap, HEAP_ZERO_MEMORY, CS_DEBUG_SIZE);
+        if (d)
+            d[1] = (uint64_t)cs;                     /* DebugInfo->CriticalSection */
+        cs->DebugInfo = d;
+    }
+    return STATUS_SUCCESS;
+}
+
+DLLEXPORT NTSTATUS NTAPI RtlInitializeCriticalSection(RTL_CRITICAL_SECTION *cs)
+{
+    return RtlInitializeCriticalSectionEx(cs, 0, 0);
+}
+
+DLLEXPORT NTSTATUS NTAPI RtlInitializeCriticalSectionAndSpinCount(RTL_CRITICAL_SECTION *cs,
+                                                                  ULONG spin)
+{
+    return RtlInitializeCriticalSectionEx(cs, spin, 0);
+}
+
+DLLEXPORT NTSTATUS NTAPI RtlDeleteCriticalSection(RTL_CRITICAL_SECTION *cs)
+{
+    if (cs->DebugInfo && cs->DebugInfo != (PVOID)(LONG_PTR)-1)
+        RtlFreeHeap(peb->ProcessHeap, 0, cs->DebugInfo);
+    cs->DebugInfo = NULL;
+    return STATUS_SUCCESS;
+}
+
+static HANDLE current_tid(void) { return nova_teb()->ClientId.UniqueThread; }
+
+DLLEXPORT BOOLEAN NTAPI RtlTryEnterCriticalSection(RTL_CRITICAL_SECTION *cs)
+{
+    HANDLE me = current_tid();
+    if (cs->OwningThread == me) {
+        cs->RecursionCount++;
+        return 1;
+    }
+    LONG z = -1;
+    if (!__atomic_compare_exchange_n(&cs->LockCount, &z, 0, false, __ATOMIC_ACQUIRE,
+                                     __ATOMIC_RELAXED))
+        return 0;
+    cs->OwningThread = me;
+    cs->RecursionCount = 1;
+    return 1;
+}
+
+DLLEXPORT NTSTATUS NTAPI RtlEnterCriticalSection(RTL_CRITICAL_SECTION *cs)
+{
+    HANDLE me = current_tid();
+    if (cs->OwningThread == me) {
+        cs->RecursionCount++;
+        return STATUS_SUCCESS;
+    }
+    LONG c = -1;
+    if (!__atomic_compare_exchange_n(&cs->LockCount, &c, 0, false, __ATOMIC_ACQUIRE,
+                                     __ATOMIC_RELAXED)) {
+        if (c != 1)
+            c = __atomic_exchange_n(&cs->LockCount, 1, __ATOMIC_ACQUIRE);
+        while (c != -1) {
+            sc(SYS_FUTEX, (int64_t)&cs->LockCount, FUTEX_WAIT, 1, 0);
+            c = __atomic_exchange_n(&cs->LockCount, 1, __ATOMIC_ACQUIRE);
+        }
+    }
+    cs->OwningThread = me;
+    cs->RecursionCount = 1;
+    return STATUS_SUCCESS;
+}
+
+DLLEXPORT NTSTATUS NTAPI RtlLeaveCriticalSection(RTL_CRITICAL_SECTION *cs)
+{
+    if (--cs->RecursionCount > 0)
+        return STATUS_SUCCESS;
+    cs->OwningThread = NULL;
+    if (__atomic_exchange_n(&cs->LockCount, -1, __ATOMIC_RELEASE) == 1)
+        sc(SYS_FUTEX, (int64_t)&cs->LockCount, FUTEX_WAKE, 1, 0);
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------ bitmaps */
+
+typedef struct { ULONG SizeOfBitMap; ULONG *Buffer; } RTL_BITMAP;
+
+DLLEXPORT void NTAPI RtlInitializeBitMap(RTL_BITMAP *b, ULONG *buf, ULONG bits)
+{
+    b->SizeOfBitMap = bits;
+    b->Buffer = buf;
+}
+
+static int bit_get(const RTL_BITMAP *b, ULONG i) { return (b->Buffer[i / 32] >> (i % 32)) & 1; }
+
+DLLEXPORT void NTAPI RtlSetBits(RTL_BITMAP *b, ULONG start, ULONG count)
+{
+    for (ULONG i = start; i < start + count && i < b->SizeOfBitMap; i++)
+        b->Buffer[i / 32] |= 1u << (i % 32);
+}
+
+DLLEXPORT void NTAPI RtlClearBits(RTL_BITMAP *b, ULONG start, ULONG count)
+{
+    for (ULONG i = start; i < start + count && i < b->SizeOfBitMap; i++)
+        b->Buffer[i / 32] &= ~(1u << (i % 32));
+}
+
+DLLEXPORT BOOLEAN NTAPI RtlAreBitsSet(const RTL_BITMAP *b, ULONG start, ULONG count)
+{
+    if (start + count > b->SizeOfBitMap || start + count < start)
+        return 0;
+    for (ULONG i = start; i < start + count; i++)
+        if (!bit_get(b, i))
+            return 0;
+    return 1;
+}
+
+DLLEXPORT BOOLEAN NTAPI RtlAreBitsClear(const RTL_BITMAP *b, ULONG start, ULONG count)
+{
+    if (start + count > b->SizeOfBitMap || start + count < start)
+        return 0;
+    for (ULONG i = start; i < start + count; i++)
+        if (bit_get(b, i))
+            return 0;
+    return 1;
+}
+
+/* ------------------------------------------------------------ time
+ *
+ * There is no RTC driver yet: the clock starts at 2026-01-01 00:00:00 UTC
+ * at boot (the same convention as the mlibc port). System time is in
+ * 100 ns units since 1601-01-01. */
+
+#define SECS_1601_TO_1970 11644473600ull
+#define NOVA_EPOCH_1970   1767225600ull              /* 2026-01-01 */
+
+DLLEXPORT NTSTATUS NTAPI NtQuerySystemTime(LARGE_INTEGER *t)
+{
+    uint64_t ms = (uint64_t)sc(SYS_UPTIME, 0, 0, 0, 0);
+    t->QuadPart = (int64_t)((SECS_1601_TO_1970 + NOVA_EPOCH_1970) * 10000000ull + ms * 10000ull);
+    return STATUS_SUCCESS;
+}
+
+DLLEXPORT BOOLEAN NTAPI RtlTimeToSecondsSince1970(const LARGE_INTEGER *t, ULONG *secs)
+{
+    uint64_t s = (uint64_t)t->QuadPart / 10000000ull;
+    if (s < SECS_1601_TO_1970 || s - SECS_1601_TO_1970 > 0xFFFFFFFFull)
+        return 0;
+    *secs = (ULONG)(s - SECS_1601_TO_1970);
+    return 1;
+}
+
+DLLEXPORT void NTAPI RtlSecondsSince1970ToTime(ULONG secs, LARGE_INTEGER *t)
+{
+    t->QuadPart = (int64_t)((secs + SECS_1601_TO_1970) * 10000000ull);
+}
+
+/* ------------------------------------------------------------ misc */
+
+DLLEXPORT NTSTATUS NTAPI LdrAddRefDll(ULONG flags, HMODULE module)
+{
+    (void)flags; (void)module;
+    return STATUS_SUCCESS;                           /* DLLs are never unloaded */
+}
+
+DLLEXPORT NTSTATUS NTAPI NtQueryInformationFile(HANDLE h, IO_STATUS_BLOCK *io, PVOID info,
+                                                ULONG len, ULONG cls)
+{
+    (void)h; (void)info; (void)len; (void)cls;
+    io->u.Status = STATUS_NOT_IMPLEMENTED;
+    io->Information = 0;
+    return STATUS_NOT_IMPLEMENTED;                   /* no files on handles yet */
+}
+
+/* The image that contains pc (msvcrt uses it to find its own module). */
+PVOID nova_module_base(int i);
+DLLEXPORT PVOID NTAPI RtlPcToFileHeader(PVOID pc, PVOID *base)
+{
+    *base = NULL;
+    for (int i = 0;; i++) {
+        BYTE *b = nova_module_base(i);
+        if (!b)
+            break;
+        ULONG size = *(ULONG *)(b + *(ULONG *)(b + 0x3C) + 24 + 56);
+        if ((BYTE *)pc >= b && (BYTE *)pc < b + size) {
+            *base = b;
+            break;
+        }
+    }
+    return *base;
 }

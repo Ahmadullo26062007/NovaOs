@@ -9,7 +9,8 @@
 | 8.5a PE DLL loader, o'z `ntdll.dll` + `kernel32.dll` (PE DLL) | ✅ |
 | 8.5b TEB/PEB (`gs:`), `CreateThread`, TLS | ✅ |
 | 8.5c SEH: CPU istisnolari dasturga, `.pdata` unwind, `__try/__except/__finally`, VEH | ✅ |
-| 8.5d Wine PE DLL'lari / CRT bilan yig'ilgan dasturlar | rejada |
+| 8.5d Wine'ning haqiqiy `msvcrt.dll` i (PE) NovaOS ntdll/kernel32 ustida | ✅ |
+| 8.5e fayllar (`CreateFile`/`ReadFile`), ko'proq Wine DLL'lari | rejada |
 
 ## 8.1 Fayl tizimlari
 
@@ -467,3 +468,59 @@ Epilog ichidagi xato body'dagidek unwind qilinadi; nested/collided unwind
 "continue search" deb qaraladi; stek to'lishi (guard sahifa) handler'ga
 yetkazilmaydi — stekda joy yo'q, jarayon to'xtatiladi; x87 holati
 CONTEXT'da faqat FXSAVE ko'rinishida.
+
+## 8.5d Wine'ning C runtime'i (`msvcrt.dll`)
+
+Host'dagi Wine 9.0 ning PE formatdagi `msvcrt.dll` i
+(`/usr/lib/x86_64-linux-gnu/wine/x86_64-windows`, 3,4 MiB image, 249
+relocation) ISO'ga nusxalanadi (repozitoriyaga kirmaydi; Wine yo'q bo'lsa
+qadam o'tkazib yuboriladi) va o'zimizning `ntdll.dll`/`kernel32.dll`
+ustida ishlaydi. `wincrt.exe` faqat msvcrt'ni chaqiradi: `printf`
+(float bilan), `sprintf`, heap, satrlar, `qsort/bsearch`,
+`strtol/strtod`, libm, `time`, `rand`, `setjmp/longjmp` (msvcrt
+`RtlUnwind` orqali ochadi) — 10/10, KVM va TCG.
+
+### Loader
+
+- Eksport qilinmagan import endi yuklashni to'xtatmaydi: u stub'ga
+  bog'lanadi (Wine kabi). Stub faqat chaqirilganda
+  `winrun: unsupported import DLL!Func called (not implemented)` deb
+  dasturni to'xtatadi. Stub'lar alohida sahifalarda, yozilgach R-X
+  (W^X). Yuklashda: `msvcrt.dll: N imports not implemented`.
+- PEB `ProcessParameters` (ImagePathName, CommandLine,
+  CurrentDirectory); modul fayl nomi `C:\apps\<nom>`.
+
+### ntdll qo'shimchalari
+
+Wine debug kanallari (`__wine_dbg_header` sinfni tekshiradi: faqat
+fixme/err chiqadi), critical section'lar (Windows qiymati: `LockCount`
+−1 = bo'sh — Wine statik CS'larni shunday e'lon qiladi; `DebugInfo`
+ajratiladi), bitmap'lar, `NtQuerySystemTime`, `RtlTimeToSecondsSince1970`,
+`RtlPcToFileHeader`, `LdrAddRefDll`; `RtlRestoreContext` `STATUS_LONGJUMP`
+da registrlarni jump buffer'dan oladi.
+
+### kernel32 qo'shimchalari (`kernel32_env.c`)
+
+Kod sahifalari (1252 = Latin-1, UTF-8 to'liq), `GetStringType`,
+`LCMapString`, `CompareString`, locale (faqat en-US), buyruq qatori,
+environment, `GetStartupInfo`, `GetFileType`, `GetModuleFileName`,
+versiya (Windows 10 19045), protsessor imkoniyatlari, vaqt/sana
+(`FileTimeToSystemTime` va teskarisi), vaqt zonasi (UTC), konsol
+(`GetConsoleMode`, `WriteConsoleW`, `VerifyConsoleIoHandle`), heap'lar,
+critical section'lar, FLS, `GetCurrentDirectory` (`C:\`).
+
+### Topilgan xatolar
+
+1. msvcrt `DllMain` i `crit.DebugInfo->Spare[0]` ga yozadi — `DebugInfo`
+   NULL edi (AV 0x28). Endi ajratiladi.
+2. Barcha CPU'lar HLT'da — deadlock: Wine statik critical section'lari
+   `LockCount = -1` (bo'sh) bilan boshlanadi, bizda 0 = bo'sh edi.
+   QEMU monitor (`MON_LOG`, `info registers -a`) bilan topildi.
+3. Wine 9 da trace qarori `__wine_dbg_header` da: u -1 qaytarmasa barcha
+   trace chiqadi.
+
+### Cheklovlar
+
+Fayl handle'lari yo'q (`CreateFile*`, `ReadFile` — keyingi qadam), stdin
+yo'q, faqat en-US locale, vaqt zonasi yo'q, `VirtualProtect`/`VirtualQuery`
+yo'q; Wine DLL'larining 52 ta importi hali stub.

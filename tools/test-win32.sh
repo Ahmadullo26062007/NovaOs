@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NovaOS — Windows PE test (Phase 7.1, 8.5a-c): runs real PE32+ executables
+# NovaOS — Windows PE test (Phase 7.1, 8.5a-d): runs real PE32+ executables
 # built with clang (MSVC target) + lld-link through the winrun loader, with
 # the NovaOS ntdll.dll / kernel32.dll and a test DLL loaded as PE DLLs.
 set -euo pipefail
@@ -16,6 +16,7 @@ M+=";$(type_cmd 'run winmsg.exe');wait MessageBoxA(;sleep 0.5;sendkey ret;wait M
 M+=";$(type_cmd 'run windll.exe');wait checks passed,"
 M+=";$(type_cmd 'run winthread.exe');wait winthread: finished"
 M+=";$(type_cmd 'run winseh.exe');wait exited with code -1073741819"
+[ -f build/apps/msvcrt.dll ] && M+=";$(type_cmd 'run wincrt.exe');wait wincrt: done"
 
 QEMU_EXTRA="-smp 4" MON_CMDS="$M" SETTLE=0.5 tools/qemu-test.sh uefi "$ISO" "$OUT" "desktop started"
 
@@ -55,6 +56,14 @@ check "winrun: winthread.exe: TLS callback"
 check "winthread: all checks passed"
 check "winseh: all checks passed"
 check "winseh: finished"
+if [ -f build/apps/msvcrt.dll ]; then          # Wine's C runtime (from the host)
+    check "winrun: DllMain(msvcrt.dll, PROCESS_ATTACH) -> 1"
+    check "wincrt: hello from msvcrt.dll printf"
+    check "wincrt: all checks passed"
+    grep -q "wincrt: FAILED" "$LOG" && { grep "wincrt: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
+else
+    echo "  skip: wincrt.exe (Wine's msvcrt.dll is not installed on this host)"
+fi
 grep -q "winseh: FAILED" "$LOG" && { grep "winseh: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -q "winthread: FAILED" "$LOG" && { grep "winthread: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -q "windll: FAILED" "$LOG" && { grep "windll: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }

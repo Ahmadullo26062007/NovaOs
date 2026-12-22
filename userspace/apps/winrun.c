@@ -436,8 +436,67 @@ static NTSTATUS resolve_export(struct module *m, const char *name, uint32_t ordi
     return resolve_export(target, dot + 1, 0, addr, depth + 1);
 }
 
+/* ------------------------------------------------------------ import stubs
+ *
+ * An import the DLL does not export is bound to a stub (as Wine does):
+ * the image loads, and only a call to the missing function stops the
+ * process with its name. Each stub is
+ *     mov rcx, <struct missing *> ; mov rax, missing_called ; jmp rax
+ * in pages that are made read+execute (W^X) before any code runs. */
+
+struct missing {
+    const char *dll, *name;
+    unsigned ordinal;
+};
+
+static WINAPI __attribute__((noreturn)) void missing_called(struct missing *m)
+{
+    if (m->name)
+        printf("winrun: unsupported import %s!%s called (not implemented)\n", m->dll, m->name);
+    else
+        printf("winrun: unsupported import %s!#%u called (not implemented)\n", m->dll, m->ordinal);
+    exit(3);
+}
+
+#define STUB_SIZE 32
+static uint8_t *stub_page;               /* current page, still writable */
+static unsigned stub_used;
+
+static void *make_stub(const char *dll, const char *name, unsigned ordinal)
+{
+    struct missing *m = malloc(sizeof(*m));
+    if (!m)
+        return NULL;
+    m->dll = dll;
+    m->name = name;
+    m->ordinal = ordinal;
+    if (!stub_page || stub_used + STUB_SIZE > 4096) {
+        stub_page = nova_map(4096);
+        stub_used = 0;
+        if (!stub_page)
+            return NULL;
+    }
+    uint8_t *p = stub_page + stub_used;
+    stub_used += STUB_SIZE;
+    uint64_t a = (uint64_t)m, f = (uint64_t)missing_called;
+    p[0] = 0x48; p[1] = 0xB9; memcpy(p + 2, &a, 8);          /* mov rcx, imm64 */
+    p[10] = 0x48; p[11] = 0xB8; memcpy(p + 12, &f, 8);       /* mov rax, imm64 */
+    p[20] = 0xFF; p[21] = 0xE0;                               /* jmp rax */
+    return p;
+}
+
+/* Seals the current stub page (read+execute); later stubs use a new one. */
+static void seal_stubs(void)
+{
+    if (stub_page && stub_used) {
+        nova_protect(stub_page, 4096, PROT_EXEC);
+        stub_page = NULL;
+    }
+}
+
 static NTSTATUS bind_imports(struct module *m, unsigned *bound)
 {
+    unsigned stubs = 0;
     struct data_dir imp = m->opt->dir_count > DIR_IMPORT ? m->opt->dirs[DIR_IMPORT]
                                                         : (struct data_dir){ 0, 0 };
     *bound = 0;
@@ -469,8 +528,9 @@ static NTSTATUS bind_imports(struct module *m, unsigned *bound)
             if (entry >> 63) {
                 st = resolve_export(dep, NULL, (uint32_t)(entry & 0xFFFF), &fn, 0);
                 if (st) {
-                    printf("winrun: unsupported import %s!#%u\n", dll, (unsigned)(entry & 0xFFFF));
-                    return st;
+                    if (!(fn = make_stub(dll, NULL, (unsigned)(entry & 0xFFFF))))
+                        return STATUS_NO_MEMORY;
+                    stubs++;
                 }
             } else {
                 if (!rva_ok(m, (uint32_t)entry + 2, 1))
@@ -478,14 +538,19 @@ static NTSTATUS bind_imports(struct module *m, unsigned *bound)
                 const char *name = (const char *)(m->base + (uint32_t)entry + 2);
                 st = resolve_export(dep, name, 0, &fn, 0);
                 if (st) {
-                    printf("winrun: unsupported import %s!%s\n", dll, name);
-                    return st;
+                    if (!(fn = make_stub(dll, name, 0)))
+                        return STATUS_NO_MEMORY;
+                    stubs++;
                 }
             }
             *iat = (uint64_t)fn;
             (*bound)++;
         }
     }
+    seal_stubs();
+    if (stubs)
+        printf("winrun: %s: %u imports not implemented (stubs: a call stops the program)\n",
+               m->name, stubs);
     return STATUS_SUCCESS;
 }
 
@@ -623,6 +688,7 @@ struct nova_ldr_ops {
     NTSTATUS (WINAPI *get_dll_handle)(const char *name, void **module);
     NTSTATUS (WINAPI *get_proc)(void *module, const char *name, uint32_t ordinal, void **address);
     NTSTATUS (WINAPI *unload_dll)(void *module);
+    NTSTATUS (WINAPI *get_module_name)(void *module, char *buf, uint32_t size);
 };
 
 static WINAPI NTSTATUS ldr_load_dll(const char *name, void **module)
@@ -669,9 +735,20 @@ static WINAPI NTSTATUS ldr_unload_dll(void *module)
     return STATUS_SUCCESS;
 }
 
+/* Windows programs see their files under C:\apps (the NovaOS /apps). */
+static WINAPI NTSTATUS ldr_get_module_name(void *module, char *buf, uint32_t size)
+{
+    struct module *m = module ? module_by_handle(module) : exe;
+    if (!m)
+        return STATUS_INVALID_HANDLE;
+    snprintf(buf, size, "C:\\apps\\%s", m->name);
+    return STATUS_SUCCESS;
+}
+
 static const struct nova_ldr_ops ldr_ops = {
-    ldr_load_dll, ldr_get_dll_handle, ldr_get_proc, ldr_unload_dll,
+    ldr_load_dll, ldr_get_dll_handle, ldr_get_proc, ldr_unload_dll, ldr_get_module_name,
 };
+static char exe_path[96];
 
 /* ntdll exports used by the loader. */
 static NTSTATUS (WINAPI *ntdll_register)(void *base, void *dll_main, const void *tls_dir);
@@ -686,8 +763,10 @@ static void init_ntdll(struct module *ntdll)
         printf("winrun: ntdll.dll lacks NovaProcessInit / NovaLdrRegisterModule\n");
         return;
     }
-    NTSTATUS st = ((NTSTATUS (WINAPI *)(const struct nova_ldr_ops *, void *))init)(
-        &ldr_ops, exe ? exe->base : NULL);
+    snprintf(exe_path, sizeof(exe_path), "C:\\apps\\%s", exe ? exe->name : "?");
+    NTSTATUS st = ((NTSTATUS (WINAPI *)(const struct nova_ldr_ops *, void *, const char *,
+                                        const char *))init)(
+        &ldr_ops, exe ? exe->base : NULL, exe_path, exe_path);
     if (st) {
         printf("winrun: NovaProcessInit failed (%#x)\n", (unsigned)st);
         return;

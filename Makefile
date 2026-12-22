@@ -184,10 +184,12 @@ $(WIN_DIR)/%.obj: userspace/win32/%.c userspace/win32/win32.h
 WIN_IMPLIBS := $(WIN_DIR)/kernel32.lib $(WIN_DIR)/user32.lib $(WIN_DIR)/wintest.lib \
     $(WIN_DIR)/ntdll.lib
 $(BUILD_DIR)/apps/winbad.exe: $(WIN_DIR)/winbad-imports.lib
+$(BUILD_DIR)/apps/wincrt.exe: $(WIN_DIR)/msvcrt.lib
+$(BUILD_DIR)/apps/wincrt.exe: WIN_ENTRY := mainCRTStartup
 
 $(BUILD_DIR)/apps/%.exe: $(WIN_DIR)/%.obj $(WIN_IMPLIBS)
 	@mkdir -p $(dir $@)
-	$(Q)$(LLD_LINK) /nologo /nodefaultlib /entry:main /subsystem:console \
+	$(Q)$(LLD_LINK) /nologo /nodefaultlib /entry:$(or $(WIN_ENTRY),main) /subsystem:console \
 	    /dynamicbase /out:$@ $< $(filter %.lib,$^)
 	@echo "  EXE     $@"
 
@@ -213,11 +215,12 @@ $(BUILD_DIR)/apps/ntdll.dll: $(NTDLL_OBJS)
 	    /export:RtlCaptureContext /implib:$(WIN_DIR)/ntdll.lib /out:$@ $(NTDLL_OBJS)
 	@echo "  DLL     $@"
 
-$(BUILD_DIR)/apps/kernel32.dll: $(WIN_DIR)/dll/kernel32.obj userspace/windll/kernel32.def $(WIN_DIR)/ntdll.lib
+KERNEL32_OBJS := $(WIN_DIR)/dll/kernel32.obj $(WIN_DIR)/dll/kernel32_env.obj
+$(BUILD_DIR)/apps/kernel32.dll: $(KERNEL32_OBJS) userspace/windll/kernel32.def $(WIN_DIR)/ntdll.lib
 	@mkdir -p $(dir $@)
 	$(Q)$(LLD_LINK) /nologo /dll /nodefaultlib /entry:DllMain /dynamicbase \
 	    /def:userspace/windll/kernel32.def /implib:$(WIN_DIR)/kernel32.lib /out:$@ \
-	    $< $(WIN_DIR)/ntdll.lib
+	    $(KERNEL32_OBJS) $(WIN_DIR)/ntdll.lib
 	@echo "  DLL     $@"
 
 $(BUILD_DIR)/apps/wintest.dll: $(WIN_DIR)/dll/wintest.obj userspace/windll/wintest.def
@@ -225,6 +228,15 @@ $(BUILD_DIR)/apps/wintest.dll: $(WIN_DIR)/dll/wintest.obj userspace/windll/winte
 	$(Q)$(LLD_LINK) /nologo /dll /nodefaultlib /entry:DllMain /dynamicbase \
 	    /def:userspace/windll/wintest.def /implib:$(WIN_DIR)/wintest.lib /out:$@ $<
 	@echo "  DLL     $@"
+
+# Wine's C runtime (a PE DLL) from the host's Wine installation, if there
+# is one; it is copied into the image, not stored in the repository.
+WINE_DLL_DIR ?= /usr/lib/x86_64-linux-gnu/wine/x86_64-windows
+WINE_DLLS := $(if $(WIN_DLLS),$(if $(wildcard $(WINE_DLL_DIR)/msvcrt.dll),$(BUILD_DIR)/apps/msvcrt.dll))
+$(BUILD_DIR)/apps/msvcrt.dll: $(WINE_DLL_DIR)/msvcrt.dll
+	@mkdir -p $(dir $@)
+	cp $< $@
+WIN_DLLS += $(WINE_DLLS)
 
 $(WIN_DIR)/ntdll.lib: $(BUILD_DIR)/apps/ntdll.dll ;
 $(WIN_DIR)/kernel32.lib: $(BUILD_DIR)/apps/kernel32.dll ;

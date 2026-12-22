@@ -107,6 +107,19 @@ typedef struct _NT_TIB {
     struct _NT_TIB *Self;
 } NT_TIB;
 
+typedef struct { USHORT Length, MaximumLength; uint16_t *Buffer; } UNICODE_STRING;
+
+/* The parts of RTL_USER_PROCESS_PARAMETERS that NovaOS fills. */
+typedef struct {
+    BYTE pad0[0x38];
+    UNICODE_STRING CurrentDirectory;    /* 0x38 (DosPath) */
+    BYTE pad1[0x60 - 0x48];
+    UNICODE_STRING ImagePathName;       /* 0x60 */
+    UNICODE_STRING CommandLine;         /* 0x70 */
+    uint16_t *Environment;              /* 0x80 */
+} RTL_USER_PROCESS_PARAMETERS;
+_Static_assert(__builtin_offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) == 0x70, "params");
+
 /* Only the fields NovaOS fills are named; the offsets are those of x64
  * Windows, because compiled code reads them directly through gs:. */
 typedef struct _PEB {
@@ -115,13 +128,14 @@ typedef struct _PEB {
     HANDLE Mutant;                      /* 0x08 */
     PVOID ImageBaseAddress;             /* 0x10 */
     PVOID Ldr;                          /* 0x18 */
-    PVOID ProcessParameters;            /* 0x20 */
+    RTL_USER_PROCESS_PARAMETERS *ProcessParameters; /* 0x20 */
     PVOID SubSystemData;                /* 0x28 */
     HANDLE ProcessHeap;                 /* 0x30 */
     BYTE pad1[0x400 - 0x38];
 } PEB;
 
 struct nova_thread;
+
 
 typedef struct _TEB {
     NT_TIB Tib;                         /* 0x000, Self at 0x30 */
@@ -274,6 +288,8 @@ struct nova_ldr_ops {
     NTSTATUS (WINAPI *get_proc)(HMODULE module, const char *name, ULONG ordinal,
                                 PVOID *address);
     NTSTATUS (WINAPI *unload_dll)(HMODULE module);
+    /* File name of a module ("winhello.exe"); NULL module = the exe. */
+    NTSTATUS (WINAPI *get_module_name)(HMODULE module, char *buf, ULONG size);
 };
 
 #endif

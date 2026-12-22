@@ -6,6 +6,7 @@
 # Optional environment:
 #   KEYS="h i ret"        QEMU key names typed after boot (via the monitor),
 #   KEYS_EXPECT="..."     string that must then appear on serial,
+#   MON_LOG=file          append the monitor's replies (e.g. "info registers") to file
 #   SETTLE=1              seconds to wait before the screenshot,
 #   QEMU_EXTRA="..."      extra QEMU arguments (devices, disks),
 #   MON_CMDS="a;b"        QEMU monitor commands run (in order, ';'-separated)
@@ -75,7 +76,7 @@ QPID=$!
 cleanup() { kill "$QPID" 2>/dev/null || true; wait "$QPID" 2>/dev/null || true; rm -f "$MON"; }
 trap cleanup EXIT
 
-monitor() { printf '%s\n' "$1" | socat - "UNIX-CONNECT:$MON" >/dev/null 2>&1 || true; }
+monitor() { printf '%s\n' "$1" | socat - "UNIX-CONNECT:$MON" >>"${MON_LOG:-/dev/null}" 2>&1 || true; }
 
 ok=0
 for ((i = 0; i < TIMEOUT * 4; i++)); do

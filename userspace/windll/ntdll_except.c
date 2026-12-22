@@ -259,10 +259,28 @@ static bool stack_ok(uint64_t old_rsp, uint64_t rsp)
     return true;
 }
 
+/* _JUMP_BUFFER of the C runtime's setjmp (x64). */
+struct jump_buffer {
+    uint64_t Frame, Rbx, Rsp, Rbp, Rsi, Rdi, R12, R13, R14, R15, Rip;
+    ULONG MxCsr;
+    USHORT FpCsr, Spare;
+    M128A Xmm[10];                    /* xmm6..xmm15 */
+};
+#define STATUS_LONGJUMP 0x80000026u
+
 DLLEXPORT __attribute__((noreturn)) void NTAPI RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
 {
-    (void)rec;
     CONTEXT copy = *ctx;              /* deepest frame: safe from the writes below Rsp */
+    /* longjmp: the registers come from the jump buffer (as on Windows). */
+    if (rec && rec->ExceptionCode == STATUS_LONGJUMP && rec->NumberParameters >= 1) {
+        struct jump_buffer *j = (struct jump_buffer *)rec->ExceptionInformation[0];
+        copy.Rbx = j->Rbx; copy.Rsp = j->Rsp; copy.Rbp = j->Rbp; copy.Rsi = j->Rsi;
+        copy.Rdi = j->Rdi; copy.R12 = j->R12; copy.R13 = j->R13; copy.R14 = j->R14;
+        copy.R15 = j->R15; copy.Rip = j->Rip;
+        *(ULONG *)(copy.FltSave + 24) = j->MxCsr;
+        for (int i = 0; i < 10; i++)
+            ((M128A *)(copy.FltSave + 0xA0))[6 + i] = j->Xmm[i];
+    }
     nova_restore_context(&copy);
     __builtin_unreachable();
 }

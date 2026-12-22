@@ -1,0 +1,40 @@
+; Import library for programs that use msvcrt.dll (the C runtime). On
+; NovaOS that is Wine's PE build of msvcrt.dll, copied from the host.
+LIBRARY msvcrt.dll
+EXPORTS
+__getmainargs
+exit
+printf
+sprintf
+_snprintf
+puts
+malloc
+calloc
+realloc
+free
+strlen
+strcmp
+strcpy
+strcat
+strchr
+strstr
+memcpy
+memset
+memcmp
+qsort
+bsearch
+strtol
+strtod
+atoi
+sqrt
+pow
+sin
+floor
+time
+rand
+srand
+toupper
+isalpha
+getenv
+_setjmp
+longjmp
