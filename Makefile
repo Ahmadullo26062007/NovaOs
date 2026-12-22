@@ -184,10 +184,39 @@ $(BUILD_DIR)/apps/%.exe: $(WIN_DIR)/%.obj $(WIN_DIR)/kernel32.lib $(WIN_DIR)/use
 	    /dynamicbase /out:$@ $< $(WIN_DIR)/kernel32.lib $(WIN_DIR)/user32.lib
 	@echo "  EXE     $@"
 
-MODULE_FILES := $(notdir $(USER_ELFS) $(WIN_EXES))
+# Programs written against the standard C library (mlibc, ported in
+# ports/mlibc): userspace/libc-apps/<name>.c -> build/apps/<name>.elf
+SYSROOT     := $(BUILD_DIR)/sysroot
+MLIBC_STAMP := $(SYSROOT)/lib/libc.a
+LIBC_APPS   := $(sort $(basename $(notdir $(wildcard userspace/libc-apps/*.c))))
+LIBC_ELFS   := $(LIBC_APPS:%=$(BUILD_DIR)/apps/%.elf)
+LIBC_CFLAGS := --target=x86_64-unknown-elf -O2 -g -Wall -Wextra -Werror \
+    -ffreestanding -fno-stack-protector -nostdinc \
+    -isystem $(SYSROOT)/include -isystem $(shell clang -print-resource-dir)/include
+LIBC_LIBS   := $(SYSROOT)/lib/libc.a $(SYSROOT)/lib/libm.a $(SYSROOT)/lib/libpthread.a \
+    $(shell clang -print-libgcc-file-name --rtlib=compiler-rt)
+
+$(MLIBC_STAMP): tools/build-mlibc.sh ports/mlibc/cross-nova.ini $(shell find ports/mlibc -type f)
+	tools/build-mlibc.sh
+
+$(OBJ_DIR)/libc-apps/%.o: userspace/libc-apps/%.c $(MLIBC_STAMP)
+	@mkdir -p $(dir $@)
+	@echo "  CC      $< (mlibc)"
+	$(Q)clang $(LIBC_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/apps/%.elf: $(OBJ_DIR)/libc-apps/%.o $(MLIBC_STAMP)
+	@mkdir -p $(dir $@)
+	$(Q)ld.lld -static -nostdlib -z max-page-size=4096 $(SYSROOT)/lib/crt1.o \
+	    $< $(LIBC_LIBS) -o $@
+	@echo "  APP     $@ (mlibc)"
+
+.PHONY: mlibc
+mlibc: $(MLIBC_STAMP)
+
+MODULE_FILES := $(notdir $(USER_ELFS) $(LIBC_ELFS) $(WIN_EXES))
 
 .PHONY: apps
-apps: $(USER_ELFS) $(WIN_EXES)
+apps: $(USER_ELFS) $(LIBC_ELFS) $(WIN_EXES)
 
 -include $(USER_LIB_OBJS:.o=.d) $(USER_APPS:%=$(USER_OBJ_DIR)/apps/%.c.d)
 
@@ -250,13 +279,13 @@ $(LIMINE_H):
 # --- bootable image -------------------------------------------------------
 iso: $(ISO)
 
-$(ISO): $(KERNEL) $(USER_ELFS) $(WIN_EXES) boot/limine.conf $(LIMINE_TOOL)
+$(ISO): $(KERNEL) $(USER_ELFS) $(LIBC_ELFS) $(WIN_EXES) boot/limine.conf $(LIMINE_TOOL)
 	@command -v $(XORRISO) >/dev/null || { echo "error: xorriso not found (sudo apt install xorriso)"; exit 1; }
 	rm -rf $(ISO_ROOT)
 	mkdir -p $(ISO_ROOT)/boot/limine $(ISO_ROOT)/EFI/BOOT
 	cp $(KERNEL) $(ISO_ROOT)/boot/novaos.elf
 	mkdir -p $(ISO_ROOT)/boot/apps
-	cp $(USER_ELFS) $(WIN_EXES) $(ISO_ROOT)/boot/apps/
+	cp $(USER_ELFS) $(LIBC_ELFS) $(WIN_EXES) $(ISO_ROOT)/boot/apps/
 	awk -v mods="$(MODULE_FILES)" '/@MODULES@/ { n = split(mods, a, " "); \
 	    for (i = 1; i <= n; i++) printf "    module_path: boot():/boot/apps/%s\n", a[i]; \
 	    next } { print }' boot/limine.conf > $(ISO_ROOT)/boot/limine/limine.conf
@@ -339,6 +368,7 @@ test: $(ISO)
 	tools/test-win32.sh $(ISO) $(BUILD_DIR)/test-win32
 	tools/test-fs.sh $(ISO) $(BUILD_DIR)/test-fs
 	tools/test-threads.sh $(ISO) $(BUILD_DIR)/test-threads
+	tools/test-libc.sh $(ISO) $(BUILD_DIR)/test-libc
 	@# Desktop: drag, close, start menu, taskbar focus/minimise, typing; a
 	@# panic on top of the desktop; and text mode (gui=off).
 	tools/test-desktop.sh $(ISO) $(BUILD_DIR)/test-gui

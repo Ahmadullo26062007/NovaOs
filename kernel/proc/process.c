@@ -148,11 +148,130 @@ static int map_stack(struct address_space *as)
     return 0;
 }
 
+/* ---- System V ABI initial stack: argc, argv, envp, auxv ----
+ * Written through the HHDM (the new process is not running yet). */
+
+#define AT_NULL   0
+#define AT_PHDR   3
+#define AT_PHENT  4
+#define AT_PHNUM  5
+#define AT_PAGESZ 6
+#define AT_ENTRY  9
+#define AT_RANDOM 25
+
+struct stack_builder {
+    struct address_space *as;
+    uint64_t sp;
+    bool ok;
+};
+
+static void sb_write(struct stack_builder *b, uint64_t va, const void *src, size_t n)
+{
+    const uint8_t *s = src;
+    while (n && b->ok) {
+        uint64_t phys = vmm_space_translate(b->as, va);
+        if (phys == (uint64_t)-1) {
+            b->ok = false;
+            return;
+        }
+        size_t chunk = PAGE_SIZE - (va & (PAGE_SIZE - 1));
+        if (chunk > n)
+            chunk = n;
+        memcpy(phys_to_virt(phys), s, chunk);
+        va += chunk;
+        s += chunk;
+        n -= chunk;
+    }
+}
+
+static uint64_t sb_push(struct stack_builder *b, const void *src, size_t n, size_t align)
+{
+    b->sp = (b->sp - n) & ~(uint64_t)(align - 1);
+    if (b->sp < USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE + 1024)
+        b->ok = false;                           /* keep room for the program */
+    sb_write(b, b->sp, src, n);
+    return b->sp;
+}
+
+static uint64_t random64(void)
+{
+    uint32_t a, bb, c, d;
+    cpuid(1, 0, &a, &bb, &c, &d);
+    if (c & (1u << 30)) {                        /* RDRAND */
+        uint64_t v;
+        for (int i = 0; i < 10; i++) {
+            uint8_t ok;
+            __asm__ volatile("rdrand %0; setc %1" : "=r"(v), "=qm"(ok));
+            if (ok)
+                return v;
+        }
+    }
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return (((uint64_t)hi << 32) | lo) * 0x9E3779B97F4A7C15ull;
+}
+
+/* Builds the stack and returns the initial RSP (pointing at argc). */
+static uint64_t build_exec_stack(struct process *p, const uint8_t *image)
+{
+    struct stack_builder b = { p->as, USER_STACK_TOP, true };
+    const struct elf64_ehdr *eh = (const void *)image;
+
+    /* argv strings: program name, then the argument split on spaces */
+    uint64_t argv_va[16];
+    int argc = 0;
+    argv_va[argc++] = sb_push(&b, p->name, strlen(p->name) + 1, 1);
+    char arg[sizeof(p->arg)];
+    memcpy(arg, p->arg, sizeof(arg));
+    for (char *s = arg; *s && argc < 15;) {
+        while (*s == ' ')
+            *s++ = '\0';
+        if (!*s)
+            break;
+        char *start = s;
+        while (*s && *s != ' ')
+            s++;
+        bool more = *s != '\0';
+        *s = '\0';
+        argv_va[argc++] = sb_push(&b, start, strlen(start) + 1, 1);
+        if (more)
+            s++;
+    }
+    static const char *const env[] = { "PATH=/apps", "HOME=/" };
+    uint64_t env_va[2];
+    for (int i = 0; i < 2; i++)
+        env_va[i] = sb_push(&b, env[i], strlen(env[i]) + 1, 1);
+    uint64_t rnd[2] = { random64(), random64() };
+    uint64_t rnd_va = sb_push(&b, rnd, sizeof(rnd), 16);
+    uint64_t phdr_va = sb_push(&b, image + eh->phoff,
+                               (size_t)eh->phnum * eh->phentsize, 16);
+
+    uint64_t aux[] = {
+        AT_PHDR, phdr_va, AT_PHENT, eh->phentsize, AT_PHNUM, eh->phnum,
+        AT_PAGESZ, PAGE_SIZE, AT_ENTRY, eh->entry, AT_RANDOM, rnd_va,
+        AT_NULL, 0,
+    };
+    /* Final layout from rsp up: argc, argv[], 0, envp[], 0, auxv[];
+     * rsp must be 16-byte aligned at the process entry. */
+    size_t words = 1 + (size_t)argc + 1 + 2 + 1 + sizeof(aux) / 8;
+    b.sp = (b.sp - words * 8) & ~15ull;
+    uint64_t at = b.sp;
+    uint64_t v = (uint64_t)argc;
+    sb_write(&b, at, &v, 8); at += 8;
+    sb_write(&b, at, argv_va, (size_t)argc * 8); at += (uint64_t)argc * 8;
+    v = 0;
+    sb_write(&b, at, &v, 8); at += 8;
+    sb_write(&b, at, env_va, sizeof(env_va)); at += sizeof(env_va);
+    sb_write(&b, at, &v, 8); at += 8;
+    sb_write(&b, at, aux, sizeof(aux));
+    return b.ok ? b.sp : 0;
+}
+
 static void process_main(void *arg)
 {
     struct process *p = arg;
     vmm_space_activate(p->as);                 /* already done by the switch */
-    user_enter(p->entry, USER_STACK_TOP - 16, 0);
+    user_enter(p->entry, p->initial_rsp, 0);
 }
 
 int process_spawn(const char *name)
@@ -213,6 +332,13 @@ int process_spawn_arg(const char *name, const char *arg)
     int r = load_elf(p->as, image, image_size, &p->entry);
     if (!r)
         r = map_stack(p->as);
+    if (!r) {
+        snprintf(p->name, sizeof(p->name), "%s", name);
+        snprintf(p->arg, sizeof(p->arg), "%s", arg);
+        p->initial_rsp = build_exec_stack(p, image);
+        if (!p->initial_rsp)
+            r = -12;
+    }
     if (r) {
         vmm_space_destroy(p->as);
         kfree(p);
@@ -380,13 +506,39 @@ static bool region_free(struct process *p, uint64_t start, uint64_t end)
     return true;
 }
 
+static void region_delete(struct process *p, uint32_t i)
+{
+    for (uint32_t j = i; j + 1 < p->nregions; j++)
+        p->regions[j] = p->regions[j + 1];
+    p->nregions--;
+}
+
+/* Inserts [start, end) (which must not overlap any region), keeping the list
+ * sorted. Regions only record which addresses are taken, so a range that
+ * touches a neighbour is merged into it: allocators that grow by many small
+ * adjacent mmaps (like mlibc's) then use one slot instead of hundreds. */
 static bool region_add(struct process *p, uint64_t start, uint64_t end)
 {
-    if (p->nregions >= PROCESS_REGIONS)
-        return false;
     uint32_t i = 0;
     while (i < p->nregions && p->regions[i].start < start)
         i++;
+    bool prev = i > 0 && p->regions[i - 1].end == start;
+    bool next = i < p->nregions && p->regions[i].start == end;
+    if (prev && next) {
+        p->regions[i - 1].end = p->regions[i].end;
+        region_delete(p, i);
+        return true;
+    }
+    if (prev) {
+        p->regions[i - 1].end = end;
+        return true;
+    }
+    if (next) {
+        p->regions[i].start = start;
+        return true;
+    }
+    if (p->nregions >= PROCESS_REGIONS)
+        return false;
     for (uint32_t j = p->nregions; j > i; j--)
         p->regions[j] = p->regions[j - 1];
     p->regions[i].start = start;
@@ -410,9 +562,7 @@ static bool region_remove(struct process *p, uint64_t start, uint64_t end)
             return true;
         }
         if (start <= s0 && end >= e0) {             /* whole region */
-            for (uint32_t j = i; j + 1 < p->nregions; j++)
-                p->regions[j] = p->regions[j + 1];
-            p->nregions--;
+            region_delete(p, i);
             i--;
         } else if (start <= s0) {
             p->regions[i].start = end;

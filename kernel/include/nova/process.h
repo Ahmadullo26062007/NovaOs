@@ -16,7 +16,7 @@
 #define USER_STACK_PAGES 16            /* 64 KiB */
 #define PROCESS_MAX      64
 #define PROCESS_FDS      16
-#define PROCESS_REGIONS  128
+#define PROCESS_REGIONS  256
 #define PROCESS_THREADS  64
 #define USER_MAP_BASE    ((uint64_t)0x0000100000000000)
 #define USER_MAP_END     ((uint64_t)0x0000200000000000)   /* mmap window */
@@ -35,6 +35,7 @@ struct process {
     uint32_t nthreads;            /* threads not yet freed */
     bool exiting;
     uint64_t entry;
+    uint64_t initial_rsp;         /* argc/argv/envp/auxv (System V ABI) */
     /* mmap window bookkeeping: sorted, non-overlapping [start, end) */
     uint32_t nregions;
     struct { uint64_t start, end; } regions[PROCESS_REGIONS];

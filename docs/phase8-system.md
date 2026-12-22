@@ -5,7 +5,7 @@
 | 8.1 VFS + FAT32 (o'qish/yozish, LFN), MBR/GPT, fayl syscall'lari | ✅ |
 | 8.2 `mmap/munmap/mprotect`, thread'lar + `futex`, user TLS, xavfsiz kill | ✅ |
 | 8.3 Ko'p yadroli scheduling, SMAP/SMEP, xavfsiz user copy, TLB shootdown | ✅ |
-| 8.4 libc porti (mlibc) | rejada |
+| 8.4 libc porti (mlibc), System V exec stek | ✅ |
 | 8.5 PE DLL loader + o'z `ntdll` → Wine PE DLL'lari | rejada |
 
 ## 8.1 Fayl tizimlari
@@ -210,3 +210,61 @@ Bitta umumiy navbat (per-CPU navbatlar va yuk balansi — keyin); bo'sh
 CPU yangi tayyor thread'ni keyingi tick'da (≤ 1 ms) ko'radi (wake-up IPI
 yo'q); kernel heap mappinglarini olib tashlashda shootdown yo'q (faqat
 xotira tugaganda rollback'da ishlatiladi).
+
+## 8.4 C kutubxonasi: mlibc porti
+
+NovaOS endi oddiy C dasturlarini (`printf`, `malloc`, `fopen`, `pthread`,
+`libm`, ...) ishga tushira oladi. Kutubxona —
+[mlibc](https://github.com/managarm/mlibc) (master, `eb300eb`), static.
+
+### Tuzilishi
+
+- `tools/build-mlibc.sh` — mlibc'ni `third_party/mlibc` ga yuklaydi (pin
+  qilingan commit), `ports/mlibc/nova` ni `sysdeps/nova` sifatida qo'shadi,
+  meson/ninja bilan quradi va `build/sysroot/{include,lib}` ga o'rnatadi.
+  `make mlibc` yoki birinchi libc dasturini qurishda avtomatik ishlaydi.
+- `ports/mlibc/nova/` — NovaOS sysdeps: `generic.cpp` (fayl, xotira, vaqt,
+  futex, katalog), `thread.cpp`/`thread.S` (thread yaratish, 1 MiB stek +
+  `PROT_NONE` guard sahifa), `crt1.S`, `entry.cpp`, `nova/syscall.h`.
+- ABI sarlavhalari — mlibc'ning Linux sarlavhalari: kernel errno, `O_*`,
+  `PROT_*`, `MAP_*`, `SEEK_*` uchun Linux qiymatlarini ishlatadi.
+- Dasturlar: `userspace/libc-apps/*.c` → `build/apps/*.elf`,
+  `crt1.o + dastur + libc.a libm.a libpthread.a + compiler-rt`.
+
+### Kernel o'zgarishlari
+
+- **System V exec stek:** `argc`, `argv` (dastur nomi + `run` argumentlari),
+  `envp` (`PATH=/apps`, `HOME=/`), auxv (`AT_PHDR/PHENT/PHNUM`, `AT_PAGESZ`,
+  `AT_ENTRY`, `AT_RANDOM`), 16 baytga tekislangan.
+- **mmap regionlarini birlashtirish:** mlibc allocator'i ko'p kichik
+  qo'shni `mmap` qiladi; 128 ta region chegarasi ~512 KiB da `ENOMEM`
+  berardi. Endi tegib turgan regionlar bitta yozuvga birlashadi (ular faqat
+  band manzillarni yozadi, himoya bitlari sahifa jadvalida), chegara 256.
+
+### Kompilyator haqida (halol izoh)
+
+mlibc master C++23 talab qiladi. Host'dagi clang 18 uning freestanding
+sarlavhalarini kompilyatsiya qila olmaydi (`constexpr` defaulted
+`operator=`, alias template CTAD — clang 19+). Shuning uchun **kutubxona
+host GCC 13 bilan** freestanding rejimda quriladi (`cross-nova.ini`:
+`-ffreestanding -nostdinc`, Ubuntu standart bayroqlari — PIE, stack
+protector, `_FORTIFY_SOURCE`, CET, `__linux__` — o'chirilgan). GCC 13 da
+yo'q yagona xususiyat — "deducing this" (GCC 14) — uchta joyda
+`ports/mlibc/gcc13-compat.py` orqali ekvivalent C++20 ga qayta yozilgan.
+Dasturlarning o'zi clang 18 bilan quriladi. clang 19+/GCC 14+ o'rnatilsa,
+patch kerak bo'lmaydi. `bsd` opsiyasi (pty, `ioctl`) o'chirilgan.
+
+### Test — `tools/test-libc.sh` (`make test` ichida)
+
+`run ctest a1 b2` 4 CPU'da: 16 ta tekshiruv — `snprintf` (jumladan `%f/%e/%g`),
+`sscanf`, 10 000 malloc/realloc/free + 16 MiB blok, satr funksiyalari,
+`qsort/bsearch`, `strtol/strtod`, `libm`, `getenv`, `nanosleep`,
+`time/gmtime_r`, `fopen/fread`, `ENOENT`, `opendir/readdir`, 4 ta `pthread`
++ mutex (400 000) + `__thread`, `atexit`. KVM va TCG (KVM'siz) da o'tdi.
+
+### Cheklovlar
+
+stdin hali dasturga ulanmagan (`read(0)` → 0); fayllarda `fstat` → `ENOSYS`;
+faylni `mmap` qilish yo'q; `fork/exec`, signallar, joriy katalog yo'q;
+`REALTIME` soat — boot vaqti + 2026-01-01 (RTC drayveri yo'q); dinamik
+bog'lash yo'q (faqat static).

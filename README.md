@@ -4,7 +4,7 @@ NovaOS — noldan yozilayotgan, x86_64 uchun mustaqil operatsion tizim.
 Kernel C va Assembly'da yozilgan, Limine bootloader orqali yuklanadi.
 Bu Linux distributivi emas: hech qanday host kutubxonasi kernelga bog'lanmaydi.
 
-**Joriy holat:** v0.8 — Phase 8.1–8.3: FAT32; `mmap`, thread'lar, futex, TLS; ko'p yadroli scheduler, SMEP/SMAP. Oldingi bosqichlar: 1–7.
+**Joriy holat:** v0.8 — Phase 8.1–8.4: FAT32; `mmap`, thread'lar, futex, TLS; ko'p yadroli scheduler, SMEP/SMAP; mlibc (C kutubxonasi). Oldingi bosqichlar: 1–7.
 
 ## Tez boshlash
 
@@ -15,7 +15,8 @@ make iso                  # build/novaos.iso
 make run                  # QEMU (BIOS) — serial chiqish terminalda
 make run-uefi             # QEMU (UEFI / OVMF)
 make test                 # headless test: BIOS + UEFI + klaviatura, screenshot build/test/ da
-make test-faults          # exception/himoya testlari (7 ta alohida kernel)
+make test-faults          # exception/himoya testlari (9 ta alohida kernel)
+make mlibc                # C kutubxonasi (mlibc) -> build/sysroot (meson, ninja, gcc 13+ kerak)
 ```
 
 ### NovaOS ichida va QEMU'dan chiqish
