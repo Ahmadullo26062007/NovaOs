@@ -232,4 +232,48 @@ grep -q "winseh: FAILED" "$LOG" && { grep "winseh: FAILED" "$LOG" | sed 's/^/  /
 grep -q "winthread: FAILED" "$LOG" && { grep "winthread: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -q "windll: FAILED" "$LOG" && { grep "windll: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -qF "W^X is BROKEN" "$LOG" && { echo "  FAIL: PE code was writable"; fail=1; }
+# 9.7: list box, combo boxes, scroll bars, double click — a second boot
+# with a USB mouse, winlist.exe as the first window (it opens at the first
+# cascade position, so the clicks below hit known client coordinates:
+# client origin = screen (121, 107)).
+OUT2="$OUT/controls"
+M="$(type_cmd 'run winlist.exe');wait winlist: ready;sleep 0.3"
+M+=";mouse_move -2000 -2000;sleep 0.2;mouse_move 593 399;sleep 0.2;mouse_button 1;mouse_button 0;wait window scroll bar pos 1"
+M+=";mouse_move 0 -92;sleep 0.2;mouse_button 1;mouse_button 0;wait window scroll bar pos 11"
+M+=";mouse_move 0 -142;sleep 0.2;mouse_button 1;sleep 0.1;mouse_move 0 90;sleep 0.2;mouse_button 0;wait THUMBPOSITION"
+M+=";mouse_move -412 -112;sleep 0.2;mouse_button 1;mouse_button 0;mouse_button 1;mouse_button 0;wait pick dialog open;sleep 0.3"
+M+=";sendkey down;sendkey down;sendkey tab;sendkey down;sendkey down;sendkey down;sendkey ret;wait dialog returned"
+M+=";sleep 0.3;mouse_move 205 -14;sleep 0.2;mouse_button 1;mouse_button 0;wait combo dropdown;sleep 0.3"
+M+=";mouse_move 0 70;sleep 0.2;mouse_button 1;mouse_button 0;wait combo -> "
+M+=";sendkey shift-tab;sendkey down;sendkey end;sendkey m;wait mango"
+M+=";sendkey tab;sendkey up;sendkey f4;sendkey down;sleep 0.3;screendump $OUT2/winlist.ppm;sendkey ret;wait selendok"
+M+=";sendkey alt-down;sendkey esc;wait selendcancel"
+M+=";sendkey tab;sendkey x;sendkey y;sendkey down;wait edit combo selected"
+M+=";sendkey tab;sendkey right;sendkey end;wait control pos 50;sendkey q;wait winlist: done"
+QEMU_EXTRA="-smp 4 -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0" \
+MON_CMDS="$M" SETTLE=0.5 tools/qemu-test.sh uefi "$ISO" "$OUT2" "desktop started"
+LOG="$OUT2/serial-uefi.log"
+for want in "sorted list: first apple" "sorted list: last plum" "item data of index 3: 333" \
+            "find exact 'melon': 8" "window scroll bar LINEDOWN" "window scroll bar pos 1" \
+            "window scroll bar PAGEDOWN" "window scroll bar pos 11" "window scroll bar THUMBPOSITION" \
+            "list selchange -> banana, index 1" "list double click -> banana, index 1" \
+            "pick: list -> green, index 1" "pick: combo -> blue, index 2" "dialog returned 1" \
+            "combo dropdown" "combo selendok" "combo -> huge, index 3" \
+            "list selchange -> plum, index 11" "list selchange -> mango, index 7" \
+            "combo -> large, index 2" "combo selendcancel" "edit combo text: xy" \
+            "edit combo selected: alpha" "scroll bar control LINEDOWN" "scroll bar control pos 1" \
+            "scroll bar control BOTTOM" "scroll bar control pos 50" "done"; do
+    check "winlist: $want"
+done
+if [ -f "$OUT2/winlist.ppm" ] && python3 - "$OUT2/winlist.ppm" <<'PY'
+import sys
+d = open(sys.argv[1], 'rb').read()
+parts = d.split(b'\n', 3)
+w, h = map(int, parts[1].split())
+px = parts[3]
+hl = sum(1 for i in range(0, w * h * 3, 3) if px[i:i + 3] == bytes((0x00, 0x78, 0xD7)))
+print(f"  screenshot: {hl} pixels of selected list items")
+sys.exit(0 if hl > 2000 else 1)
+PY
+then echo "  ok: winlist's open combo list is on the screen"; else echo "  MISSING: winlist list on screen"; fail=1; fi
 [ $fail = 0 ] && echo "PASS: Win32 PE loader" || { echo "FAIL: Win32 PE loader"; exit 1; }

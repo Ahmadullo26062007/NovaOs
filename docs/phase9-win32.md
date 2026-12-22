@@ -344,3 +344,90 @@ Ekran rasmida tekshirildi:
 - **Caps Lock:** `GetKeyState` uning toggle bitini bermaydi.
 - **Shell (terminal):** Ctrl+C va boshqa Ctrl kombinatsiyalari hali yo'q.
 - **EDIT:** Ctrl+strelka (so'z bo'yicha yurish), tanlash va clipboard yo'q.
+
+## 9.7 LISTBOX, COMBOBOX, SCROLLBAR, ikki marta bosish
+
+### user32
+
+**Scroll bar'lar.** Uch xil scroll bar bitta chizish va bosishni aniqlash kodidan foydalanadi:
+- `SCROLLBAR` boshqaruv elementi (`SB_CTL`, `SBS_VERT`/gorizontal);
+- top-level oynaning `WS_VSCROLL`/`WS_HSCROLL` bar'lari. Ular Windows'dagidek client area'dan
+  tashqarida turadi, shuning uchun client 16 px kichrayadi;
+- LISTBOX'ning o'z ichidagi bar'i.
+
+Ishlashi:
+- **Bosish:** strelkalar `SB_LINEUP`/`SB_LINEDOWN`, track `SB_PAGEUP`/`SB_PAGEDOWN` beradi.
+- **Thumb'ni sudrash:** harakatda `SB_THUMBTRACK`, qo'yib yuborganda `SB_THUMBPOSITION`,
+  oxirida `SB_ENDSCROLL`.
+- **Klaviatura** (fokusdagi `SCROLLBAR`): strelkalar, PgUp/PgDn, Home/End.
+- **Pozitsiya:** Windows'dagidek bar faqat xabar beradi, pozitsiyani dastur o'zgartiradi.
+  API: `Set/GetScrollInfo`, `Set/GetScrollPos`, `Set/GetScrollRange`, `ShowScrollBar`,
+  `EnableScrollBar`.
+
+**LISTBOX.**
+- Elementlar: `LB_ADD/INSERT/DELETESTRING`, `RESETCONTENT`, `GET/SETCURSEL`,
+  `GETTEXT(LEN)`, `GETCOUNT`, `FINDSTRING(EXACT)`, `SELECTSTRING`, `GET/SETITEMDATA`,
+  `GET/SETTOPINDEX`, `GETITEMHEIGHT`.
+- `LBS_SORT` — katta-kichik harfga befarq tartiblaydi.
+- `LBS_NOTIFY` — `LBN_SELCHANGE` va `LBN_DBLCLK` xabarlarini yuboradi.
+- `WS_VSCROLL` — ichki bar bilan.
+- Klaviatura: strelkalar, Home/End, PgUp/PgDn; harf bosilsa, shu harf bilan boshlanadigan
+  keyingi element tanlanadi.
+
+**COMBOBOX** (`CBS_DROPDOWNLIST`, `CBS_DROPDOWN`).
+- **Balandlik:** oyna bir qator (24 px) balandlikda. CreateWindow yoki dialog shablonidagi
+  balandlikning qolgan qismi ochiladigan ro'yxatga ketadi (Windows'dagi ma'no).
+- **Ro'yxat:** ochiq menyu kabi hamma narsaning ustidan chiziladi. Pastda joy bo'lmasa,
+  yuqoriga ochiladi.
+- **Klaviatura:** F4 yoki Alt+↓ ochadi; ↑/↓ yuradi; Enter tanlaydi; Esc bekor qiladi; harf
+  bo'yicha qidiradi; yopiq holatda ↑/↓ tanlovni o'zgartiradi. Ochiq ro'yxat dialogda
+  `WM_GETDLGCODE` → `DLGC_WANTALLKEYS` qaytaradi, shuning uchun Enter/Esc dialogni
+  yopmaydi.
+- **`CBS_DROPDOWN`:** tahrirlanadigan matn (`CBN_EDITCHANGE`).
+- **Xabarlar:** `CB_*` xabarlari `LB_*` ga mos keladi; `CB_SHOWDROPDOWN`,
+  `CB_GETDROPPEDSTATE`; `CBN_SELCHANGE/DROPDOWN/CLOSEUP/SELENDOK/SELENDCANCEL`.
+
+**Ikki marta bosish.** 500 ms ichida va 5 px yaqinlikda ikkinchi bosish, agar oyna klassida
+`CS_DBLCLKS` bo'lsa, `WM_LBUTTONDBLCLK` beradi. Klass `style` endi saqlanadi.
+
+**Dialog shablonlari:** `0x83` LISTBOX, `0x84` SCROLLBAR va `0x85` COMBOBOX atomlari
+qo'llanadi.
+
+### Kernel
+- USB klaviatura Esc tugmasini (HID usage `0x29`) yo'qotar edi — tuzatildi.
+
+### Test vositalari
+- `tools/qemu-test.sh` da `mouse_button` buyruqlari endi `sendkey` kabi tez yuboriladi.
+  Oldin har buyruqdan keyin 0,3 s pauza bor edi, shuning uchun ikki marta bosish
+  500 ms'ga sig'masdi.
+
+### Test — `winlist.exe` (`winlist.rc`)
+
+`tools/test-win32.sh` ichidagi ikkinchi boot'da ishlaydi: USB sichqoncha va klaviatura bilan,
+`winlist` birinchi oyna bo'lgani uchun koordinatalar ma'lum. 28/28, ekran rasmida ochiq
+combo ro'yxati tekshirildi.
+
+| Qism | Natija |
+|---|---|
+| Tartiblangan ro'yxat | apple … plum |
+| Item data | 333 |
+| `FINDSTRINGEXACT` | 8 |
+| Oyna scroll bar'i sichqoncha bilan | pastki strelka → 1, track → 11, thumb'ni sudrash → `THUMBPOSITION` |
+| List box'da ikki marta bosish | `LBN_DBLCLK` (banana) → shablondan dialog ochiladi |
+| Dialog: list box va combo klaviatura bilan | green / blue |
+| Combo sichqoncha bilan | ochiladi, `huge` tanlanadi |
+| Shift+Tab bilan list box'ga qaytish | ↓, End, `m` → mango |
+| Combo: ↑ | large |
+| Combo: F4, ↓, Enter | `SELENDOK` → huge |
+| Combo: Alt+↓, Esc | `SELENDCANCEL` |
+| Tahrirlanadigan combo | `xy` yoziladi, ↓ → alpha |
+| `SCROLLBAR` boshqaruv elementi | → `LINEDOWN` 1, End → `BOTTOM` 50 |
+
+### Cheklovlar
+- **List box:** ko'p tanlov (`LBS_MULTIPLESEL`/`EXTENDEDSEL`), owner-draw va ko'p ustunli
+  rejim yo'q.
+- **Combo box:** `CBS_SIMPLE` `CBS_DROPDOWN` kabi chiziladi. Tahrir matnida caret faqat
+  oxirida turadi, tanlash yo'q.
+- **`WS_VSCROLL`/`WS_HSCROLL`:** faqat top-level oyna va LISTBOX'da ishlaydi. Boshqa child
+  oynalarda bar chizilmaydi.
+- **Sichqoncha g'ildiragi:** yo'q, kernel g'ildirak hodisalarini bermaydi.

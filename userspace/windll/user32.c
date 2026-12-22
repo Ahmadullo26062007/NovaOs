@@ -16,6 +16,7 @@
 
 DLLIMPORT PVOID NTAPI RtlAllocateHeap(HANDLE, ULONG, SIZE_T);
 DLLIMPORT BOOLEAN NTAPI RtlFreeHeap(HANDLE, ULONG, PVOID);
+DLLIMPORT PVOID NTAPI RtlReAllocateHeap(HANDLE, ULONG, PVOID, SIZE_T);
 DLLIMPORT void NTAPI RtlSetLastWin32Error(ULONG);
 DLLIMPORT NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PVOID, PVOID, IO_STATUS_BLOCK *, const void *,
                                      ULONG, LARGE_INTEGER *, PULONG);
@@ -127,12 +128,16 @@ static void w_to_a(const WCHAR *w, char *a, size_t size)
 #define WM_MOUSEMOVE   0x0200
 #define WM_LBUTTONDOWN 0x0201
 #define WM_LBUTTONUP   0x0202
+#define WM_LBUTTONDBLCLK 0x0203
 #define BM_CLICK       0x00F5
 #define BN_CLICKED     0
 
 #define WS_CHILD     0x40000000u
 #define WS_VISIBLE   0x10000000u
 #define WS_DISABLED  0x08000000u
+#define WS_VSCROLL   0x00200000u
+#define WS_HSCROLL   0x00100000u
+#define WS_TABSTOP   0x00010000u
 #define CW_USEDEFAULT ((int)0x80000000)
 
 /* Windows 10 frame metrics: what CreateWindow's size includes besides the
@@ -167,6 +172,7 @@ struct wclass {
     HANDLE inst;                            /* lpszMenuName: loaded from here */
     ULONG_PTR menu_id;                      /* integer resource, or ... */
     char menu_name[64];                     /* ... a name ("" = no menu) */
+    unsigned style;                         /* CS_* */
     struct wclass *next;
 };
 
@@ -224,32 +230,40 @@ static uint16_t class_menu(uint16_t atom, const char *name, HANDLE inst, const v
     return atom;
 }
 
+static uint16_t class_style(uint16_t atom, const char *name, unsigned style)
+{
+    struct wclass *c = atom ? find_class(name) : NULL;
+    if (c)
+        c->style = style;
+    return atom;
+}
+
 DLLEXPORT uint16_t WINAPI RegisterClassA(const WNDCLASSA *wc)
 {
-    return class_menu(register_class(wc->name, wc->proc, wc->background), wc->name,
-                      wc->instance, wc->menu, false);
+    uint16_t a = register_class(wc->name, wc->proc, wc->background);
+    return class_menu(class_style(a, wc->name, wc->style), wc->name, wc->instance, wc->menu, false);
 }
 
 DLLEXPORT uint16_t WINAPI RegisterClassExA(const WNDCLASSEXA *wc)
 {
-    return class_menu(register_class(wc->name, wc->proc, wc->background), wc->name,
-                      wc->instance, wc->menu, false);
+    uint16_t a = register_class(wc->name, wc->proc, wc->background);
+    return class_menu(class_style(a, wc->name, wc->style), wc->name, wc->instance, wc->menu, false);
 }
 
 DLLEXPORT uint16_t WINAPI RegisterClassW(const WNDCLASSA *wc)
 {
     char name[64];
     w_to_a((const WCHAR *)wc->name, name, sizeof(name));
-    return class_menu(register_class(name, wc->proc, wc->background), name, wc->instance,
-                      wc->menu, true);
+    uint16_t a = register_class(name, wc->proc, wc->background);
+    return class_menu(class_style(a, name, wc->style), name, wc->instance, wc->menu, true);
 }
 
 DLLEXPORT uint16_t WINAPI RegisterClassExW(const WNDCLASSEXA *wc)
 {
     char name[64];
     w_to_a((const WCHAR *)wc->name, name, sizeof(name));
-    return class_menu(register_class(name, wc->proc, wc->background), name, wc->instance,
-                      wc->menu, true);
+    uint16_t a = register_class(name, wc->proc, wc->background);
+    return class_menu(class_style(a, name, wc->style), name, wc->instance, wc->menu, true);
 }
 
 /* ------------------------------------------------------------ windows */
@@ -269,7 +283,8 @@ struct wnd {
     uint32_t *px;                           /* top level: pixel buffer (menu bar + client) */
     int buf_w, buf_h, menu_h;               /* top level: buffer size, menu bar height */
     struct menu *menu;                      /* top level: menu bar */
-    void *ctl;                              /* control state (EDIT) */
+    void *ctl;                              /* control state (EDIT, LISTBOX, ...) */
+    struct sbar *sb[2];                     /* SB_HORZ / SB_VERT scroll info */
     RECT invalid;                           /* in client coordinates */
     bool has_invalid, erase, visible, destroyed, pressed;
     int check;                              /* BUTTON check boxes: BST_* */
@@ -381,6 +396,9 @@ static LRESULT WINAPI button_proc(HWND, unsigned, WPARAM, LPARAM);
 static LRESULT WINAPI static_proc(HWND, unsigned, WPARAM, LPARAM);
 static LRESULT WINAPI edit_proc(HWND, unsigned, WPARAM, LPARAM);
 static LRESULT WINAPI dialog_proc(HWND, unsigned, WPARAM, LPARAM);
+static LRESULT WINAPI listbox_proc(HWND, unsigned, WPARAM, LPARAM);
+static LRESULT WINAPI combo_proc(HWND, unsigned, WPARAM, LPARAM);
+static LRESULT WINAPI scrollbar_proc(HWND, unsigned, WPARAM, LPARAM);
 DLLEXPORT LRESULT WINAPI DefWindowProcA(HWND, unsigned, WPARAM, LPARAM);
 DLLEXPORT BOOL WINAPI ShowWindow(HWND, int);
 
@@ -394,6 +412,10 @@ static void builtin_classes(void)
     register_class("STATIC", static_proc, (HANDLE)(ULONG_PTR)(15 + 1));
     register_class("EDIT", edit_proc, (HANDLE)(ULONG_PTR)(5 + 1));
     register_class("#32770", dialog_proc, (HANDLE)(ULONG_PTR)(15 + 1));   /* dialogs */
+    register_class("LISTBOX", listbox_proc, (HANDLE)(ULONG_PTR)(5 + 1));
+    find_class("LISTBOX")->style = 0x0008;                               /* CS_DBLCLKS */
+    register_class("COMBOBOX", combo_proc, (HANDLE)(ULONG_PTR)(5 + 1));
+    register_class("SCROLLBAR", scrollbar_proc, (HANDLE)(ULONG_PTR)(15 + 1));
 }
 
 static bool menu_attach(struct wnd *w, HANDLE hm);
@@ -457,6 +479,11 @@ DLLEXPORT HWND WINAPI CreateWindowExA(DWORD exstyle, const char *cls_name, const
             w->menu_h = MENU_BAR_H;
             w->rect.bottom = ch > MENU_BAR_H + 16 ? ch - MENU_BAR_H : 16;
         }
+        /* WS_VSCROLL / WS_HSCROLL bars sit outside the client area. */
+        if ((style & WS_VSCROLL) && w->rect.right > 32)
+            w->rect.right -= 16;
+        if ((style & WS_HSCROLL) && w->rect.bottom > 32)
+            w->rect.bottom -= 16;
     }
     w->next_all = all_windows;
     all_windows = w;
@@ -500,8 +527,13 @@ DLLEXPORT BOOL WINAPI ShowWindow(HWND h, int cmd)
 
 static void menu_draw(struct wnd *top);
 
+static void sb_window_draw(struct wnd *top);
+static void combo_draw_drop(struct wnd *top);
+
 static void present(struct wnd *top)
 {
+    sb_window_draw(top);                    /* WS_VSCROLL / WS_HSCROLL bars */
+    combo_draw_drop(top);                   /* an open combo box list */
     if (top->menu)
         menu_draw(top);                     /* bar (and an open menu) over the client */
     if (top->nova >= 0)
@@ -1031,6 +1063,13 @@ static bool menu_key(struct wnd *top, unsigned key);
 static struct wnd *menu_state_top(void);
 static void menu_state_clear(void);
 static bool menu_mouse(struct wnd *top, unsigned type, int x, int y);
+static bool combo_mouse(struct wnd *top, unsigned type, int x, int y);
+static bool sb_window_mouse(struct wnd *w, unsigned type, int x, int y);
+
+/* Double clicks: a second press within 500 ms near the first one, on a
+ * window whose class has CS_DBLCLKS, is WM_LBUTTONDBLCLK. */
+#define CS_DBLCLKS 0x0008
+static struct { struct wnd *w; int x, y; uint64_t t; } last_click;
 
 /* NovaOS events of every top-level window -> posted messages. */
 static void pump_events(void)
@@ -1050,13 +1089,33 @@ static void pump_events(void)
             } else if (ev.type >= EV_MOUSE_MOVE && ev.type <= EV_MOUSE_UP) {
                 if (menu_mouse(w, ev.type, ev.x, ev.y))
                     continue;               /* menu bar / open menu */
+                if (combo_mouse(w, ev.type, ev.x, ev.y))
+                    continue;               /* an open combo box list */
+                if (!capture && sb_window_mouse(w, ev.type, ev.x, ev.y))
+                    continue;               /* the window's own scroll bars */
                 if (ev.y < w->menu_h && !capture)
                     continue;
+                if (!capture && (ev.x >= w->rect.right || ev.y - w->menu_h >= w->rect.bottom))
+                    continue;               /* outside the client area */
                 struct wnd *t = capture ? capture : hit_test(w, ev.x, ev.y - w->menu_h);
                 RECT s = surface_rect(t);
                 LPARAM lp = (LPARAM)((uint16_t)(ev.x - s.left) | ((uint32_t)(uint16_t)(ev.y - s.top) << 16));
                 unsigned msg = ev.type == EV_MOUSE_MOVE ? WM_MOUSEMOVE :
                                ev.type == EV_MOUSE_DOWN ? WM_LBUTTONDOWN : WM_LBUTTONUP;
+                if (msg == WM_LBUTTONDOWN) {
+                    uint64_t now = (uint64_t)sc(SYS_UPTIME, 0, 0, 0);
+                    int dx = ev.x - last_click.x, dy = ev.y - last_click.y;
+                    if (last_click.w == t && now - last_click.t < 500 && dx * dx + dy * dy < 25 &&
+                        t->cls && (t->cls->style & CS_DBLCLKS)) {
+                        msg = WM_LBUTTONDBLCLK;
+                        last_click.w = NULL;
+                    } else {
+                        last_click.w = t;
+                        last_click.x = ev.x;
+                        last_click.y = ev.y;
+                        last_click.t = now;
+                    }
+                }
                 post(t, msg, (ev.data & 1) ? 1 : 0, lp);
             }
         }
@@ -1201,6 +1260,10 @@ static void destroy(struct wnd *w)
         capture = NULL;
     if (menu_state_top() == w)
         menu_state_clear();
+    for (int b = 0; b < 2; b++) {
+        RtlFreeHeap(heap(), 0, w->sb[b]);
+        w->sb[b] = NULL;
+    }
     if (w->nova >= 0)
         sc(SYS_WIN_DESTROY, w->nova, 0, 0);
     w->nova = -1;
@@ -1839,6 +1902,1293 @@ static LRESULT WINAPI edit_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
     case EM_LIMITTEXT:
         e->limit = wp && wp < EDIT_MAX - 1 ? (int)wp : EDIT_MAX - 1;
         return 0;
+    default:
+        return DefWindowProcA(h, msg, wp, lp);
+    }
+}
+
+/* ------------------------------------------------------------ scroll bars
+ *
+ * One drawing / hit-testing routine serves three kinds of scroll bars:
+ * the SCROLLBAR control (SB_CTL), the WS_VSCROLL / WS_HSCROLL bars of a
+ * top-level window (outside its client area, like Windows' non-client
+ * bars) and the bar a LISTBOX draws for itself. Like on Windows, a bar
+ * only reports (WM_VSCROLL / WM_HSCROLL with SB_LINEUP, SB_PAGEDOWN,
+ * SB_THUMBTRACK, ...); the program moves it with SetScrollPos/Info. */
+
+#define WM_HSCROLL     0x0114
+#define WM_VSCROLL     0x0115
+#define SB_HORZ 0
+#define SB_VERT 1
+#define SB_CTL  2
+#define SB_LINEUP        0
+#define SB_LINEDOWN      1
+#define SB_PAGEUP        2
+#define SB_PAGEDOWN      3
+#define SB_THUMBPOSITION 4
+#define SB_THUMBTRACK    5
+#define SB_TOP           6
+#define SB_BOTTOM        7
+#define SB_ENDSCROLL     8
+#define SIF_RANGE 0x01
+#define SIF_PAGE  0x02
+#define SIF_POS   0x04
+#define SIF_DISABLENOSCROLL 0x08
+#define SIF_TRACKPOS 0x10
+#define SBS_VERT 0x0001
+#define SB_ARROW 16                         /* arrow button size */
+
+typedef struct {
+    unsigned cbSize, fMask;
+    int nMin, nMax;
+    unsigned nPage;
+    int nPos, nTrackPos;
+} SCROLLINFO;
+
+struct sbar {
+    int min, max, page, pos, track_pos;
+    bool vert, tracking;
+    int drag_off;                           /* mouse offset into the thumb */
+};
+
+/* Thumb position along the bar of length len (both arrows included). */
+static bool sb_thumb(const struct sbar *b, int len, int *start, int *size)
+{
+    int track = len - 2 * SB_ARROW, range = b->max - b->min + 1;
+    int page = b->page > 0 ? b->page : 1;
+    if (track < 8 || range <= 0 || page >= range)
+        return false;
+    int t = b->page > 0 ? track * b->page / range : 16;
+    if (t < 10) t = 10;
+    if (t > track) t = track;
+    int movable = range - page, pos = (b->tracking ? b->track_pos : b->pos) - b->min;
+    if (pos < 0) pos = 0;
+    if (pos > movable) pos = movable;
+    *start = SB_ARROW + (movable ? (track - t) * pos / movable : 0);
+    *size = t;
+    return true;
+}
+
+static void sb_fill(HANDLE dc, RECT r, uint32_t bgr)
+{
+    HANDLE b = CreateSolidBrush(bgr);
+    FillRect(dc, &r, b);
+    DeleteObject(b);
+}
+
+static void sb_arrow(HANDLE dc, RECT r, bool vert, bool forward)
+{
+    sb_fill(dc, r, 0xE0E0E0);
+    int cx = (int)(r.left + r.right) / 2, cy = (int)(r.top + r.bottom) / 2;
+    for (int i = 0; i < 4; i++) {                    /* a small triangle */
+        RECT l;
+        if (vert) {                                  /* forward = tip down */
+            int y = forward ? cy + 1 - i : cy - 2 + i;
+            l = (RECT){ cx - i, y, cx + i + 1, y + 1 };
+        } else {                                     /* forward = tip right */
+            int x = forward ? cx + 1 - i : cx - 2 + i;
+            l = (RECT){ x, cy - i, x + 1, cy + i + 1 };
+        }
+        sb_fill(dc, l, 0x404040);
+    }
+}
+
+static void sb_paint(HANDLE dc, RECT r, const struct sbar *b)
+{
+    sb_fill(dc, r, 0xF0F0F0);
+    int len = b->vert ? r.bottom - r.top : r.right - r.left;
+    RECT a1 = r, a2 = r;
+    if (b->vert) {
+        a1.bottom = r.top + SB_ARROW;
+        a2.top = r.bottom - SB_ARROW;
+    } else {
+        a1.right = r.left + SB_ARROW;
+        a2.left = r.right - SB_ARROW;
+    }
+    sb_arrow(dc, a1, b->vert, false);
+    sb_arrow(dc, a2, b->vert, true);
+    int s, n;
+    if (sb_thumb(b, len, &s, &n)) {
+        RECT t = r;
+        if (b->vert) {
+            t.top = r.top + s;
+            t.bottom = r.top + s + n;
+            t.left += 2;
+            t.right -= 2;
+        } else {
+            t.left = r.left + s;
+            t.right = r.left + s + n;
+            t.top += 2;
+            t.bottom -= 2;
+        }
+        sb_fill(dc, t, 0xA0A0A0);
+    }
+}
+
+/* What a click at (x, y) inside r does: SB_LINEUP/DOWN, SB_PAGEUP/DOWN,
+ * or SB_THUMBTRACK (on the thumb; *off = offset into it). */
+static int sb_hit(const struct sbar *b, RECT r, int x, int y, int *off)
+{
+    int len = b->vert ? r.bottom - r.top : r.right - r.left;
+    int p = b->vert ? y - r.top : x - r.left, s, n;
+    if (p < SB_ARROW)
+        return SB_LINEUP;
+    if (p >= len - SB_ARROW)
+        return SB_LINEDOWN;
+    if (!sb_thumb(b, len, &s, &n))
+        return -1;
+    if (p < s)
+        return SB_PAGEUP;
+    if (p >= s + n)
+        return SB_PAGEDOWN;
+    *off = p - s;
+    return SB_THUMBTRACK;
+}
+
+/* Position for the thumb's leading edge at pixel p (thumb dragging). */
+static int sb_pos_at(const struct sbar *b, int len, int p)
+{
+    int s, n;
+    if (!sb_thumb(b, len, &s, &n))
+        return b->pos;
+    int track = len - 2 * SB_ARROW - n, range = b->max - b->min + 1;
+    int movable = range - (b->page > 0 ? b->page : 1);
+    p -= SB_ARROW;
+    if (p < 0) p = 0;
+    if (p > track) p = track;
+    return b->min + (track ? (movable * p + track / 2) / track : 0);
+}
+
+static int sb_clamp(struct sbar *b, int pos)
+{
+    int hi = b->max - (b->page > 0 ? b->page - 1 : 0);
+    if (pos > hi) pos = hi;
+    if (pos < b->min) pos = b->min;
+    return pos;
+}
+
+static void sb_redraw(struct wnd *w, int bar);
+
+static struct sbar *sb_of(struct wnd *w, int bar, bool create)
+{
+    if (bar == SB_CTL)
+        return w->cls && name_eq(w->cls->name, "SCROLLBAR") ? w->ctl : NULL;
+    if (bar != SB_HORZ && bar != SB_VERT)
+        return NULL;
+    if (!w->sb[bar] && create) {
+        w->sb[bar] = RtlAllocateHeap(heap(), HEAP_ZERO_MEMORY, sizeof(struct sbar));
+        if (w->sb[bar]) {
+            w->sb[bar]->vert = bar == SB_VERT;
+            w->sb[bar]->max = 100;
+        }
+    }
+    return w->sb[bar];
+}
+
+DLLEXPORT int WINAPI SetScrollInfo(HWND h, int bar, const SCROLLINFO *si, BOOL redraw)
+{
+    struct wnd *w = wnd_of(h);
+    struct sbar *b = w ? sb_of(w, bar, true) : NULL;
+    if (!b || !si)
+        return 0;
+    if (si->fMask & SIF_RANGE) {
+        b->min = si->nMin;
+        b->max = si->nMax;
+    }
+    if (si->fMask & SIF_PAGE)
+        b->page = (int)si->nPage;
+    if (si->fMask & SIF_POS)
+        b->pos = si->nPos;
+    b->pos = sb_clamp(b, b->pos);
+    if (redraw)
+        sb_redraw(w, bar);
+    return b->pos;
+}
+
+DLLEXPORT BOOL WINAPI GetScrollInfo(HWND h, int bar, SCROLLINFO *si)
+{
+    struct wnd *w = wnd_of(h);
+    struct sbar *b = w ? sb_of(w, bar, false) : NULL;
+    if (!b || !si)
+        return 0;
+    if (si->fMask & SIF_RANGE) {
+        si->nMin = b->min;
+        si->nMax = b->max;
+    }
+    if (si->fMask & SIF_PAGE)
+        si->nPage = (unsigned)b->page;
+    if (si->fMask & SIF_POS)
+        si->nPos = b->pos;
+    if (si->fMask & SIF_TRACKPOS)
+        si->nTrackPos = b->tracking ? b->track_pos : b->pos;
+    return 1;
+}
+
+DLLEXPORT int WINAPI SetScrollPos(HWND h, int bar, int pos, BOOL redraw)
+{
+    struct wnd *w = wnd_of(h);
+    struct sbar *b = w ? sb_of(w, bar, true) : NULL;
+    if (!b)
+        return 0;
+    int old = b->pos;
+    b->pos = sb_clamp(b, pos);
+    if (redraw)
+        sb_redraw(w, bar);
+    return old;
+}
+
+DLLEXPORT int WINAPI GetScrollPos(HWND h, int bar)
+{
+    struct wnd *w = wnd_of(h);
+    struct sbar *b = w ? sb_of(w, bar, false) : NULL;
+    return b ? b->pos : 0;
+}
+
+DLLEXPORT BOOL WINAPI SetScrollRange(HWND h, int bar, int min, int max, BOOL redraw)
+{
+    SCROLLINFO si = { sizeof(si), SIF_RANGE, min, max, 0, 0, 0 };
+    struct wnd *w = wnd_of(h);
+    if (!w || !sb_of(w, bar, true))
+        return 0;
+    SetScrollInfo(h, bar, &si, redraw);
+    return 1;
+}
+
+DLLEXPORT BOOL WINAPI GetScrollRange(HWND h, int bar, int *min, int *max)
+{
+    struct wnd *w = wnd_of(h);
+    struct sbar *b = w ? sb_of(w, bar, false) : NULL;
+    *min = b ? b->min : 0;
+    *max = b ? b->max : 0;
+    return b != NULL;
+}
+
+DLLEXPORT BOOL WINAPI ShowScrollBar(HWND h, int bar, BOOL show)
+{
+    (void)bar; (void)show;                  /* bars come from the window style */
+    return wnd_of(h) != NULL;
+}
+
+DLLEXPORT BOOL WINAPI EnableScrollBar(HWND h, unsigned bar, unsigned arrows)
+{
+    (void)bar; (void)arrows;
+    return wnd_of(h) != NULL;
+}
+
+/* A top-level window's bar rectangle in its buffer (false: no such bar). */
+static bool sb_window_rect(struct wnd *w, int bar, RECT *r)
+{
+    if (w->parent || !(w->style & (bar == SB_VERT ? WS_VSCROLL : WS_HSCROLL)))
+        return false;
+    int cw = w->rect.right - w->rect.left, ch = w->rect.bottom - w->rect.top;
+    if (bar == SB_VERT)
+        *r = (RECT){ cw, w->menu_h, cw + SB_ARROW, w->menu_h + ch };
+    else
+        *r = (RECT){ 0, w->menu_h + ch, cw, w->menu_h + ch + SB_ARROW };
+    return true;
+}
+
+static void sb_window_draw(struct wnd *top)
+{
+    for (int bar = SB_HORZ; bar <= SB_VERT; bar++) {
+        RECT r;
+        if (!sb_window_rect(top, bar, &r))
+            continue;
+        struct sbar *b = sb_of(top, bar, true);
+        HANDLE dc = b ? NovaGdiCreateSurfaceDC(top->px, top->buf_w, top->buf_h, top->buf_w, 0, 0, NULL)
+                      : NULL;
+        if (!dc)
+            continue;
+        sb_paint(dc, r, b);
+        if ((top->style & WS_VSCROLL) && (top->style & WS_HSCROLL) && bar == SB_VERT) {
+            RECT corner = { r.left, r.bottom, r.right, r.bottom + SB_ARROW };
+            sb_fill(dc, corner, 0xF0F0F0);
+        }
+        DeleteDC(dc);
+    }
+}
+
+static void sb_redraw(struct wnd *w, int bar)
+{
+    if (bar == SB_CTL)
+        invalidate(w, NULL, true);
+    else if (!w->parent)
+        present(w);
+}
+
+/* Mouse on a top-level window's own bars. Returns true if it took the event. */
+static struct { struct wnd *w; int bar; } sb_drag;
+
+static bool sb_window_mouse(struct wnd *w, unsigned type, int x, int y)
+{
+    unsigned msg_of[2] = { WM_HSCROLL, WM_VSCROLL };
+    if (sb_drag.w == w) {
+        struct sbar *b = sb_of(w, sb_drag.bar, false);
+        RECT r;
+        if (!b || !sb_window_rect(w, sb_drag.bar, &r)) {
+            sb_drag.w = NULL;
+            return false;
+        }
+        int len = b->vert ? r.bottom - r.top : r.right - r.left;
+        int p = (b->vert ? y - r.top : x - r.left) - b->drag_off;
+        b->track_pos = sb_pos_at(b, len, p);
+        if (type == EV_MOUSE_UP) {
+            b->tracking = false;
+            sb_drag.w = NULL;
+            post(w, msg_of[sb_drag.bar], (WPARAM)(SB_THUMBPOSITION | ((b->track_pos & 0xFFFF) << 16)), 0);
+            post(w, msg_of[sb_drag.bar], SB_ENDSCROLL, 0);
+        } else {
+            post(w, msg_of[sb_drag.bar], (WPARAM)(SB_THUMBTRACK | ((b->track_pos & 0xFFFF) << 16)), 0);
+            present(w);
+        }
+        return true;
+    }
+    for (int bar = SB_HORZ; bar <= SB_VERT; bar++) {
+        RECT r;
+        if (!sb_window_rect(w, bar, &r) || x < r.left || x >= r.right || y < r.top || y >= r.bottom)
+            continue;
+        if (type != EV_MOUSE_DOWN)
+            return true;
+        struct sbar *b = sb_of(w, bar, true);
+        if (!b)
+            return true;
+        int off = 0, code = sb_hit(b, r, x, y, &off);
+        if (code == SB_THUMBTRACK) {
+            b->tracking = true;
+            b->track_pos = b->pos;
+            b->drag_off = off;
+            sb_drag.w = w;
+            sb_drag.bar = bar;
+        } else if (code >= 0) {
+            post(w, msg_of[bar], (WPARAM)code, 0);
+            post(w, msg_of[bar], SB_ENDSCROLL, 0);
+        }
+        return true;
+    }
+    return false;
+}
+
+/* The SCROLLBAR control (SBS_VERT or horizontal): reports to its parent. */
+static LRESULT WINAPI scrollbar_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    struct wnd *w = wnd_of(h);
+    struct sbar *b = w ? w->ctl : NULL;
+    if (!w)
+        return 0;
+    unsigned report = (w->style & SBS_VERT) ? WM_VSCROLL : WM_HSCROLL;
+    switch (msg) {
+    case WM_CREATE:
+        w->ctl = b = RtlAllocateHeap(heap(), HEAP_ZERO_MEMORY, sizeof(*b));
+        if (!b)
+            return -1;
+        b->vert = (w->style & SBS_VERT) != 0;
+        b->max = 100;
+        return 0;
+    case WM_DESTROY:
+        RtlFreeHeap(heap(), 0, b);
+        w->ctl = NULL;
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HANDLE dc = BeginPaint(h, &ps);
+        RECT r;
+        GetClientRect(h, &r);
+        sb_paint(dc, r, b);
+        if (focus_wnd == w) {
+            HANDLE f = CreateSolidBrush(0xD77800);
+            FrameRect(dc, &r, f);
+            DeleteObject(f);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        RECT r;
+        GetClientRect(h, &r);
+        int x = (int16_t)(lp & 0xFFFF), y = (int16_t)((lp >> 16) & 0xFFFF), off = 0;
+        int code = sb_hit(b, r, x, y, &off);
+        if (w->style & WS_TABSTOP)
+            SetFocus(h);
+        if (code == SB_THUMBTRACK) {
+            b->tracking = true;
+            b->track_pos = b->pos;
+            b->drag_off = off;
+            capture = w;
+        } else if (code >= 0 && w->parent) {
+            send(w->parent, report, (WPARAM)code, (LPARAM)w);
+            send(w->parent, report, SB_ENDSCROLL, (LPARAM)w);
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONUP: {
+        if (!b->tracking)
+            return 0;
+        RECT r;
+        GetClientRect(h, &r);
+        int x = (int16_t)(lp & 0xFFFF), y = (int16_t)((lp >> 16) & 0xFFFF);
+        int len = b->vert ? r.bottom : r.right;
+        b->track_pos = sb_pos_at(b, len, (b->vert ? y : x) - b->drag_off);
+        if (msg == WM_LBUTTONUP) {
+            b->tracking = false;
+            capture = NULL;
+            if (w->parent) {
+                send(w->parent, report, (WPARAM)(SB_THUMBPOSITION | ((b->track_pos & 0xFFFF) << 16)), (LPARAM)w);
+                send(w->parent, report, SB_ENDSCROLL, (LPARAM)w);
+            }
+        } else if (w->parent) {
+            send(w->parent, report, (WPARAM)(SB_THUMBTRACK | ((b->track_pos & 0xFFFF) << 16)), (LPARAM)w);
+        }
+        invalidate(w, NULL, true);
+        return 0;
+    }
+    case WM_KEYDOWN: {
+        int code = -1;
+        switch (wp) {
+        case VK_UP_: case VK_LEFT_:    code = SB_LINEUP; break;
+        case VK_DOWN_: case VK_RIGHT_: code = SB_LINEDOWN; break;
+        case 0x21:                     code = SB_PAGEUP; break;      /* VK_PRIOR */
+        case 0x22:                     code = SB_PAGEDOWN; break;    /* VK_NEXT */
+        case VK_HOME_:                 code = SB_TOP; break;
+        case VK_END_:                  code = SB_BOTTOM; break;
+        default: break;
+        }
+        if (code >= 0 && w->parent) {
+            send(w->parent, report, (WPARAM)code, (LPARAM)w);
+            send(w->parent, report, SB_ENDSCROLL, (LPARAM)w);
+        }
+        return 0;
+    }
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        invalidate(w, NULL, true);
+        return 0;
+    default:
+        return DefWindowProcA(h, msg, wp, lp);
+    }
+}
+
+/* ------------------------------------------------------------ string lists
+ *
+ * The items of a LISTBOX or COMBOBOX: text + item data, LBS_SORT/CBS_SORT
+ * keeps them sorted (case-insensitive, like Windows). */
+
+struct sitem { char *text; ULONG_PTR data; };
+
+struct slist {
+    struct sitem *items;
+    int n, cap;
+    int sel, top;                           /* selection (-1: none), first visible */
+    bool sorted;
+};
+
+static int ci_cmp(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+        int x = (unsigned char)(*a >= 'A' && *a <= 'Z' ? *a + 32 : *a);
+        int y = (unsigned char)(*b >= 'A' && *b <= 'Z' ? *b + 32 : *b);
+        if (x != y || !x)
+            return x - y;
+    }
+}
+
+/* Inserts at index (-1 = end, or the sorted place). Returns the index. */
+static int sl_insert(struct slist *l, int at, const char *text)
+{
+    if (l->n == l->cap) {
+        int cap = l->cap ? l->cap * 2 : 16;
+        struct sitem *n = l->items ? RtlReAllocateHeap(heap(), 0, l->items, cap * sizeof(*n))
+                                   : RtlAllocateHeap(heap(), 0, cap * sizeof(*n));
+        if (!n)
+            return -2;                      /* LB_ERRSPACE */
+        l->items = n;
+        l->cap = cap;
+    }
+    size_t len = strlen(text ? text : "");
+    char *copy = RtlAllocateHeap(heap(), 0, len + 1);
+    if (!copy)
+        return -2;
+    memcpy(copy, text ? text : "", len + 1);
+    if (l->sorted && at < 0) {
+        at = 0;
+        while (at < l->n && ci_cmp(l->items[at].text, copy) <= 0)
+            at++;
+    }
+    if (at < 0 || at > l->n)
+        at = l->n;
+    for (int i = l->n; i > at; i--)
+        l->items[i] = l->items[i - 1];
+    l->items[at].text = copy;
+    l->items[at].data = 0;
+    l->n++;
+    if (l->sel >= at)
+        l->sel++;
+    return at;
+}
+
+static int sl_delete(struct slist *l, int at)
+{
+    if (at < 0 || at >= l->n)
+        return -1;
+    RtlFreeHeap(heap(), 0, l->items[at].text);
+    for (int i = at; i + 1 < l->n; i++)
+        l->items[i] = l->items[i + 1];
+    l->n--;
+    if (l->sel == at)
+        l->sel = -1;
+    else if (l->sel > at)
+        l->sel--;
+    if (l->top >= l->n && l->top > 0)
+        l->top = l->n - 1;
+    return l->n;
+}
+
+static void sl_reset(struct slist *l)
+{
+    for (int i = 0; i < l->n; i++)
+        RtlFreeHeap(heap(), 0, l->items[i].text);
+    l->n = 0;
+    l->sel = -1;
+    l->top = 0;
+}
+
+static void sl_free(struct slist *l)
+{
+    sl_reset(l);
+    RtlFreeHeap(heap(), 0, l->items);
+    l->items = NULL;
+    l->cap = 0;
+}
+
+/* First item after `after` (wrapping) whose text starts with (exact: is)
+ * s, case-insensitive; -1 if none. */
+static int sl_find(struct slist *l, int after, const char *s, bool exact)
+{
+    if (!s)
+        return -1;
+    for (int k = 1; k <= l->n; k++) {
+        int i = (after + k + l->n) % l->n;
+        const char *a = l->items[i].text, *b = s;
+        while (*b && *a && (*a | 32) == (*b | 32))
+            a++, b++;
+        if (!*b && (!exact || !*a))
+            return i;
+    }
+    return -1;
+}
+
+/* Messages shared by LISTBOX (LB_*) and COMBOBOX (CB_*): the CB_ codes map
+ * onto the LB_ ones. Returns true if handled (*r = result). */
+#define LB_ADDSTRING     0x0180
+#define LB_INSERTSTRING  0x0181
+#define LB_DELETESTRING  0x0182
+#define LB_RESETCONTENT  0x0184
+#define LB_SETCURSEL     0x0186
+#define LB_GETSEL        0x0187
+#define LB_GETCURSEL     0x0188
+#define LB_GETTEXT       0x0189
+#define LB_GETTEXTLEN    0x018A
+#define LB_GETCOUNT      0x018B
+#define LB_SELECTSTRING  0x018C
+#define LB_GETTOPINDEX   0x018E
+#define LB_FINDSTRING    0x018F
+#define LB_SETTOPINDEX   0x0197
+#define LB_GETITEMDATA   0x0199
+#define LB_SETITEMDATA   0x019A
+#define LB_GETITEMHEIGHT 0x01A1
+#define LB_FINDSTRINGEXACT 0x01A2
+#define LB_ERR (-1)
+
+static bool sl_message(struct slist *l, unsigned msg, WPARAM wp, LPARAM lp, LRESULT *r)
+{
+    int i = (int)(LONG)wp;
+    switch (msg) {
+    case LB_ADDSTRING:     *r = sl_insert(l, -1, (const char *)lp); return true;
+    case LB_INSERTSTRING:  *r = sl_insert(l, i < 0 ? l->n : i, (const char *)lp); return true;
+    case LB_DELETESTRING:  *r = sl_delete(l, i); return true;
+    case LB_RESETCONTENT:  sl_reset(l); *r = 0; return true;
+    case LB_GETCOUNT:      *r = l->n; return true;
+    case LB_GETCURSEL:     *r = l->sel; return true;
+    case LB_SETCURSEL:
+        l->sel = i >= 0 && i < l->n ? i : -1;
+        *r = i >= 0 && i < l->n ? i : LB_ERR;
+        return true;
+    case LB_GETSEL:        *r = i >= 0 && i < l->n ? i == l->sel : LB_ERR; return true;
+    case LB_GETTEXT:
+        if (i < 0 || i >= l->n) { *r = LB_ERR; return true; }
+        copy_str((char *)lp, l->items[i].text, strlen(l->items[i].text) + 1);
+        *r = (LRESULT)strlen(l->items[i].text);
+        return true;
+    case LB_GETTEXTLEN:    *r = i >= 0 && i < l->n ? (LRESULT)strlen(l->items[i].text) : LB_ERR; return true;
+    case LB_FINDSTRING:
+    case LB_FINDSTRINGEXACT:
+        *r = l->n ? sl_find(l, i < 0 ? -1 : i, (const char *)lp, msg == LB_FINDSTRINGEXACT) : LB_ERR;
+        return true;
+    case LB_SELECTSTRING: {
+        int k = l->n ? sl_find(l, i < 0 ? -1 : i, (const char *)lp, false) : -1;
+        if (k >= 0)
+            l->sel = k;
+        *r = k;
+        return true;
+    }
+    case LB_GETITEMDATA:   *r = i >= 0 && i < l->n ? (LRESULT)l->items[i].data : LB_ERR; return true;
+    case LB_SETITEMDATA:
+        if (i < 0 || i >= l->n) { *r = LB_ERR; return true; }
+        l->items[i].data = (ULONG_PTR)lp;
+        *r = 0;
+        return true;
+    case LB_GETTOPINDEX:   *r = l->top; return true;
+    case LB_SETTOPINDEX:
+        if (i < 0 || (i >= l->n && l->n)) { *r = LB_ERR; return true; }
+        l->top = i;
+        *r = 0;
+        return true;
+    case LB_GETITEMHEIGHT: *r = 16; return true;
+    default:
+        return false;
+    }
+}
+
+/* Draws rows [top, top + rows) of l into r; sel highlighted. */
+static void sl_paint(HANDLE dc, RECT r, struct slist *l, int hot, bool focus)
+{
+    int rows = (int)(r.bottom - r.top) / 16;
+    SetBkMode(dc, 1);
+    for (int k = 0; k < rows && l->top + k < l->n; k++) {
+        int i = l->top + k;
+        RECT row = { r.left, r.top + k * 16, r.right, r.top + (k + 1) * 16 };
+        if (i == hot) {
+            sb_fill(dc, row, focus ? 0xD77800 : 0xD9D9D9);
+            SetTextColor(dc, focus ? 0xFFFFFF : 0x000000);
+        } else {
+            SetTextColor(dc, 0x000000);
+        }
+        RECT t = { row.left + 3, row.top, row.right - 2, row.bottom };
+        DrawTextA(dc, l->items[i].text, -1, &t, DT_SINGLELINE | DT_NOPREFIX);
+    }
+}
+
+/* Keeps item i visible in a list of `rows` rows. */
+static void sl_show(struct slist *l, int i, int rows)
+{
+    if (rows < 1)
+        rows = 1;
+    if (i < l->top)
+        l->top = i;
+    if (i >= l->top + rows)
+        l->top = i - rows + 1;
+    int max_top = l->n - rows > 0 ? l->n - rows : 0;
+    if (l->top > max_top)
+        l->top = max_top;
+    if (l->top < 0)
+        l->top = 0;
+}
+
+/* Selection after a navigation key (VK code), or -2 if not one. */
+static int sl_nav(struct slist *l, unsigned vk, int rows)
+{
+    if (!l->n)
+        return -2;
+    int s = l->sel < 0 ? -1 : l->sel;
+    switch (vk) {
+    case VK_UP_:   return s <= 0 ? 0 : s - 1;
+    case VK_DOWN_: return s + 1 >= l->n ? l->n - 1 : s + 1;
+    case VK_HOME_: return 0;
+    case VK_END_:  return l->n - 1;
+    case 0x21:     return s - rows < 0 ? 0 : s - rows;               /* PgUp */
+    case 0x22:     return s + rows >= l->n ? l->n - 1 : s + rows;    /* PgDn */
+    default:       return -2;
+    }
+}
+
+/* ------------------------------------------------------------ LISTBOX
+ *
+ * Single selection; LBS_NOTIFY sends LBN_SELCHANGE / LBN_DBLCLK (double
+ * click, or Enter is left to the dialog); LBS_SORT; WS_VSCROLL draws a bar
+ * inside the box that scrolls it. Typing a letter selects the next item
+ * starting with it. Not supported: multiple selection, owner draw,
+ * multiple columns. */
+
+#define LBS_NOTIFY 0x0001
+#define LBS_SORT   0x0002
+#define LBN_SELCHANGE 1
+#define LBN_DBLCLK    2
+
+struct listbox {
+    struct slist l;
+    struct sbar sb;
+    bool dragging_thumb;
+};
+
+static struct listbox *listbox_of(struct wnd *w) { return w ? (struct listbox *)w->ctl : NULL; }
+
+static int lb_rows(struct wnd *w)
+{
+    int h = (int)(w->rect.bottom - w->rect.top) - 4;
+    return h / 16 > 0 ? h / 16 : 1;
+}
+
+static bool lb_has_bar(struct wnd *w)
+{
+    struct listbox *b = listbox_of(w);
+    return (w->style & WS_VSCROLL) && b->l.n > lb_rows(w);
+}
+
+static void lb_notify(struct wnd *w, unsigned code)
+{
+    if ((w->style & LBS_NOTIFY) && w->parent)
+        send(w->parent, WM_COMMAND, (WPARAM)((w->id & 0xFFFF) | (code << 16)), (LPARAM)w);
+}
+
+static void lb_select(struct wnd *w, int i, bool notify)
+{
+    struct listbox *b = listbox_of(w);
+    if (i < 0 || i >= b->l.n)
+        return;
+    bool changed = b->l.sel != i;
+    b->l.sel = i;
+    sl_show(&b->l, i, lb_rows(w));
+    invalidate(w, NULL, true);
+    if (changed && notify)
+        lb_notify(w, LBN_SELCHANGE);
+}
+
+static RECT lb_bar_rect(struct wnd *w)
+{
+    RECT r;
+    GetClientRect(w, &r);
+    return (RECT){ r.right - 1 - SB_ARROW, 1, r.right - 1, r.bottom - 1 };
+}
+
+static void lb_sync_bar(struct wnd *w)
+{
+    struct listbox *b = listbox_of(w);
+    b->sb.vert = true;
+    b->sb.min = 0;
+    b->sb.max = b->l.n - 1;
+    b->sb.page = lb_rows(w);
+    b->sb.pos = b->l.top;
+}
+
+static LRESULT WINAPI listbox_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    struct wnd *w = wnd_of(h);
+    struct listbox *b = listbox_of(w);
+    if (!w)
+        return 0;
+    LRESULT r;
+    if (b && sl_message(&b->l, msg, wp, lp, &r)) {
+        if (msg == LB_SETCURSEL && r >= 0)
+            sl_show(&b->l, (int)r, lb_rows(w));
+        if (msg != LB_GETCOUNT && msg != LB_GETCURSEL && msg != LB_GETTEXT &&
+            msg != LB_GETTEXTLEN && msg != LB_GETITEMDATA && msg != LB_GETTOPINDEX &&
+            msg != LB_FINDSTRING && msg != LB_FINDSTRINGEXACT && msg != LB_GETSEL &&
+            msg != LB_GETITEMHEIGHT)
+            invalidate(w, NULL, true);
+        return r;
+    }
+    switch (msg) {
+    case WM_CREATE:
+        w->ctl = b = RtlAllocateHeap(heap(), HEAP_ZERO_MEMORY, sizeof(*b));
+        if (!b)
+            return -1;
+        b->l.sel = -1;
+        b->l.sorted = (w->style & LBS_SORT) != 0;
+        return 0;
+    case WM_DESTROY:
+        sl_free(&b->l);
+        RtlFreeHeap(heap(), 0, b);
+        w->ctl = NULL;
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HANDLE dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        FillRect(dc, &rc, (HANDLE)(ULONG_PTR)(5 + 1));
+        HANDLE border = CreateSolidBrush(focus_wnd == w ? 0xD77800 : 0x7A7A7A);
+        FrameRect(dc, &rc, border);
+        DeleteObject(border);
+        bool bar = lb_has_bar(w);
+        RECT items = { 1, 2, rc.right - 1 - (bar ? SB_ARROW : 0), rc.bottom - 2 };
+        sl_paint(dc, items, &b->l, b->l.sel, focus_wnd == w);
+        if (bar) {
+            lb_sync_bar(w);
+            sb_paint(dc, lb_bar_rect(w), &b->sb);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        invalidate(w, NULL, true);
+        return 0;
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK: {
+        SetFocus(h);
+        int x = (int16_t)(lp & 0xFFFF), y = (int16_t)((lp >> 16) & 0xFFFF);
+        if (lb_has_bar(w)) {
+            RECT br = lb_bar_rect(w);
+            if (x >= br.left) {
+                lb_sync_bar(w);
+                int off = 0, code = sb_hit(&b->sb, br, x, y, &off), rows = lb_rows(w);
+                int top = b->l.top;
+                if (code == SB_LINEUP) top--;
+                else if (code == SB_LINEDOWN) top++;
+                else if (code == SB_PAGEUP) top -= rows;
+                else if (code == SB_PAGEDOWN) top += rows;
+                else if (code == SB_THUMBTRACK) {
+                    b->sb.drag_off = off;
+                    b->dragging_thumb = true;
+                    capture = w;
+                }
+                int max_top = b->l.n - rows;
+                b->l.top = top < 0 ? 0 : top > max_top ? max_top : top;
+                invalidate(w, NULL, true);
+                return 0;
+            }
+        }
+        int i = b->l.top + (y - 2) / 16;
+        if (y >= 2 && i < b->l.n) {
+            lb_select(w, i, true);
+            if (msg == WM_LBUTTONDBLCLK)
+                lb_notify(w, LBN_DBLCLK);
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONUP:
+        if (b->dragging_thumb) {
+            RECT br = lb_bar_rect(w);
+            int y = (int16_t)((lp >> 16) & 0xFFFF);
+            lb_sync_bar(w);
+            b->l.top = sb_pos_at(&b->sb, br.bottom - br.top, y - br.top - b->sb.drag_off);
+            sl_show(&b->l, b->l.top, 1);
+            if (b->l.top > b->l.n - lb_rows(w))
+                b->l.top = b->l.n - lb_rows(w) > 0 ? b->l.n - lb_rows(w) : 0;
+            if (msg == WM_LBUTTONUP) {
+                b->dragging_thumb = false;
+                capture = NULL;
+            }
+            invalidate(w, NULL, true);
+        }
+        return 0;
+    case WM_KEYDOWN: {
+        int i = sl_nav(&b->l, (unsigned)wp, lb_rows(w));
+        if (i >= 0)
+            lb_select(w, i, true);
+        return 0;
+    }
+    case WM_CHAR:
+        if (wp > ' ' && wp < 0x7F) {
+            char s[2] = { (char)wp, 0 };
+            int i = sl_find(&b->l, b->l.sel, s, false);
+            if (i >= 0)
+                lb_select(w, i, true);
+        }
+        return 0;
+    default:
+        return DefWindowProcA(h, msg, wp, lp);
+    }
+}
+
+/* ------------------------------------------------------------ COMBOBOX
+ *
+ * CBS_DROPDOWNLIST (a list to pick from) and CBS_DROPDOWN (the same with
+ * editable text: typing replaces/extends it, Backspace deletes). The window
+ * is one row high; the rest of its height (from CreateWindow / the dialog
+ * template, as on Windows) is the drop-down list, drawn over the window
+ * like an open menu. F4 or Alt+Down opens it, arrows move, Enter takes,
+ * Esc cancels; the mouse works too. Closed, Up/Down change the selection.
+ * Notifications: CBN_SELCHANGE, CBN_DROPDOWN, CBN_CLOSEUP, CBN_EDITCHANGE,
+ * CBN_SELENDOK. CBS_SIMPLE is drawn like CBS_DROPDOWN. */
+
+#define CBS_SIMPLE       0x0001
+#define CBS_DROPDOWN     0x0002
+#define CBS_DROPDOWNLIST 0x0003
+#define CBS_SORT         0x0100
+#define CB_GETEDITSEL    0x0140
+#define CB_LIMITTEXT     0x0141
+#define CB_SETEDITSEL    0x0142
+#define CB_ADDSTRING     0x0143
+#define CB_DELETESTRING  0x0144
+#define CB_GETCOUNT      0x0146
+#define CB_GETCURSEL     0x0147
+#define CB_GETLBTEXT     0x0148
+#define CB_GETLBTEXTLEN  0x0149
+#define CB_INSERTSTRING  0x014A
+#define CB_RESETCONTENT  0x014B
+#define CB_FINDSTRING    0x014C
+#define CB_SELECTSTRING  0x014D
+#define CB_SETCURSEL     0x014E
+#define CB_SHOWDROPDOWN  0x014F
+#define CB_GETITEMDATA   0x0150
+#define CB_SETITEMDATA   0x0151
+#define CB_GETDROPPEDSTATE 0x0157
+#define CB_FINDSTRINGEXACT 0x0158
+#define CB_GETITEMHEIGHT 0x0154
+#define CB_GETTOPINDEX   0x015B
+#define CB_SETTOPINDEX   0x015C
+#define CBN_SELCHANGE  1
+#define CBN_EDITCHANGE 5
+#define CBN_DROPDOWN   7
+#define CBN_CLOSEUP    8
+#define CBN_SELENDOK   9
+#define CBN_SELENDCANCEL 10
+#define CB_ROW 24
+#define WM_GETDLGCODE  0x0087
+#define DLGC_WANTALLKEYS 0x0004
+
+struct combo {
+    struct slist l;
+    int drop_h;                             /* list height below the window */
+    bool dropped;
+    int hot;                                /* highlighted item while dropped */
+    char text[128];                         /* CBS_DROPDOWN: the edit text */
+};
+
+static struct wnd *dropped_combo;
+
+static struct combo *combo_of(struct wnd *w) { return w ? (struct combo *)w->ctl : NULL; }
+static bool combo_list_only(struct wnd *w) { return (w->style & 3) == CBS_DROPDOWNLIST; }
+
+static void combo_notify(struct wnd *w, unsigned code)
+{
+    if (w->parent)
+        send(w->parent, WM_COMMAND, (WPARAM)((w->id & 0xFFFF) | (code << 16)), (LPARAM)w);
+}
+
+/* The drop-down list in the top-level buffer. */
+static RECT combo_drop_rect(struct wnd *w)
+{
+    struct combo *c = combo_of(w);
+    struct wnd *top = top_of(w);
+    RECT s = surface_rect(w);
+    int rows = c->drop_h / 16;
+    if (rows > c->l.n) rows = c->l.n;
+    if (rows < 1) rows = 1;
+    RECT r = { s.left, s.bottom, s.right, s.bottom + rows * 16 + 4 };
+    if (r.bottom > top->buf_h) {                    /* no room below: open upwards */
+        r.bottom = s.top;
+        r.top = s.top - (rows * 16 + 4);
+    }
+    return r;
+}
+
+static int combo_drop_rows(struct wnd *w)
+{
+    RECT r = combo_drop_rect(w);
+    return (int)(r.bottom - r.top - 4) / 16;
+}
+
+static void combo_set_sel(struct wnd *w, int i, bool notify)
+{
+    struct combo *c = combo_of(w);
+    if (i < -1 || i >= c->l.n)
+        return;
+    bool changed = c->l.sel != i;
+    c->l.sel = i;
+    if (!combo_list_only(w))
+        copy_str(c->text, i >= 0 ? c->l.items[i].text : "", sizeof(c->text));
+    invalidate(w, NULL, true);
+    if (changed && notify)
+        combo_notify(w, CBN_SELCHANGE);
+}
+
+static void combo_show(struct wnd *w, bool show)
+{
+    struct combo *c = combo_of(w);
+    if (c->dropped == show)
+        return;
+    if (show) {
+        if (dropped_combo && dropped_combo != w && wnd_of(dropped_combo))
+            combo_show(dropped_combo, false);
+        combo_notify(w, CBN_DROPDOWN);
+        c->dropped = true;
+        c->hot = c->l.sel;
+        dropped_combo = w;
+        sl_show(&c->l, c->hot < 0 ? 0 : c->hot, combo_drop_rows(w));
+        invalidate(w, NULL, true);           /* no selection highlight while open */
+        present(top_of(w));
+    } else {
+        c->dropped = false;
+        if (dropped_combo == w)
+            dropped_combo = NULL;
+        invalidate(top_of(w), NULL, true);   /* repaint what the list covered */
+        combo_notify(w, CBN_CLOSEUP);
+    }
+}
+
+/* Closes the list, taking the highlighted item (ok) or not. */
+static void combo_close(struct wnd *w, bool ok)
+{
+    struct combo *c = combo_of(w);
+    int hot = c->hot;
+    combo_show(w, false);
+    if (ok && hot >= 0) {
+        combo_notify(w, CBN_SELENDOK);
+        combo_set_sel(w, hot, true);
+    } else {
+        combo_notify(w, CBN_SELENDCANCEL);
+    }
+}
+
+/* Called by present(): the open list over everything else. */
+static void combo_draw_drop(struct wnd *top)
+{
+    struct wnd *w = dropped_combo;
+    if (!w || !wnd_of(w) || top_of(w) != top)
+        return;
+    struct combo *c = combo_of(w);
+    RECT r = combo_drop_rect(w);
+    HANDLE dc = NovaGdiCreateSurfaceDC(top->px, top->buf_w, top->buf_h, top->buf_w, 0, 0, NULL);
+    if (!dc)
+        return;
+    sb_fill(dc, r, 0xFFFFFF);
+    HANDLE border = CreateSolidBrush(0x7A7A7A);
+    FrameRect(dc, &r, border);
+    DeleteObject(border);
+    RECT items = { r.left + 1, r.top + 2, r.right - 1, r.bottom - 2 };
+    sl_paint(dc, items, &c->l, c->hot, true);
+    DeleteDC(dc);
+}
+
+/* Mouse while a list is open: inside it picks, elsewhere closes. */
+static bool combo_mouse(struct wnd *top, unsigned type, int x, int y)
+{
+    struct wnd *w = dropped_combo;
+    if (!w || !wnd_of(w) || top_of(w) != top)
+        return false;
+    struct combo *c = combo_of(w);
+    RECT r = combo_drop_rect(w), s = surface_rect(w);
+    bool in_list = x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+    int i = c->l.top + (y - (int)r.top - 2) / 16;
+    if (in_list && (y - (int)r.top - 2) >= 0 && i < c->l.n) {
+        if (type == EV_MOUSE_MOVE && i != c->hot) {
+            c->hot = i;
+            present(top);
+        } else if (type == EV_MOUSE_UP && i == c->hot) {
+            combo_close(w, true);
+        } else if (type == EV_MOUSE_DOWN) {
+            c->hot = i;
+        }
+        return true;
+    }
+    if (type == EV_MOUSE_DOWN) {
+        bool on_combo = x >= s.left && x < s.right && y >= s.top && y < s.bottom;
+        combo_close(w, false);
+        (void)on_combo;
+        return true;                        /* the click only closes the list */
+    }
+    return in_list || (x >= s.left && x < s.right && y >= s.top && y < s.bottom);
+}
+
+static LRESULT WINAPI combo_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    struct wnd *w = wnd_of(h);
+    struct combo *c = combo_of(w);
+    if (!w)
+        return 0;
+    if (c && msg >= CB_GETEDITSEL && msg <= CB_SETTOPINDEX) {
+        static const unsigned to_lb[] = {
+            [CB_ADDSTRING - CB_GETEDITSEL] = LB_ADDSTRING,
+            [CB_DELETESTRING - CB_GETEDITSEL] = LB_DELETESTRING,
+            [CB_GETCOUNT - CB_GETEDITSEL] = LB_GETCOUNT,
+            [CB_GETCURSEL - CB_GETEDITSEL] = LB_GETCURSEL,
+            [CB_GETLBTEXT - CB_GETEDITSEL] = LB_GETTEXT,
+            [CB_GETLBTEXTLEN - CB_GETEDITSEL] = LB_GETTEXTLEN,
+            [CB_INSERTSTRING - CB_GETEDITSEL] = LB_INSERTSTRING,
+            [CB_RESETCONTENT - CB_GETEDITSEL] = LB_RESETCONTENT,
+            [CB_FINDSTRING - CB_GETEDITSEL] = LB_FINDSTRING,
+            [CB_SELECTSTRING - CB_GETEDITSEL] = LB_SELECTSTRING,
+            [CB_GETITEMDATA - CB_GETEDITSEL] = LB_GETITEMDATA,
+            [CB_SETITEMDATA - CB_GETEDITSEL] = LB_SETITEMDATA,
+            [CB_FINDSTRINGEXACT - CB_GETEDITSEL] = LB_FINDSTRINGEXACT,
+            [CB_GETITEMHEIGHT - CB_GETEDITSEL] = LB_GETITEMHEIGHT,
+            [CB_GETTOPINDEX - CB_GETEDITSEL] = LB_GETTOPINDEX,
+            [CB_SETTOPINDEX - CB_GETEDITSEL] = LB_SETTOPINDEX,
+        };
+        switch (msg) {
+        case CB_SETCURSEL: {
+            int i = (int)(LONG)wp;
+            combo_set_sel(w, i >= 0 && i < c->l.n ? i : -1, false);
+            return i >= 0 && i < c->l.n ? i : LB_ERR;
+        }
+        case CB_SHOWDROPDOWN:
+            combo_show(w, wp != 0);
+            return 1;
+        case CB_GETDROPPEDSTATE:
+            return c->dropped;
+        case CB_LIMITTEXT:
+        case CB_SETEDITSEL:
+            return 1;
+        case CB_GETEDITSEL:
+            return 0;
+        default:
+            break;
+        }
+        unsigned lbm = to_lb[msg - CB_GETEDITSEL];
+        LRESULT r;
+        if (lbm && sl_message(&c->l, lbm, wp, lp, &r)) {
+            if (msg == CB_SELECTSTRING && r >= 0)
+                combo_set_sel(w, (int)r, false);
+            if (msg == CB_RESETCONTENT && !combo_list_only(w))
+                c->text[0] = 0;
+            invalidate(w, NULL, true);
+            return r;
+        }
+        return LB_ERR;
+    }
+    switch (msg) {
+    case WM_CREATE: {
+        w->ctl = c = RtlAllocateHeap(heap(), HEAP_ZERO_MEMORY, sizeof(*c));
+        if (!c)
+            return -1;
+        c->l.sel = -1;
+        c->hot = -1;
+        c->l.sorted = (w->style & CBS_SORT) != 0;
+        int height = w->rect.bottom - w->rect.top;
+        c->drop_h = height > CB_ROW ? height - CB_ROW : 6 * 16;
+        w->rect.bottom = w->rect.top + CB_ROW;       /* the list is not part of the window */
+        return 0;
+    }
+    case WM_DESTROY:
+        if (dropped_combo == w)
+            dropped_combo = NULL;
+        sl_free(&c->l);
+        RtlFreeHeap(heap(), 0, c);
+        w->ctl = NULL;
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HANDLE dc = BeginPaint(h, &ps);
+        RECT r;
+        GetClientRect(h, &r);
+        bool list = combo_list_only(w);
+        FillRect(dc, &r, (HANDLE)(ULONG_PTR)(list ? 15 + 1 : 5 + 1));
+        HANDLE border = CreateSolidBrush(focus_wnd == w ? 0xD77800 : 0x7A7A7A);
+        FrameRect(dc, &r, border);
+        DeleteObject(border);
+        RECT btn = { r.right - 18, 1, r.right - 1, r.bottom - 1 };
+        sb_arrow(dc, btn, true, true);
+        const char *t = list ? (c->l.sel >= 0 ? c->l.items[c->l.sel].text : "") : c->text;
+        RECT tr = { 4, 0, r.right - 20, r.bottom };
+        if (list && focus_wnd == w && !c->dropped) {
+            RECT hl = { 2, 2, r.right - 20, r.bottom - 2 };
+            sb_fill(dc, hl, 0xD77800);
+            SetTextColor(dc, 0xFFFFFF);
+        } else {
+            SetTextColor(dc, 0x000000);
+        }
+        SetBkMode(dc, 1);
+        DrawTextA(dc, t, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        if (!list && focus_wnd == w)                 /* caret at the end */
+            PatBlt(dc, 4 + (int)strlen(c->text) * 8, (int)(r.bottom - 16) / 2, 1, 16, 0x00000042u);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        if (msg == WM_KILLFOCUS && c->dropped)
+            combo_close(w, false);
+        invalidate(w, NULL, true);
+        return 0;
+    case WM_LBUTTONDOWN:
+        SetFocus(h);
+        combo_show(w, !c->dropped);
+        return 0;
+    case WM_GETDLGCODE:
+        return c->dropped ? DLGC_WANTALLKEYS : 0;
+    case WM_SYSKEYDOWN:
+        if (wp == VK_DOWN_ || wp == VK_UP_) {        /* Alt+Down / Alt+Up */
+            if (c->dropped)
+                combo_close(w, true);
+            else
+                combo_show(w, true);
+            return 0;
+        }
+        return DefWindowProcA(h, msg, wp, lp);
+    case WM_KEYDOWN:
+        if (wp == 0x73) {                            /* F4 */
+            if (c->dropped)
+                combo_close(w, true);
+            else
+                combo_show(w, true);
+            return 0;
+        }
+        if (c->dropped) {
+            if (wp == VK_RETURN) {
+                combo_close(w, true);
+            } else if (wp == VK_ESCAPE) {
+                combo_close(w, false);
+            } else {
+                struct slist tmp = c->l;
+                tmp.sel = c->hot;
+                int i = sl_nav(&tmp, (unsigned)wp, combo_drop_rows(w));
+                if (i >= 0) {
+                    c->hot = i;
+                    sl_show(&c->l, i, combo_drop_rows(w));
+                    present(top_of(w));
+                }
+            }
+            return 0;
+        }
+        {
+            int i = sl_nav(&c->l, (unsigned)wp, 1);
+            if (i >= 0 && (wp == VK_UP_ || wp == VK_DOWN_ || wp == VK_HOME_ || wp == VK_END_))
+                combo_set_sel(w, i, true);
+        }
+        return 0;
+    case WM_CHAR:
+        if (c->dropped && (wp == '\r' || wp == 27))
+            return 0;                                /* done at WM_KEYDOWN */
+        if (combo_list_only(w)) {
+            if (wp > ' ' && wp < 0x7F) {             /* first letter */
+                char s[2] = { (char)wp, 0 };
+                int i = sl_find(&c->l, c->dropped ? c->hot : c->l.sel, s, false);
+                if (i >= 0) {
+                    if (c->dropped) {
+                        c->hot = i;
+                        sl_show(&c->l, i, combo_drop_rows(w));
+                        present(top_of(w));
+                    } else {
+                        combo_set_sel(w, i, true);
+                    }
+                }
+            }
+            return 0;
+        }
+        {
+            size_t n = strlen(c->text);
+            if (wp == '\b' && n)
+                c->text[n - 1] = 0;
+            else if (wp >= ' ' && wp < 0x7F && n + 1 < sizeof(c->text))
+                c->text[n] = (char)wp, c->text[n + 1] = 0;
+            else
+                return 0;
+            c->l.sel = -1;
+            invalidate(w, NULL, true);
+            combo_notify(w, CBN_EDITCHANGE);
+        }
+        return 0;
+    case WM_SETTEXT:
+        if (combo_list_only(w)) {
+            int i = c->l.n ? sl_find(&c->l, -1, (const char *)lp, true) : -1;
+            combo_set_sel(w, i, false);
+            return i >= 0;
+        }
+        copy_str(c->text, lp ? (const char *)lp : "", sizeof(c->text));
+        invalidate(w, NULL, true);
+        return 1;
+    case WM_GETTEXT: {
+        const char *t = combo_list_only(w) ? (c->l.sel >= 0 ? c->l.items[c->l.sel].text : "") : c->text;
+        if (!wp)
+            return 0;
+        copy_str((char *)lp, t, (size_t)wp);
+        return (LRESULT)strlen((char *)lp);
+    }
+    case WM_GETTEXTLENGTH:
+        return (LRESULT)strlen(combo_list_only(w) ? (c->l.sel >= 0 ? c->l.items[c->l.sel].text : "") : c->text);
     default:
         return DefWindowProcA(h, msg, wp, lp);
     }
@@ -2822,6 +4172,12 @@ static HWND create_dialog(const BYTE *t, HWND parent, DLGPROC proc, LPARAM param
             cname = "EDIT";
         else if (atom == 0x82)
             cname = "STATIC";
+        else if (atom == 0x83)
+            cname = "LISTBOX";
+        else if (atom == 0x84)
+            cname = "SCROLLBAR";
+        else if (atom == 0x85)
+            cname = "COMBOBOX";
         else if (atom) {
             log_line("user32: dialog control class not supported, shown as STATIC\n", NULL, NULL);
             cname = "STATIC";
@@ -2900,6 +4256,12 @@ DLLEXPORT BOOL WINAPI IsDialogMessageA(HWND h, MSG *m)
     struct wnd *f = focus_wnd && wnd_of(focus_wnd) && top_of(focus_wnd) == dlg ? focus_wnd : NULL;
     bool want_return = f && f->cls && name_eq(f->cls->name, "EDIT") && (f->style & ES_WANTRETURN);
     bool in_edit = f && f->cls && name_eq(f->cls->name, "EDIT");
+    if (f && (m->message == WM_KEYDOWN || m->message == WM_CHAR) &&
+        (send(f, WM_GETDLGCODE, m->wParam, (LPARAM)m) & DLGC_WANTALLKEYS)) {
+        TranslateMessage(m);                /* e.g. an open combo box list */
+        DispatchMessageA(m);
+        return 1;
+    }
     if (m->message == WM_KEYDOWN && !(GetKeyState(VK_CONTROL_) & 0x8000)) {
         if (m->wParam == VK_TAB_) {
             struct wnd *n = (GetKeyState(VK_SHIFT_) & 0x8000) ? prev_tabstop(dlg, f) : next_tabstop(dlg, f);

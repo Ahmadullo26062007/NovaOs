@@ -104,7 +104,7 @@ if [ "$ok" = 1 ] && { [ -n "${KEYS:-}" ] || [ -n "${MON_CMDS:-}" ]; }; then
                         grep -qF -- "${c#wait }" "$SERIAL" && break
                         sleep 0.25
                     done ;;
-                sendkey\ *) monitor "$c"; sleep 0.08 ;;
+                sendkey\ *|mouse_button\ *) monitor "$c"; sleep 0.08 ;;   # fast enough for double clicks
                 *) monitor "$c"; sleep 0.3 ;;
             esac
         done

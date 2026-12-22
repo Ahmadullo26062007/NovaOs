@@ -200,6 +200,7 @@ $(WIN_DIR)/%.res: userspace/win32/%.rc $(wildcard userspace/win32/*.h)
 	$(Q)$(LLVM_RC) /nologo /I userspace/win32 /FO $@ $<
 $(BUILD_DIR)/apps/windlg.exe: $(WIN_DIR)/windlg.res
 $(BUILD_DIR)/apps/winaccel.exe: $(WIN_DIR)/winaccel.res
+$(BUILD_DIR)/apps/winlist.exe: $(WIN_DIR)/winlist.res
 $(BUILD_DIR)/apps/wincrtio.exe: WIN_ENTRY := mainCRTStartup
 
 $(BUILD_DIR)/apps/%.exe: $(WIN_DIR)/%.obj $(WIN_IMPLIBS)
