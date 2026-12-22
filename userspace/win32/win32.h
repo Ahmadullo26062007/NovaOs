@@ -56,6 +56,43 @@ IMPORT BOOL WINAPI TlsFree(DWORD);
 IMPORT void *WINAPI TlsGetValue(DWORD);
 IMPORT BOOL WINAPI TlsSetValue(DWORD, void *);
 
+/* SEH */
+typedef struct { unsigned long long Low; long long High; } M128A_T;
+typedef struct __attribute__((aligned(16))) {
+    unsigned long long PHome[6];
+    DWORD ContextFlags, MxCsr;
+    unsigned short Seg[6];
+    DWORD EFlags;
+    unsigned long long Dr[6];
+    unsigned long long Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi, R8, R9, R10, R11, R12, R13, R14, R15;
+    unsigned long long Rip;
+    unsigned char FltSave[512];
+    M128A_T Vec[26];
+    unsigned long long Tail[6];
+} CONTEXT;
+typedef struct EXCEPTION_RECORD {
+    DWORD ExceptionCode, ExceptionFlags;
+    struct EXCEPTION_RECORD *ExceptionRecord;
+    void *ExceptionAddress;
+    DWORD NumberParameters;
+    unsigned long long ExceptionInformation[15];
+} EXCEPTION_RECORD;
+typedef struct { EXCEPTION_RECORD *ExceptionRecord; CONTEXT *ContextRecord; } EXCEPTION_POINTERS;
+typedef long (WINAPI *VECTORED_HANDLER)(EXCEPTION_POINTERS *);
+IMPORT void WINAPI RaiseException(DWORD, DWORD, DWORD, const unsigned long long *);
+IMPORT void *WINAPI AddVectoredExceptionHandler(DWORD, VECTORED_HANDLER);
+IMPORT DWORD WINAPI RemoveVectoredExceptionHandler(void *);
+IMPORT VECTORED_HANDLER WINAPI SetUnhandledExceptionFilter(VECTORED_HANDLER);
+#define GetExceptionCode _exception_code
+#define GetExceptionInformation() ((EXCEPTION_POINTERS *)_exception_info())
+#define EXCEPTION_EXECUTE_HANDLER 1
+#define EXCEPTION_CONTINUE_SEARCH 0
+#define EXCEPTION_CONTINUE_EXECUTION (-1)
+#define STATUS_ACCESS_VIOLATION 0xC0000005
+#define STATUS_INTEGER_DIVIDE_BY_ZERO 0xC0000094
+#define STATUS_BREAKPOINT 0x80000003
+#define STATUS_ILLEGAL_INSTRUCTION 0xC000001D
+
 /* Tiny helpers (no C runtime). */
 static void out(const char *s)
 {

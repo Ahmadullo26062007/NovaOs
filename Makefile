@@ -167,7 +167,7 @@ WIN_SRCS := $(wildcard userspace/win32/*.c)
 WIN_EXES := $(if $(and $(LLD_LINK),$(DLLTOOL)),$(WIN_SRCS:userspace/win32/%.c=$(BUILD_DIR)/apps/%.exe))
 WIN_CFLAGS := --target=x86_64-pc-windows-msvc -O2 -Wall -Wextra -Werror \
     -Wno-unused-function -ffreestanding -fno-builtin -nostdlib \
-    -fno-stack-protector -mno-stack-arg-probe
+    -fno-stack-protector -mno-stack-arg-probe -fasynchronous-unwind-tables
 
 $(WIN_DIR)/%.lib: userspace/win32/%.def
 	@mkdir -p $(dir $@)
@@ -181,7 +181,8 @@ $(WIN_DIR)/%.obj: userspace/win32/%.c userspace/win32/win32.h
 # Every program links against all import libraries; lld-link only records
 # the DLLs it really uses. winbad.exe also gets a library for an API that
 # kernel32.dll does not export (the test expects the loader to refuse it).
-WIN_IMPLIBS := $(WIN_DIR)/kernel32.lib $(WIN_DIR)/user32.lib $(WIN_DIR)/wintest.lib
+WIN_IMPLIBS := $(WIN_DIR)/kernel32.lib $(WIN_DIR)/user32.lib $(WIN_DIR)/wintest.lib \
+    $(WIN_DIR)/ntdll.lib
 $(BUILD_DIR)/apps/winbad.exe: $(WIN_DIR)/winbad-imports.lib
 
 $(BUILD_DIR)/apps/%.exe: $(WIN_DIR)/%.obj $(WIN_IMPLIBS)
@@ -200,10 +201,16 @@ $(WIN_DIR)/dll/%.obj: userspace/windll/%.c userspace/windll/nt.h kernel/include/
 	@echo "  CC      $< (win64 dll)"
 	$(Q)clang $(WIN_CFLAGS) -Ikernel/include -c $< -o $@
 
-$(BUILD_DIR)/apps/ntdll.dll: $(WIN_DIR)/dll/ntdll.obj
+$(WIN_DIR)/dll/%.obj: userspace/windll/%.S
+	@mkdir -p $(dir $@)
+	@echo "  AS      $< (win64 dll)"
+	$(Q)clang --target=x86_64-pc-windows-msvc -c $< -o $@
+
+NTDLL_OBJS := $(WIN_DIR)/dll/ntdll.obj $(WIN_DIR)/dll/ntdll_except.obj $(WIN_DIR)/dll/ntdll_asm.obj
+$(BUILD_DIR)/apps/ntdll.dll: $(NTDLL_OBJS)
 	@mkdir -p $(dir $@)
 	$(Q)$(LLD_LINK) /nologo /dll /nodefaultlib /noentry /dynamicbase \
-	    /implib:$(WIN_DIR)/ntdll.lib /out:$@ $<
+	    /export:RtlCaptureContext /implib:$(WIN_DIR)/ntdll.lib /out:$@ $(NTDLL_OBJS)
 	@echo "  DLL     $@"
 
 $(BUILD_DIR)/apps/kernel32.dll: $(WIN_DIR)/dll/kernel32.obj userspace/windll/kernel32.def $(WIN_DIR)/ntdll.lib

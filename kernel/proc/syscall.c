@@ -458,6 +458,14 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
     case SYS_GETCPU:
         r = this_cpu()->index;
         break;
+    case SYS_SET_EXC_HANDLER:
+        if (f->rdi >= VMM_USER_TOP) {
+            r = -E_INVAL;
+            break;
+        }
+        p->exc_handler = f->rdi;
+        r = 0;
+        break;
     case SYS_SET_GS: {
         if (f->rdi >= VMM_USER_TOP) {
             r = -E_INVAL;

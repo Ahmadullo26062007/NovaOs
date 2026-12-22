@@ -26,3 +26,7 @@ unsigned WINAPI TestSecret(void) { return 0x5EC12E7u; }   /* ordinal 7 only */
  * address, so the DLL carries an IMAGE_REL_BASED_DIR64 relocation. */
 static const char *volatile greeting = "relocated";
 const char *WINAPI TestGreeting(void) { return greeting; }
+
+/* Faults inside the DLL: the exception must unwind out of this DLL into
+ * the caller's __except (cross-module SEH). */
+__declspec(noinline) int WINAPI TestFault(int *volatile p) { return *p + 1; }

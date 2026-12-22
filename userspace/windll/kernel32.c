@@ -26,6 +26,8 @@ DLLIMPORT NTSTATUS NTAPI NtWaitForSingleObject(HANDLE, BOOLEAN, LARGE_INTEGER *)
 DLLIMPORT NTSTATUS NTAPI NtClose(HANDLE);
 DLLIMPORT NTSTATUS NTAPI NtQueryInformationThread(HANDLE, ULONG, PVOID, ULONG, PULONG);
 DLLIMPORT NTSTATUS NTAPI NovaTlsAlloc(ULONG *);
+DLLIMPORT void NTAPI RtlRaiseException(EXCEPTION_RECORD *);
+DLLIMPORT void NTAPI RtlSetUnhandledExceptionFilter(PTOP_LEVEL_EXCEPTION_FILTER);
 DLLIMPORT NTSTATUS NTAPI NovaTlsFree(ULONG);
 DLLIMPORT BOOLEAN NTAPI RtlFreeHeap(HANDLE, ULONG, PVOID);
 DLLIMPORT NTSTATUS NTAPI NovaLdrLoadDll(const char *, HMODULE *);
@@ -33,6 +35,7 @@ DLLIMPORT NTSTATUS NTAPI NovaLdrGetDllHandle(const char *, HMODULE *);
 DLLIMPORT NTSTATUS NTAPI NovaLdrGetProcedureAddress(HMODULE, const char *, ULONG, PVOID *);
 DLLIMPORT NTSTATUS NTAPI NovaLdrUnloadDll(HMODULE);
 DLLIMPORT size_t strlen(const char *);
+DLLIMPORT void *memset(void *, int, size_t);
 
 #define STD_INPUT_HANDLE  ((DWORD)-10)
 #define STD_OUTPUT_HANDLE ((DWORD)-11)
@@ -267,3 +270,30 @@ FARPROC WINAPI GetProcAddress(HMODULE module, const char *name)
 }
 
 BOOL WINAPI FreeLibrary(HMODULE module) { return status_ok(NovaLdrUnloadDll(module)); }
+
+/* ------------------------------------------------------------ exceptions */
+
+void WINAPI RaiseException(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args)
+{
+    EXCEPTION_RECORD rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.ExceptionCode = code;
+    rec.ExceptionFlags = flags & EXCEPTION_NONCONTINUABLE;
+    rec.ExceptionAddress = __builtin_return_address(0);
+    if (nargs > EXCEPTION_MAXIMUM_PARAMETERS)
+        nargs = EXCEPTION_MAXIMUM_PARAMETERS;
+    rec.NumberParameters = args ? nargs : 0;
+    for (DWORD i = 0; args && i < nargs; i++)
+        rec.ExceptionInformation[i] = args[i];
+    RtlRaiseException(&rec);
+}
+
+static PTOP_LEVEL_EXCEPTION_FILTER top_filter;
+
+PTOP_LEVEL_EXCEPTION_FILTER WINAPI SetUnhandledExceptionFilter(PTOP_LEVEL_EXCEPTION_FILTER f)
+{
+    PTOP_LEVEL_EXCEPTION_FILTER old = top_filter;
+    top_filter = f;
+    RtlSetUnhandledExceptionFilter(f);
+    return old;
+}

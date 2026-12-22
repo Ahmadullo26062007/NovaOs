@@ -57,6 +57,10 @@ void idt_init(void)
     set_gate(2, isr_stub_table[2], IST_NMI);
     set_gate(8, isr_stub_table[8], IST_DOUBLE_FAULT);
     set_gate(18, isr_stub_table[18], IST_MACHINE_CHECK);
+    /* int3 and into may be executed by user programs (debug breaks,
+     * Windows __debugbreak): DPL 3, otherwise ring 3 gets #GP instead. */
+    idt[3].type_attr = GATE_INTERRUPT | 0x60;
+    idt[4].type_attr = GATE_INTERRUPT | 0x60;
 
     idt_load();
 

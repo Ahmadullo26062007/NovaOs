@@ -700,6 +700,16 @@ static void notify_images(ULONG reason)
     }
 }
 
+/* For the unwinder (ntdll_except.c): images registered so far. */
+PVOID nova_module_base(int i)
+{
+    return i < __atomic_load_n(&nmods, __ATOMIC_ACQUIRE) ? mods[i].base : NULL;
+}
+
+HANDLE nova_process_heap(void) { return peb ? peb->ProcessHeap : NULL; }
+
+void nova_exc_entry(void);                           /* ntdll_asm.S */
+
 DLLEXPORT NTSTATUS NTAPI NovaProcessInit(const struct nova_ldr_ops *ops, PVOID exe_base)
 {
     if (peb)
@@ -715,6 +725,8 @@ DLLEXPORT NTSTATUS NTAPI NovaProcessInit(const struct nova_ldr_ops *ops, PVOID e
         return STATUS_NO_MEMORY;
     teb->ClientId.UniqueThread = (HANDLE)(ULONG_PTR)sc(SYS_GETTID, 0, 0, 0, 0);
     set_gs(teb);                                     /* main thread: gs -> TEB */
+    /* CPU exceptions (#PF, #DE, #UD, int3...) now come to us (SEH). */
+    sc(SYS_SET_EXC_HANDLER, (int64_t)nova_exc_entry, 0, 0, 0);
     return STATUS_SUCCESS;
 }
 

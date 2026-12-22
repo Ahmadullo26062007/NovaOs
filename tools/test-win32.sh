@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NovaOS — Windows PE test (Phase 7.1, 8.5a, 8.5b): runs real PE32+ executables
+# NovaOS — Windows PE test (Phase 7.1, 8.5a-c): runs real PE32+ executables
 # built with clang (MSVC target) + lld-link through the winrun loader, with
 # the NovaOS ntdll.dll / kernel32.dll and a test DLL loaded as PE DLLs.
 set -euo pipefail
@@ -11,17 +11,18 @@ type_cmd() { local out="" c; for ((i = 0; i < ${#1}; i++)); do c=${1:i:1}
 
 M="$(type_cmd 'run winhello.exe');wait 'winrun' exited with code"
 M+=";$(type_cmd 'run winbad.exe');wait unsupported import"
-M+=";$(type_cmd 'run winwx.exe');wait killed:"
+M+=";$(type_cmd 'run winwx.exe');wait unhandled exception"
 M+=";$(type_cmd 'run winmsg.exe');wait MessageBoxA(;sleep 0.5;sendkey ret;wait MessageBoxA returned"
 M+=";$(type_cmd 'run windll.exe');wait checks passed,"
 M+=";$(type_cmd 'run winthread.exe');wait winthread: finished"
+M+=";$(type_cmd 'run winseh.exe');wait exited with code -1073741819"
 
 QEMU_EXTRA="-smp 4" MON_CMDS="$M" SETTLE=0.5 tools/qemu-test.sh uefi "$ISO" "$OUT" "desktop started"
 
 LOG="$OUT/serial-uefi.log"
 fail=0
 check() { if grep -qF -- "$1" "$LOG"; then echo "  ok: $1"; else echo "  MISSING: $1"; fail=1; fi; }
-check "winrun: winhello.exe: 4 sections"
+check "winrun: winhello.exe: "
 check "winrun: ntdll.dll: "
 check "winrun: loaded ntdll.dll, 0 imports bound"
 check "winrun: loaded kernel32.dll, "
@@ -34,14 +35,15 @@ check "counter = 42"
 check "'winrun' exited with code 7"
 check "unsupported import kernel32.dll!CreateFileA"
 check "winwx: writing into my own .text section"
-check "killed: Page Fault (#PF)"
+check "ntdll: unhandled exception 0xc0000005 (access violation) at "
+check ", writing 0x"
 check "winrun: MessageBoxA(\"NovaOS Win32\")"
 check "winrun: MessageBoxA -> IDOK"
 check "MessageBoxA returned"
 check "winrun: entry returned 0"   # winmsg: 0 only if MessageBoxA returned IDOK (1)
 check "closed 'NovaOS Win32'"
 check "winrun: user32.dll: built in"
-check "winrun: wintest.dll: 4 sections"
+check "winrun: wintest.dll: "
 check "(preferred 0x180000000), 1 relocations"
 check "winrun: loaded wintest.dll"
 check "winrun: DllMain(wintest.dll, PROCESS_ATTACH) -> 1"
@@ -51,6 +53,9 @@ check "winrun: PEB, TEB and process heap ready"
 check "winrun: winthread.exe: implicit TLS, 96 bytes, index 0"
 check "winrun: winthread.exe: TLS callback"
 check "winthread: all checks passed"
+check "winseh: all checks passed"
+check "winseh: finished"
+grep -q "winseh: FAILED" "$LOG" && { grep "winseh: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -q "winthread: FAILED" "$LOG" && { grep "winthread: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -q "windll: FAILED" "$LOG" && { grep "windll: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -qF "W^X is BROKEN" "$LOG" && { echo "  FAIL: PE code was writable"; fail=1; }

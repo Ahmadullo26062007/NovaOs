@@ -8,7 +8,8 @@
 | 8.4 libc porti (mlibc), System V exec stek | ✅ |
 | 8.5a PE DLL loader, o'z `ntdll.dll` + `kernel32.dll` (PE DLL) | ✅ |
 | 8.5b TEB/PEB (`gs:`), `CreateThread`, TLS | ✅ |
-| 8.5c SEH (`.pdata` unwind, istisnolar) → Wine PE DLL'lari | rejada |
+| 8.5c SEH: CPU istisnolari dasturga, `.pdata` unwind, `__try/__except/__finally`, VEH | ✅ |
+| 8.5d Wine PE DLL'lari / CRT bilan yig'ilgan dasturlar | rejada |
 
 ## 8.1 Fayl tizimlari
 
@@ -335,7 +336,7 @@ Havola endi foydalanuvchi qismida saqlanadi.
 ~~Last error butun jarayon uchun bitta~~ (8.5b da TEB'ga ko'chdi); `MEM_RESERVE`
 xotirani darhol ajratadi; `VirtualProtect` yo'q (eski himoyani kuzatish
 kerak); DLL'lar xotiradan chiqarilmaydi (`FreeLibrary` faqat hisobni
-kamaytiradi); SEH, fayllar, Unicode API yo'q — shuning uchun MSVC/mingw CRT
+kamaytiradi); fayllar, Unicode API yo'q — shuning uchun MSVC/mingw CRT
 bilan yig'ilgan dasturlar hali ishlamaydi.
 
 ## 8.5b TEB/PEB, Windows thread'lari, TLS
@@ -400,3 +401,69 @@ tekshiruv yiqildi — tekshiruv dastur chiqish kodiga almashtirildi.
 mutex, semaphore — keyin); `LoadLibrary` bilan yuklangan TLS'li DLL
 blokini faqat yuklagan thread va yangi thread'lar oladi; loader lock yo'q
 (`DllMain(THREAD_*)` parallel chaqirilishi mumkin); handle jadvali 256 ta.
+
+## 8.5c Strukturaviy istisnolar (SEH)
+
+### Kernel
+
+- `SYS_SET_EXC_HANDLER` (33): jarayonning user istisno handler'i. User
+  rejimdagi #DE, #DB, #BP, #OF, #BR, #UD, #NM, #GP, #PF, #MF, #AC, #XM
+  endi jarayonni o'ldirmaydi: kernel registrlarni (`struct nova_exception`:
+  vektor, xato kodi, CR2, barcha GPR, rip, rflags) user stekiga (red zone
+  ostiga, 64 baytga tekislab) yozadi va `rip` ni handler'ga buradi
+  (`rdi` = yozuv). Handler bo'lmasa yoki stek yozilmasa — oldingidek
+  jarayon to'xtatiladi. Kontekst user rejimda tiklanadi (Windows'dagi
+  `RtlRestoreContext` kabi), qaytish syscall'i kerak emas.
+- IDT: `int3` va `into` gate'lari DPL 3 — oldin ring 3 dagi `int3`
+  #BP o'rniga #GP berardi (testda topildi). Handler'siz ELF dasturdagi
+  `int3` endi log yoziladi va davom etadi.
+
+### ntdll (`ntdll_except.c`, `ntdll_asm.S`)
+
+- `nova_exc_entry` (asm): FXSAVE, CONTEXT, so'ng `nova_exc_dispatch`.
+  Uning unwind ma'lumoti (`.seh_pushframe`, `.seh_savereg` lar CONTEXT
+  ichiga) unwinder'ni dispatcher'dan to'g'ri xato bergan funksiyaga
+  olib boradi.
+- Kodlar: #PF → `STATUS_ACCESS_VIOLATION` (o'qish/yozish/bajarish + manzil),
+  #DE → `INTEGER_DIVIDE_BY_ZERO`, #UD → `ILLEGAL_INSTRUCTION`, int3 →
+  `BREAKPOINT` (Rip int3 ning o'zida, Windows'dagidek), #GP → AV (−1) ...
+- `RtlLookupFunctionEntry` (`.pdata`, ikkilik qidiruv),
+  `RtlVirtualUnwind` (barcha x64 unwind kodlari, chained info, prolog
+  ichida qisman), `RtlDispatchException` (avval VEH, keyin frame
+  handler'lari), `RtlUnwindEx`/`RtlUnwind` (`__finally` va unwind
+  handler'lar, target frame'da `rax` = qaytish qiymati),
+  `RtlCaptureContext`, `RtlRestoreContext`, `RtlRaiseException`,
+  `__C_specific_handler` (clang/MSVC `__try` scope jadvali),
+  `RtlAdd/RemoveVectoredExceptionHandler`,
+  `RtlSetUnhandledExceptionFilter`. Ushlanmagan istisno:
+  `ntdll: unhandled exception 0x... (...) at ..., writing 0x...` va jarayon
+  istisno kodi bilan tugaydi.
+- kernel32: `RaiseException`, `SetUnhandledExceptionFilter`,
+  `Add/RemoveVectoredExceptionHandler` va `Rtl*` unwind funksiyalari
+  (ntdll'ga forwarder).
+
+### Test — `winseh.exe` (13 tekshiruv)
+
+#PF (kod + manzil), #DE, #UD, 20 frame orqali unwind (lokal
+o'zgaruvchilar saqlanadi), `EXCEPTION_CONTINUE_SEARCH` → tashqi
+`__except`, `RaiseException` argumentlar bilan, filter `__finally` dan
+oldin ishlaydi, DLL ichidagi xato exe'da ushlanadi, VEH int3 ni o'tkazib
+davom ettiradi, VEH sahifa xatosida xotirani commit qilib bajarishni
+qaytaradi (16 sahifa), ikkinchi thread o'z xatosini ushlaydi, oddiy
+`__finally`; oxirida ataylab ushlanmagan xato — jarayon `0xC0000005`
+bilan tugaydi. `winwx.exe` ning xatosi ham endi ntdll orqali xabar
+qilinadi. KVM va TCG'da o'tdi.
+
+Topilgan xatolar: (1) Windows kodi unwind jadvallarisiz (`.pdata`)
+kompilyatsiya qilinardi — `-fasynchronous-unwind-tables` qo'shildi;
+(2) user `int3` → #GP (IDT DPL); (3) testda: clang (MSVC `/EHa` siz
+kabi) kichik funksiyalarni "istisno chiqarmaydi" deb isbotlab, ular
+atrofidagi `__try` ni olib tashladi — test chaqiruvlari `volatile`
+ko'rsatkichlar orqali qilindi (boshqa modulga chaqiruv kabi).
+
+### Cheklovlar
+
+Epilog ichidagi xato body'dagidek unwind qilinadi; nested/collided unwind
+"continue search" deb qaraladi; stek to'lishi (guard sahifa) handler'ga
+yetkazilmaydi — stekda joy yo'q, jarayon to'xtatiladi; x87 holati
+CONTEXT'da faqat FXSAVE ko'rinishida.

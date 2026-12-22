@@ -12,6 +12,9 @@
 #include <nova/kprintf.h>
 #include <nova/panic.h>
 #include <nova/process.h>
+#include <nova/syscall.h>
+#include <nova/uaccess.h>
+#include <nova/vmm.h>
 
 static const char *const names[32] = {
     "Divide Error (#DE)",           "Debug (#DB)",
@@ -48,6 +51,51 @@ static void describe_page_fault(char *buf, size_t size, uint64_t err)
              (err & 32) ? ", protection key" : "");
 }
 
+/* Exceptions a user program may handle itself (Windows SEH, signals):
+ * #DE #DB #BP #OF #BR #UD #NM #GP #PF #MF #AC #XM. Never #DF, #MC, NMI. */
+static bool user_deliverable(uint64_t v)
+{
+    return v == 0 || v == 1 || v == 3 || v == 4 || v == 5 || v == 6 || v == 7 ||
+           v == 13 || v == 14 || v == 16 || v == 17 || v == 19;
+}
+
+/* Hands a user-mode CPU exception to the process's handler: the register
+ * state goes onto the user stack as struct nova_exception and the thread
+ * resumes at the handler with rdi pointing at it. The handler restores
+ * (or changes) the state itself. Returns false when the process has no
+ * handler or the user stack cannot take the record (then it is killed). */
+static bool deliver_to_user(struct interrupt_frame *f)
+{
+    struct process *p = process_current();
+    if (!p || !p->exc_handler || !user_deliverable(f->vector))
+        return false;
+    struct nova_exception e = {
+        .vector = f->vector, .error_code = f->error_code,
+        .address = f->vector == 14 ? read_cr2() : 0,
+        .rax = f->rax, .rbx = f->rbx, .rcx = f->rcx, .rdx = f->rdx,
+        .rsi = f->rsi, .rdi = f->rdi, .rbp = f->rbp, .rsp = f->rsp,
+        .r8 = f->r8, .r9 = f->r9, .r10 = f->r10, .r11 = f->r11,
+        .r12 = f->r12, .r13 = f->r13, .r14 = f->r14, .r15 = f->r15,
+        .rip = f->rip, .rflags = f->rflags,
+    };
+    /* Below the red zone (128 bytes), 64-byte aligned; then a zero return
+     * address so the handler starts with rsp % 16 == 8 (System V entry). */
+    uint64_t rec = ((f->rsp - 128 - sizeof(e)) & ~63ull);
+    uint64_t sp = rec - 8;
+    uint64_t zero = 0;
+    if (f->rsp < 0x10000 || f->rsp >= VMM_USER_TOP || rec < 0x10000 ||
+        copy_to_user(rec, &e, sizeof(e)) || copy_to_user(sp, &zero, 8)) {
+        kprintf("\n[pid %u %s] cannot deliver %s to its handler (stack at %#lx)\n",
+                p->pid, p->name, exception_name(f->vector), f->rsp);
+        return false;
+    }
+    f->rip = p->exc_handler;
+    f->rsp = sp;
+    f->rdi = rec;
+    f->rflags &= ~((1ull << 8) | (1ull << 10) | (1ull << 18));   /* TF, DF, AC */
+    return true;
+}
+
 void exception_handle(struct interrupt_frame *f)
 {
     if (f->vector == 2 && panic_active()) {
@@ -56,6 +104,8 @@ void exception_handle(struct interrupt_frame *f)
         panic_cpu_stopped();
         cpu_halt_forever();
     }
+    if ((f->cs & 3) == 3 && deliver_to_user(f))
+        return;
     if (f->vector == 3) {
         klog("int", "breakpoint (#BP) at rip=%p — continuing", (void *)f->rip);
         return;

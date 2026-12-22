@@ -5,4 +5,5 @@ TestAttachCount DATA
 TestThreadAttach DATA
 TestThreadDetach DATA
 TestGreeting
+TestFault
 TestSecret @7 NONAME

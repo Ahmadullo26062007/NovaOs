@@ -7,6 +7,8 @@
 #ifndef NOVA_SYSCALL_H
 #define NOVA_SYSCALL_H
 
+#include <stdint.h>
+
 #define SYS_EXIT     0   /* exit(code)                         */
 #define SYS_WRITE    1   /* write(fd, buf, len) -> bytes       */
 #define SYS_GETPID   2   /* getpid() -> pid                    */
@@ -40,7 +42,18 @@
 #define SYS_GETTID      30
 #define SYS_GETCPU      31  /* getcpu() -> index of the CPU we run on       */
 #define SYS_SET_GS      32  /* set_gs(base): user GS base of this thread  */
-#define SYS_COUNT    33
+#define SYS_SET_EXC_HANDLER 33  /* set_exc_handler(entry): user CPU faults go
+                                    to entry(struct nova_exception *) (rdi)   */
+#define SYS_COUNT    34
+
+/* Pushed on the user stack when a CPU exception in user mode is delivered
+ * to the process's handler (instead of killing the process). */
+struct nova_exception {
+    uint64_t vector, error_code, address;    /* address: CR2 for #PF */
+    uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp, rsp;
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t rip, rflags;
+};
 
 /* POSIX-style protection and mapping flags (mmap family) */
 #define MPROT_READ   1

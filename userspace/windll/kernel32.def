@@ -36,3 +36,12 @@ LoadLibraryA
 GetModuleHandleA
 GetProcAddress
 FreeLibrary
+RaiseException
+SetUnhandledExceptionFilter
+AddVectoredExceptionHandler=NTDLL.RtlAddVectoredExceptionHandler
+RemoveVectoredExceptionHandler=NTDLL.RtlRemoveVectoredExceptionHandler
+RtlCaptureContext=NTDLL.RtlCaptureContext
+RtlLookupFunctionEntry=NTDLL.RtlLookupFunctionEntry
+RtlVirtualUnwind=NTDLL.RtlVirtualUnwind
+RtlUnwind=NTDLL.RtlUnwind
+RtlUnwindEx=NTDLL.RtlUnwindEx

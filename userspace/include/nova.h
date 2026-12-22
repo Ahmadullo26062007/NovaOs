@@ -45,6 +45,7 @@
 #define SYS_GETTID      30
 #define SYS_GETCPU      31
 #define SYS_SET_GS      32
+#define SYS_SET_EXC_HANDLER 33
 
 #define PROT_WRITE 1
 #define PROT_EXEC  2

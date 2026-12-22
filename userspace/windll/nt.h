@@ -7,6 +7,7 @@
 #ifndef NOVA_NT_H
 #define NOVA_NT_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -172,6 +173,90 @@ typedef struct {
 
 typedef void (WINAPI *PIMAGE_TLS_CALLBACK)(PVOID base, ULONG reason, PVOID reserved);
 typedef BOOL (WINAPI *DLL_MAIN)(PVOID base, ULONG reason, PVOID reserved);
+
+/* ------------------------------------------------------------ exceptions (SEH) */
+
+typedef struct { uint64_t Low; int64_t High; } M128A;
+
+typedef struct __attribute__((aligned(16))) _CONTEXT {
+    uint64_t P1Home, P2Home, P3Home, P4Home, P5Home, P6Home;
+    ULONG ContextFlags, MxCsr;
+    USHORT SegCs, SegDs, SegEs, SegFs, SegGs, SegSs;
+    ULONG EFlags;
+    uint64_t Dr0, Dr1, Dr2, Dr3, Dr6, Dr7;
+    uint64_t Rax, Rcx, Rdx, Rbx, Rsp, Rbp, Rsi, Rdi;  /* unwind register order */
+    uint64_t R8, R9, R10, R11, R12, R13, R14, R15;
+    uint64_t Rip;
+    BYTE FltSave[512];                  /* FXSAVE image; Xmm0 at +0xA0 */
+    M128A VectorRegister[26];
+    uint64_t VectorControl, DebugControl, LastBranchToRip, LastBranchFromRip,
+             LastExceptionToRip, LastExceptionFromRip;
+} CONTEXT;
+_Static_assert(__builtin_offsetof(CONTEXT, Rax) == 0x78, "CONTEXT.Rax");
+_Static_assert(__builtin_offsetof(CONTEXT, Rip) == 0xF8, "CONTEXT.Rip");
+_Static_assert(__builtin_offsetof(CONTEXT, FltSave) == 0x100, "CONTEXT.FltSave");
+_Static_assert(sizeof(CONTEXT) == 0x4D0, "CONTEXT size");
+
+#define EXCEPTION_MAXIMUM_PARAMETERS 15
+typedef struct _EXCEPTION_RECORD {
+    ULONG ExceptionCode, ExceptionFlags;
+    struct _EXCEPTION_RECORD *ExceptionRecord;
+    PVOID ExceptionAddress;
+    ULONG NumberParameters;
+    ULONG_PTR ExceptionInformation[EXCEPTION_MAXIMUM_PARAMETERS];
+} EXCEPTION_RECORD;
+
+typedef struct { EXCEPTION_RECORD *ExceptionRecord; CONTEXT *ContextRecord; } EXCEPTION_POINTERS;
+
+typedef struct { ULONG BeginAddress, EndAddress, UnwindData; } RUNTIME_FUNCTION;
+
+typedef enum {
+    ExceptionContinueExecution, ExceptionContinueSearch, ExceptionNestedException,
+    ExceptionCollidedUnwind
+} EXCEPTION_DISPOSITION;
+
+struct _DISPATCHER_CONTEXT;
+typedef EXCEPTION_DISPOSITION (NTAPI *PEXCEPTION_ROUTINE)(EXCEPTION_RECORD *, PVOID frame,
+                                                          CONTEXT *, struct _DISPATCHER_CONTEXT *);
+typedef struct _DISPATCHER_CONTEXT {
+    uint64_t ControlPc, ImageBase;
+    RUNTIME_FUNCTION *FunctionEntry;
+    uint64_t EstablisherFrame, TargetIp;
+    CONTEXT *ContextRecord;
+    PEXCEPTION_ROUTINE LanguageHandler;
+    PVOID HandlerData;
+    PVOID HistoryTable;
+    ULONG ScopeIndex, Fill0;
+} DISPATCHER_CONTEXT;
+
+typedef LONG (NTAPI *PVECTORED_EXCEPTION_HANDLER)(EXCEPTION_POINTERS *);
+typedef LONG (NTAPI *PTOP_LEVEL_EXCEPTION_FILTER)(EXCEPTION_POINTERS *);
+
+#define EXCEPTION_NONCONTINUABLE 0x01
+#define EXCEPTION_UNWINDING      0x02
+#define EXCEPTION_EXIT_UNWIND    0x04
+#define EXCEPTION_TARGET_UNWIND  0x20
+#define EXCEPTION_EXECUTE_HANDLER     1
+#define EXCEPTION_CONTINUE_SEARCH     0
+#define EXCEPTION_CONTINUE_EXECUTION  (-1)
+#define UNW_FLAG_NHANDLER  0
+#define UNW_FLAG_EHANDLER  1
+#define UNW_FLAG_UHANDLER  2
+#define UNW_FLAG_CHAININFO 4
+
+#define STATUS_BREAKPOINT              ((NTSTATUS)0x80000003)
+#define STATUS_SINGLE_STEP             ((NTSTATUS)0x80000004)
+#define STATUS_DATATYPE_MISALIGNMENT   ((NTSTATUS)0x80000002)
+#define STATUS_ACCESS_VIOLATION        ((NTSTATUS)0xC0000005)
+#define STATUS_ILLEGAL_INSTRUCTION     ((NTSTATUS)0xC000001D)
+#define STATUS_NONCONTINUABLE_EXCEPTION ((NTSTATUS)0xC0000025)
+#define STATUS_INVALID_DISPOSITION     ((NTSTATUS)0xC0000026)
+#define STATUS_UNWIND                  ((NTSTATUS)0xC0000027)
+#define STATUS_ARRAY_BOUNDS_EXCEEDED   ((NTSTATUS)0xC000008C)
+#define STATUS_FLOAT_INVALID_OPERATION ((NTSTATUS)0xC0000090)
+#define STATUS_INTEGER_DIVIDE_BY_ZERO  ((NTSTATUS)0xC0000094)
+#define STATUS_INTEGER_OVERFLOW        ((NTSTATUS)0xC0000095)
+#define STATUS_FLOAT_MULTIPLE_TRAPS    ((NTSTATUS)0xC00002B5)
 
 /* The PE loader lives in winrun (a NovaOS ELF program). It hands ntdll its
  * entry points once ntdll is mapped; the NovaLdr* exports of ntdll call

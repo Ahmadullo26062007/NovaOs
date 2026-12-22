@@ -36,6 +36,7 @@ struct process {
     bool exiting;
     uint64_t entry;
     uint64_t initial_rsp;         /* argc/argv/envp/auxv (System V ABI) */
+    uint64_t exc_handler;         /* user CPU-fault handler (0: faults kill) */
     /* mmap window bookkeeping: sorted, non-overlapping [start, end) */
     uint32_t nregions;
     struct { uint64_t start, end; } regions[PROCESS_REGIONS];
