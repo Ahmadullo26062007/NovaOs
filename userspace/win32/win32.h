@@ -16,6 +16,10 @@ typedef unsigned long long SIZE_T;
 #define MEM_RESERVE 0x2000
 #define MEM_RELEASE 0x8000
 #define PAGE_READWRITE 0x04
+#define INFINITE 0xFFFFFFFF
+#define WAIT_OBJECT_0 0
+#define WAIT_TIMEOUT 0x102
+#define STILL_ACTIVE 259
 
 IMPORT HANDLE WINAPI GetStdHandle(DWORD);
 IMPORT BOOL WINAPI WriteConsoleA(HANDLE, const void *, DWORD, DWORD *, void *);
@@ -40,6 +44,17 @@ IMPORT void *WINAPI GetProcAddress(HANDLE, const char *);
 IMPORT BOOL WINAPI FreeLibrary(HANDLE);
 IMPORT void *WINAPI VirtualAlloc(void *, SIZE_T, DWORD, DWORD);
 IMPORT BOOL WINAPI VirtualFree(void *, SIZE_T, DWORD);
+typedef DWORD (WINAPI *THREAD_START)(void *);
+IMPORT HANDLE WINAPI CreateThread(void *, SIZE_T, THREAD_START, void *, DWORD, DWORD *);
+IMPORT DWORD WINAPI WaitForSingleObject(HANDLE, DWORD);
+IMPORT BOOL WINAPI GetExitCodeThread(HANDLE, DWORD *);
+IMPORT BOOL WINAPI CloseHandle(HANDLE);
+IMPORT DWORD WINAPI GetCurrentThreadId(void);
+IMPORT void WINAPI ExitThread(DWORD);
+IMPORT DWORD WINAPI TlsAlloc(void);
+IMPORT BOOL WINAPI TlsFree(DWORD);
+IMPORT void *WINAPI TlsGetValue(DWORD);
+IMPORT BOOL WINAPI TlsSetValue(DWORD, void *);
 
 /* Tiny helpers (no C runtime). */
 static void out(const char *s)

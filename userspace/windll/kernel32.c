@@ -2,8 +2,9 @@
  *
  * Like on Windows, several exports are forwarders into ntdll (see
  * kernel32.def: HeapAlloc -> NTDLL.RtlAllocateHeap, SetLastError ->
- * NTDLL.RtlSetLastWin32Error, ...). The process heap is created in
- * DllMain. */
+ * NTDLL.RtlSetLastWin32Error, ...). Process and thread state (heap, ids,
+ * last error, TLS slots) is read from the PEB/TEB through gs:, as on
+ * Windows. */
 #include "nt.h"
 
 DLLIMPORT ULONG NTAPI RtlGetLastWin32Error(void);
@@ -18,7 +19,14 @@ DLLIMPORT NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PVOID, PVOID, IO_STATUS_BLO
                                      const void *, ULONG, LARGE_INTEGER *, PULONG);
 DLLIMPORT NTSTATUS NTAPI NtAllocateVirtualMemory(HANDLE, PVOID *, ULONG_PTR, PSIZE_T, ULONG, ULONG);
 DLLIMPORT NTSTATUS NTAPI NtFreeVirtualMemory(HANDLE, PVOID *, PSIZE_T, ULONG);
-DLLIMPORT HANDLE NTAPI RtlCreateHeap(ULONG, PVOID, SIZE_T, SIZE_T, PVOID, PVOID);
+DLLIMPORT NTSTATUS NTAPI RtlCreateUserThread(HANDLE, PVOID, BOOLEAN, ULONG, SIZE_T, SIZE_T,
+                                             PVOID, PVOID, HANDLE *, CLIENT_ID *);
+DLLIMPORT void NTAPI RtlExitUserThread(NTSTATUS);
+DLLIMPORT NTSTATUS NTAPI NtWaitForSingleObject(HANDLE, BOOLEAN, LARGE_INTEGER *);
+DLLIMPORT NTSTATUS NTAPI NtClose(HANDLE);
+DLLIMPORT NTSTATUS NTAPI NtQueryInformationThread(HANDLE, ULONG, PVOID, ULONG, PULONG);
+DLLIMPORT NTSTATUS NTAPI NovaTlsAlloc(ULONG *);
+DLLIMPORT NTSTATUS NTAPI NovaTlsFree(ULONG);
 DLLIMPORT BOOLEAN NTAPI RtlFreeHeap(HANDLE, ULONG, PVOID);
 DLLIMPORT NTSTATUS NTAPI NovaLdrLoadDll(const char *, HMODULE *);
 DLLIMPORT NTSTATUS NTAPI NovaLdrGetDllHandle(const char *, HMODULE *);
@@ -30,8 +38,6 @@ DLLIMPORT size_t strlen(const char *);
 #define STD_OUTPUT_HANDLE ((DWORD)-11)
 #define STD_ERROR_HANDLE  ((DWORD)-12)
 #define INVALID_HANDLE_VALUE ((HANDLE)(LONG_PTR)-1)
-
-static HANDLE process_heap;
 
 /* Sets the last error from an NTSTATUS and returns whether it succeeded. */
 static BOOL status_ok(NTSTATUS s)
@@ -45,10 +51,9 @@ static BOOL status_ok(NTSTATUS s)
 BOOL WINAPI DllMain(HMODULE self, DWORD reason, PVOID reserved)
 {
     (void)self; (void)reserved;
-    if (reason == DLL_PROCESS_ATTACH) {
-        process_heap = RtlCreateHeap(HEAP_GROWABLE, NULL, 0, 0, NULL, NULL);
-        return process_heap != NULL;
-    }
+    /* The process heap must exist (ntdll creates it in NovaProcessInit). */
+    if (reason == DLL_PROCESS_ATTACH)
+        return nova_teb()->ProcessEnvironmentBlock->ProcessHeap != NULL;
     return 1;
 }
 
@@ -88,12 +93,90 @@ void WINAPI ExitProcess(unsigned code)
         ;
 }
 
-DWORD WINAPI GetCurrentProcessId(void)
+DWORD WINAPI GetCurrentProcessId(void) { return (DWORD)(ULONG_PTR)nova_teb()->ClientId.UniqueProcess; }
+DWORD WINAPI GetCurrentThreadId(void) { return (DWORD)(ULONG_PTR)nova_teb()->ClientId.UniqueThread; }
+HANDLE WINAPI GetCurrentProcess(void) { return NtCurrentProcess(); }
+HANDLE WINAPI GetCurrentThread(void) { return NtCurrentThread(); }
+
+/* ------------------------------------------------------------ threads */
+
+#define WAIT_OBJECT_0 0x00000000
+#define WAIT_TIMEOUT  0x00000102
+#define WAIT_FAILED   0xFFFFFFFF
+#define INFINITE      0xFFFFFFFF
+#define CREATE_SUSPENDED 0x4
+#define TLS_OUT_OF_INDEXES 0xFFFFFFFF
+
+typedef DWORD (WINAPI *LPTHREAD_START_ROUTINE)(PVOID);
+
+HANDLE WINAPI CreateThread(PVOID sa, SIZE_T stack, LPTHREAD_START_ROUTINE start, PVOID param,
+                           DWORD flags, DWORD *tid)
 {
-    PROCESS_BASIC_INFORMATION pbi;
-    if (!NT_SUCCESS(NtQueryInformationProcess(NtCurrentProcess(), 0, &pbi, sizeof(pbi), NULL)))
+    (void)sa;
+    HANDLE h = NULL;
+    CLIENT_ID cid;
+    /* DWORD (WINAPI *)(PVOID) and NTSTATUS (NTAPI *)(PVOID) are the same
+     * call on x64: one pointer argument in rcx, a 32-bit result in eax. */
+    NTSTATUS s = RtlCreateUserThread(NtCurrentProcess(), NULL, (flags & CREATE_SUSPENDED) != 0,
+                                     0, stack, 0, (PVOID)start, param, &h, &cid);
+    if (!status_ok(s))
+        return NULL;
+    if (tid)
+        *tid = (DWORD)(ULONG_PTR)cid.UniqueThread;
+    return h;
+}
+
+void WINAPI ExitThread(DWORD code) { RtlExitUserThread((NTSTATUS)code); }
+
+DWORD WINAPI WaitForSingleObject(HANDLE h, DWORD ms)
+{
+    LARGE_INTEGER t;
+    t.QuadPart = -(int64_t)ms * 10000;
+    NTSTATUS s = NtWaitForSingleObject(h, 0, ms == INFINITE ? NULL : &t);
+    if (s == STATUS_TIMEOUT)
+        return WAIT_TIMEOUT;
+    return status_ok(s) ? WAIT_OBJECT_0 : WAIT_FAILED;
+}
+
+BOOL WINAPI GetExitCodeThread(HANDLE h, DWORD *code)
+{
+    THREAD_BASIC_INFORMATION tbi;
+    if (!status_ok(NtQueryInformationThread(h, 0, &tbi, sizeof(tbi), NULL)))
         return 0;
-    return (DWORD)pbi.UniqueProcessId;
+    *code = (DWORD)tbi.ExitStatus;                   /* STILL_ACTIVE = 259 */
+    return 1;
+}
+
+BOOL WINAPI CloseHandle(HANDLE h) { return status_ok(NtClose(h)); }
+
+/* ------------------------------------------------------------ TLS slots */
+
+DWORD WINAPI TlsAlloc(void)
+{
+    ULONG i;
+    return status_ok(NovaTlsAlloc(&i)) ? i : TLS_OUT_OF_INDEXES;
+}
+
+BOOL WINAPI TlsFree(DWORD i) { return status_ok(NovaTlsFree(i)); }
+
+PVOID WINAPI TlsGetValue(DWORD i)
+{
+    if (i >= NOVA_TLS_SLOTS) {
+        RtlSetLastWin32Error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    RtlSetLastWin32Error(ERROR_SUCCESS);             /* NULL can be a real value */
+    return nova_teb()->TlsSlots[i];
+}
+
+BOOL WINAPI TlsSetValue(DWORD i, PVOID v)
+{
+    if (i >= NOVA_TLS_SLOTS) {
+        RtlSetLastWin32Error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    nova_teb()->TlsSlots[i] = v;
+    return 1;
 }
 
 /* ------------------------------------------------------------ time */
@@ -124,7 +207,7 @@ BOOL WINAPI QueryPerformanceFrequency(LARGE_INTEGER *f)
 
 /* ------------------------------------------------------------ memory */
 
-HANDLE WINAPI GetProcessHeap(void) { return process_heap; }
+HANDLE WINAPI GetProcessHeap(void) { return nova_teb()->ProcessEnvironmentBlock->ProcessHeap; }
 
 BOOL WINAPI HeapFree(HANDLE heap, DWORD flags, PVOID p)
 {

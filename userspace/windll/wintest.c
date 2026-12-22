@@ -1,14 +1,20 @@
-/* wintest.dll — a test DLL for the NovaOS PE loader: DllMain, an export by
- * name, an exported variable and an export by ordinal only (NONAME). */
+/* wintest.dll — a test DLL for the NovaOS PE loader: DllMain (process and
+ * thread notifications), an export by name, exported variables and an
+ * export by ordinal only (NONAME). */
 #include "nt.h"
 
 int TestAttachCount;                    /* exported as DATA */
+volatile int TestThreadAttach, TestThreadDetach;   /* DLL_THREAD_* calls */
 
 BOOL WINAPI DllMain(HMODULE self, DWORD reason, PVOID reserved)
 {
     (void)self; (void)reserved;
     if (reason == DLL_PROCESS_ATTACH)
         TestAttachCount++;
+    else if (reason == DLL_THREAD_ATTACH)
+        __atomic_fetch_add(&TestThreadAttach, 1, __ATOMIC_RELAXED);
+    else if (reason == DLL_THREAD_DETACH)
+        __atomic_fetch_add(&TestThreadDetach, 1, __ATOMIC_RELAXED);
     return 1;
 }
 

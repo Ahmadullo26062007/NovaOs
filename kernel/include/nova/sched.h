@@ -34,6 +34,7 @@ struct thread {
     struct process *proc;         /* NULL for kernel threads */
     void *fpu;                    /* FXSAVE area (NULL: no FPU support) */
     uint64_t fs_base;             /* user TLS pointer (FS base) */
+    uint64_t gs_base;             /* user GS base (Windows TEB) */
     uint64_t wait_key1, wait_key2;/* T_BLOCKED: what we wait for (futex) */
     int wait_result;              /* 0 = woken, -110 = timed out */
     struct thread *proc_next;     /* other threads of the same process */

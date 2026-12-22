@@ -21,6 +21,7 @@
 #define MSR_LSTAR  0xC0000082u
 #define MSR_FMASK  0xC0000084u
 #define MSR_FS_BASE 0xC0000100u
+#define MSR_KERNEL_GS_BASE 0xC0000102u  /* the user GS base while in the kernel */
 #define EFER_SCE   (1ull << 0)
 
 /* Matches the push order in usermode.asm (lowest address first). */
@@ -69,6 +70,10 @@ void arch_thread_switch(struct thread *prev, struct thread *next)
     vmm_space_activate(next->proc ? next->proc->as : NULL);
     if (next->proc || prev->fs_base)
         wrmsr(MSR_FS_BASE, next->fs_base);      /* user TLS (kernel ignores FS) */
+    /* In the kernel GS points at struct cpu and the user's GS base is
+     * parked in KERNEL_GS_BASE; SWAPGS on the way out brings it back. */
+    if (next->proc || prev->gs_base)
+        wrmsr(MSR_KERNEL_GS_BASE, next->gs_base);
 }
 
 /* Copies a NUL-terminated user string (validated byte by byte). */
@@ -427,6 +432,13 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
         r = process_thread_create(p, f->rdi, f->rsi, f->rdx);
         break;
     case SYS_THREAD_EXIT:
+        /* Optional notify word: set to 1 and woken once this thread no
+         * longer runs on its user stack, so a joiner may free it. */
+        if (f->rsi && !(f->rsi & 3) && f->rsi < VMM_USER_TOP) {
+            uint32_t one = 1;
+            if (!copy_to_user(f->rsi, &one, sizeof(one)))
+                sched_wake((uint64_t)p, f->rsi, 0x7FFFFFFF);
+        }
         process_thread_exit((int)f->rdi);
     case SYS_FUTEX:
         r = sys_futex(p, f->rdi, f->rsi, f->rdx, f->r10);
@@ -446,6 +458,19 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
     case SYS_GETCPU:
         r = this_cpu()->index;
         break;
+    case SYS_SET_GS: {
+        if (f->rdi >= VMM_USER_TOP) {
+            r = -E_INVAL;
+            break;
+        }
+        /* No switch may run between the two writes (it reloads the MSR). */
+        uint64_t fl = irq_save();
+        sched_current()->gs_base = f->rdi;
+        wrmsr(MSR_KERNEL_GS_BASE, f->rdi);
+        irq_restore(fl);
+        r = 0;
+        break;
+    }
     case SYS_WIN_DESTROY:
         r = uwin_destroy(p, (uint32_t)f->rdi);
         break;

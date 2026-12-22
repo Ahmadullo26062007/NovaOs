@@ -7,7 +7,7 @@
 | 8.3 Ko'p yadroli scheduling, SMAP/SMEP, xavfsiz user copy, TLB shootdown | ✅ |
 | 8.4 libc porti (mlibc), System V exec stek | ✅ |
 | 8.5a PE DLL loader, o'z `ntdll.dll` + `kernel32.dll` (PE DLL) | ✅ |
-| 8.5b TEB/PEB (`gs:`), `CreateThread`, TLS | rejada |
+| 8.5b TEB/PEB (`gs:`), `CreateThread`, TLS | ✅ |
 | 8.5c SEH (`.pdata` unwind, istisnolar) → Wine PE DLL'lari | rejada |
 
 ## 8.1 Fayl tizimlari
@@ -332,9 +332,71 @@ Havola endi foydalanuvchi qismida saqlanadi.
 
 ### Cheklovlar
 
-Last error hali butun jarayon uchun bitta (TEB yo'q — 8.5b); `MEM_RESERVE`
+~~Last error butun jarayon uchun bitta~~ (8.5b da TEB'ga ko'chdi); `MEM_RESERVE`
 xotirani darhol ajratadi; `VirtualProtect` yo'q (eski himoyani kuzatish
 kerak); DLL'lar xotiradan chiqarilmaydi (`FreeLibrary` faqat hisobni
-kamaytiradi); TLS katalogi e'tiborsiz qoldiriladi (ogohlantirish bilan);
-SEH, thread'lar, fayllar, Unicode API yo'q — shuning uchun MSVC/mingw CRT
+kamaytiradi); SEH, fayllar, Unicode API yo'q — shuning uchun MSVC/mingw CRT
 bilan yig'ilgan dasturlar hali ishlamaydi.
+
+## 8.5b TEB/PEB, Windows thread'lari, TLS
+
+### Kernel
+
+- `struct thread` ga `gs_base` qo'shildi. Kernel ichida GS `struct cpu`
+  ni ko'rsatadi, foydalanuvchining GS bazasi esa `KERNEL_GS_BASE` MSR'da
+  turadi (`swapgs` chiqishda qaytaradi). Shuning uchun
+  `arch_thread_switch` keyingi thread'ning `gs_base` ini `KERNEL_GS_BASE`
+  ga yozadi.
+- Yangi syscall `SYS_SET_GS` (32) — joriy thread'ning user GS bazasi
+  (uzilishlar o'chiq holda: maydon va MSR orasida almashuv bo'lmasin).
+  CR4.FSGSBASE yoqilmagan — user o'zi `wrgsbase` qila olmaydi.
+- `SYS_THREAD_EXIT(code, notify)`: `notify` berilsa, kernel unga 1 yozadi va
+  futex'ni uyg'otadi — thread endi user stekida emas, kutayotgan tomon
+  stek va TEB'ni bo'shatishi mumkin (Linux'dagi `CLEARTID` g'oyasi).
+
+### ntdll / kernel32
+
+- `NovaProcessInit` (ntdll yuklanishi bilan, har jarayonda — import
+  qilinmasa ham): PEB (`ImageBaseAddress`, `ProcessHeap`), asosiy
+  thread TEB'i, `gs:0x30` = TEB. Offsetlar x64 Windows'niki
+  (`_Static_assert` bilan tekshiriladi): `ClientId` 0x40, TLS massivi 0x58,
+  PEB 0x60, `LastErrorValue` 0x68, `TlsSlots` 0x1480.
+- Last error — TEB'da (`GetLastError` → `NTDLL.RtlGetLastWin32Error`).
+- Thread'lar: `RtlCreateUserThread` (1 MiB stek + guard sahifa, o'z TEB,
+  handle jadvali `0x2000+4n`), `RtlExitUserThread`,
+  `NtWaitForSingleObject` (futex, timeout bilan), `NtClose`,
+  `NtQueryInformationThread`. Chiqqan va handle'i yopilgan thread'larning
+  steki va TEB'i keyingi `NtClose`/`CreateThread` da qaytariladi.
+- kernel32: `CreateThread`, `ExitThread`, `WaitForSingleObject`,
+  `GetExitCodeThread` (`STILL_ACTIVE`), `CloseHandle`,
+  `GetCurrentThreadId`, `GetCurrentThread/Process`,
+  `TlsAlloc/TlsFree/TlsGetValue/TlsSetValue` (64 slot; yangi slot barcha
+  thread'larda 0).
+- Implicit TLS (`__declspec(thread)`): loader har bir image'ni
+  `NovaLdrRegisterModule` bilan ro'yxatga oladi; TLS katalogi bo'lsa indeks
+  beriladi (`_tls_index`), har bir thread shablondan nusxa oladi
+  (`gs:0x58`). TLS callback'lar va `DllMain` — `PROCESS_ATTACH`,
+  `THREAD_ATTACH`, `THREAD_DETACH` (detach teskari tartibda).
+
+### Test — `winthread.exe` (`tools/test-win32.sh`, endi `-smp 4`)
+
+22 tekshiruv: `gs:0x30`/ClientId/PEB maydonlari, last error TEB+0x68 da,
+TLS callback (`PROCESS_ATTACH`), `TlsAlloc`, 4 thread: har birining o'z
+TEB'i, last error'i, TLS slot'i, `__declspec(thread)` nusxasi va
+`Sleep` dan keyin ham to'g'ri `gs`; 4 × 100 000 atomik qo'shish; chiqish
+kodlari; asosiy thread holati buzilmagan; `DllMain` va TLS callback
+`THREAD_ATTACH/DETACH` har thread uchun bir marta; `STILL_ACTIVE`,
+timeout, `ExitThread(77)`, ikki marta `CloseHandle` rad etiladi,
+`TlsFree`; 64 marta yaratish/kutish/yopish. KVM (3 marta) va TCG'da o'tdi.
+
+Topilgan xatolar: (1) testning o'zida — `TlsGetValue` last error'ni 0
+qiladi (Windows semantikasi), test buni hisobga olmagan edi; (2) 4 CPU'da
+oyna menejerining log qatori `winmsg` chiqishi o'rtasiga tushib, satrli
+tekshiruv yiqildi — tekshiruv dastur chiqish kodiga almashtirildi.
+
+### Cheklovlar
+
+`CREATE_SUSPENDED` yo'q; faqat thread obyektlarini kutish mumkin (event,
+mutex, semaphore — keyin); `LoadLibrary` bilan yuklangan TLS'li DLL
+blokini faqat yuklagan thread va yangi thread'lar oladi; loader lock yo'q
+(`DllMain(THREAD_*)` parallel chaqirilishi mumkin); handle jadvali 256 ta.

@@ -90,10 +90,99 @@ typedef struct {
 #define NOVA_HANDLE_STDOUT ((HANDLE)(ULONG_PTR)0x1001)
 #define NOVA_HANDLE_STDERR ((HANDLE)(ULONG_PTR)0x1002)
 
+#define STATUS_TIMEOUT  ((NTSTATUS)0x00000102)
+#define STATUS_PENDING  ((NTSTATUS)0x00000103)    /* = STILL_ACTIVE (259) */
+#define STATUS_NO_MORE_ENTRIES ((NTSTATUS)0x8000001A)
+#define STATUS_INSUFFICIENT_RESOURCES ((NTSTATUS)0xC000009A)
+#define DLL_THREAD_ATTACH  2
+#define DLL_THREAD_DETACH  3
+#define NtCurrentThread() ((HANDLE)(LONG_PTR)-2)
+#define NOVA_TLS_SLOTS 64
+
+typedef struct { HANDLE UniqueProcess, UniqueThread; } CLIENT_ID;
+
+typedef struct _NT_TIB {
+    PVOID ExceptionList, StackBase, StackLimit, SubSystemTib, FiberData, ArbitraryUserPointer;
+    struct _NT_TIB *Self;
+} NT_TIB;
+
+/* Only the fields NovaOS fills are named; the offsets are those of x64
+ * Windows, because compiled code reads them directly through gs:. */
+typedef struct _PEB {
+    BYTE InheritedAddressSpace, ReadImageFileExecOptions, BeingDebugged, BitField;
+    BYTE pad0[4];
+    HANDLE Mutant;                      /* 0x08 */
+    PVOID ImageBaseAddress;             /* 0x10 */
+    PVOID Ldr;                          /* 0x18 */
+    PVOID ProcessParameters;            /* 0x20 */
+    PVOID SubSystemData;                /* 0x28 */
+    HANDLE ProcessHeap;                 /* 0x30 */
+    BYTE pad1[0x400 - 0x38];
+} PEB;
+
+struct nova_thread;
+
+typedef struct _TEB {
+    NT_TIB Tib;                         /* 0x000, Self at 0x30 */
+    PVOID EnvironmentPointer;           /* 0x038 */
+    CLIENT_ID ClientId;                 /* 0x040 */
+    PVOID ActiveRpcHandle;              /* 0x050 */
+    PVOID ThreadLocalStoragePointer;    /* 0x058: implicit TLS blocks */
+    PEB *ProcessEnvironmentBlock;       /* 0x060 */
+    ULONG LastErrorValue;               /* 0x068 */
+    BYTE pad0[0x1480 - 0x6C];
+    PVOID TlsSlots[NOVA_TLS_SLOTS];     /* 0x1480: TlsGetValue/TlsSetValue */
+    BYTE pad1[0x1780 - 0x1680];
+    PVOID TlsExpansionSlots;            /* 0x1780 */
+    BYTE pad2[0x1F00 - 0x1788];
+    /* NovaOS private (beyond the Windows-defined part). */
+    struct nova_thread *NovaThread;     /* 0x1F00: NULL on the main thread */
+    struct _TEB *NovaNextTeb;           /* 0x1F08: list of all TEBs */
+    BYTE pad3[0x2000 - 0x1F10];
+} TEB;
+
+_Static_assert(__builtin_offsetof(TEB, Tib.Self) == 0x30, "TEB.Self");
+_Static_assert(__builtin_offsetof(TEB, ClientId) == 0x40, "TEB.ClientId");
+_Static_assert(__builtin_offsetof(TEB, ThreadLocalStoragePointer) == 0x58, "TEB.TLS");
+_Static_assert(__builtin_offsetof(TEB, ProcessEnvironmentBlock) == 0x60, "TEB.PEB");
+_Static_assert(__builtin_offsetof(TEB, LastErrorValue) == 0x68, "TEB.LastError");
+_Static_assert(__builtin_offsetof(TEB, TlsSlots) == 0x1480, "TEB.TlsSlots");
+_Static_assert(__builtin_offsetof(PEB, ProcessHeap) == 0x30, "PEB.ProcessHeap");
+_Static_assert(sizeof(TEB) == 0x2000, "TEB size");
+
+static inline TEB *nova_teb(void)
+{
+    TEB *t;
+    __asm__ volatile("mov %%gs:0x30, %0" : "=r"(t));
+    return t;
+}
+
+typedef struct {
+    NTSTATUS ExitStatus;
+    PVOID TebBaseAddress;
+    CLIENT_ID ClientId;
+    ULONG_PTR AffinityMask;
+    LONG Priority, BasePriority;
+} THREAD_BASIC_INFORMATION;
+
+typedef struct {
+    uint64_t StartAddressOfRawData, EndAddressOfRawData, AddressOfIndex, AddressOfCallBacks;
+    ULONG SizeOfZeroFill, Characteristics;
+} IMAGE_TLS_DIRECTORY64;
+
+typedef void (WINAPI *PIMAGE_TLS_CALLBACK)(PVOID base, ULONG reason, PVOID reserved);
+typedef BOOL (WINAPI *DLL_MAIN)(PVOID base, ULONG reason, PVOID reserved);
+
 /* The PE loader lives in winrun (a NovaOS ELF program). It hands ntdll its
  * entry points once ntdll is mapped; the NovaLdr* exports of ntdll call
  * them. Names are NovaOS-specific on purpose: they take ANSI strings, not
- * the UNICODE_STRING of the real LdrLoadDll. */
+ * the UNICODE_STRING of the real LdrLoadDll.
+ *
+ * NovaProcessInit(ops, exe_base) is called once, right after ntdll is
+ * mapped: it creates the PEB, the process heap and the main thread's TEB
+ * (GS base). NovaLdrRegisterModule(base, dll_main, tls_dir) is called for
+ * every image before its DllMain: it sets up implicit TLS and remembers
+ * the image for DLL_THREAD_ATTACH / DETACH. */
 struct nova_ldr_ops {
     NTSTATUS (WINAPI *load_dll)(const char *name, HMODULE *module);
     NTSTATUS (WINAPI *get_dll_handle)(const char *name, HMODULE *module);

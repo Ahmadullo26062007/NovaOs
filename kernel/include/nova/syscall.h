@@ -34,12 +34,13 @@
 #define SYS_MUNMAP      24  /* munmap(addr, len)                           */
 #define SYS_MPROTECT    25  /* mprotect(addr, len, prot)                   */
 #define SYS_THREAD_CREATE 26 /* thread_create(entry, stack, arg) -> tid    */
-#define SYS_THREAD_EXIT 27  /* thread_exit(code)                           */
+#define SYS_THREAD_EXIT 27  /* thread_exit(code, notify): *notify = 1 + wake */
 #define SYS_FUTEX       28  /* futex(addr, op, value, timeout_ms)          */
 #define SYS_SET_TLS     29  /* set_tls(base): FS base of this thread       */
 #define SYS_GETTID      30
 #define SYS_GETCPU      31  /* getcpu() -> index of the CPU we run on       */
-#define SYS_COUNT    32
+#define SYS_SET_GS      32  /* set_gs(base): user GS base of this thread  */
+#define SYS_COUNT    33
 
 /* POSIX-style protection and mapping flags (mmap family) */
 #define MPROT_READ   1

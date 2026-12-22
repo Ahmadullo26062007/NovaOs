@@ -13,8 +13,12 @@
  * through ntdll (NovaLdrSetOps). user32.dll is still built in here: it needs
  * the NovaOS window API, which is ELF-side.
  *
- * Not supported (yet): the TEB/PEB (gs:), TLS, SEH/unwinding, unloading
- * DLLs, Unicode (W) APIs, threads, files, the registry.
+ * 8.5b: ntdll is loaded first and builds the PEB/TEB (gs:); every image
+ * is registered with ntdll (implicit TLS, DLL_THREAD_ATTACH/DETACH) and
+ * its TLS callbacks run before DllMain / the entry point.
+ *
+ * Not supported (yet): SEH/unwinding, unloading DLLs, Unicode (W) APIs,
+ * files, the registry.
  */
 #include <nova.h>
 
@@ -143,6 +147,11 @@ struct section_header {
 
 struct import_desc {
     uint32_t lookup_rva, timestamp, forwarder, name_rva, iat_rva;
+} __attribute__((packed));
+
+struct tls_dir64 {
+    uint64_t start, end, index, callbacks;   /* virtual addresses (relocated) */
+    uint32_t zero_fill, characteristics;
 } __attribute__((packed));
 
 struct export_dir {
@@ -511,7 +520,9 @@ static void unlink_module(struct module *m)
         }
 }
 
-static void hand_ops_to_ntdll(struct module *ntdll);
+static void init_ntdll(struct module *ntdll);
+static NTSTATUS register_image(struct module *m, void *dll_main);
+static void tls_callbacks(struct module *m, DWORD reason);
 
 /* Loads a DLL and its dependencies (or finds it already loaded). DllMain
  * is not called here: run_dll_mains() does that, dependencies first. */
@@ -572,7 +583,7 @@ static NTSTATUS load_module(const char *name, struct module **out)
         init_queue[ninit++] = m;
     printf("winrun: loaded %s, %u imports bound\n", m->name, bound);
     if (!strcmp_s(m->name, "ntdll.dll"))
-        hand_ops_to_ntdll(m);
+        init_ntdll(m);
     *out = m;
     return STATUS_SUCCESS;
 }
@@ -587,10 +598,15 @@ static NTSTATUS run_dll_mains(bool static_load)
         if (m->attached)
             continue;
         m->attached = true;
-        if (!m->opt->entry_rva)
+        BOOL (WINAPI *dll_main)(void *, DWORD, void *) = m->opt->entry_rva ?
+            (BOOL (WINAPI *)(void *, DWORD, void *))(m->base + m->opt->entry_rva) : NULL;
+        if (register_image(m, (void *)dll_main)) {
+            result = STATUS_DLL_INIT_FAILED;
             continue;
-        BOOL (WINAPI *dll_main)(void *, DWORD, void *) =
-            (BOOL (WINAPI *)(void *, DWORD, void *))(m->base + m->opt->entry_rva);
+        }
+        tls_callbacks(m, 1);
+        if (!dll_main)
+            continue;
         BOOL ok = dll_main(m->base, 1, static_load ? (void *)1 : NULL);
         printf("winrun: DllMain(%s, PROCESS_ATTACH) -> %d\n", m->name, ok);
         if (!ok)
@@ -657,14 +673,74 @@ static const struct nova_ldr_ops ldr_ops = {
     ldr_load_dll, ldr_get_dll_handle, ldr_get_proc, ldr_unload_dll,
 };
 
-static void hand_ops_to_ntdll(struct module *ntdll)
+/* ntdll exports used by the loader. */
+static NTSTATUS (WINAPI *ntdll_register)(void *base, void *dll_main, const void *tls_dir);
+
+/* Called as soon as ntdll is mapped: it builds the PEB, the process heap
+ * and the main thread's TEB (GS base), and learns the loader entry points. */
+static void init_ntdll(struct module *ntdll)
 {
-    void *fn;
-    if (resolve_export(ntdll, "NovaLdrSetOps", 0, &fn, 0)) {
-        printf("winrun: ntdll.dll has no NovaLdrSetOps (LoadLibrary will not work)\n");
+    void *init, *reg;
+    if (resolve_export(ntdll, "NovaProcessInit", 0, &init, 0) ||
+        resolve_export(ntdll, "NovaLdrRegisterModule", 0, &reg, 0)) {
+        printf("winrun: ntdll.dll lacks NovaProcessInit / NovaLdrRegisterModule\n");
         return;
     }
-    ((void (WINAPI *)(const struct nova_ldr_ops *))fn)(&ldr_ops);
+    NTSTATUS st = ((NTSTATUS (WINAPI *)(const struct nova_ldr_ops *, void *))init)(
+        &ldr_ops, exe ? exe->base : NULL);
+    if (st) {
+        printf("winrun: NovaProcessInit failed (%#x)\n", (unsigned)st);
+        return;
+    }
+    ntdll_register = (NTSTATUS (WINAPI *)(void *, void *, const void *))reg;
+    printf("winrun: PEB, TEB and process heap ready (gs:0x30 = TEB)\n");
+}
+
+/* The image's TLS directory (implicit __declspec(thread) data), if valid. */
+static const struct tls_dir64 *tls_dir_of(struct module *m)
+{
+    if (!m->base || m->opt->dir_count <= DIR_TLS || !m->opt->dirs[DIR_TLS].size)
+        return NULL;
+    struct data_dir d = m->opt->dirs[DIR_TLS];
+    if (d.size < sizeof(struct tls_dir64) || !rva_ok(m, d.rva, sizeof(struct tls_dir64)))
+        return NULL;
+    const struct tls_dir64 *t = (const void *)(m->base + d.rva);
+    uint64_t lo = (uint64_t)m->base, hi = lo + m->size;
+    bool ok = t->start >= lo && t->start <= t->end && t->end <= hi &&
+              t->index >= lo && t->index + 4 <= hi &&
+              (!t->callbacks || (t->callbacks >= lo && t->callbacks + 8 <= hi));
+    if (!ok) {
+        printf("winrun: %s: bad TLS directory ignored\n", m->name);
+        return NULL;
+    }
+    return t;
+}
+
+static NTSTATUS register_image(struct module *m, void *dll_main)
+{
+    const struct tls_dir64 *tls = tls_dir_of(m);
+    if (!ntdll_register)
+        return tls ? STATUS_DLL_INIT_FAILED : STATUS_SUCCESS;
+    NTSTATUS st = ntdll_register(m->base, dll_main, tls);
+    if (st)
+        printf("winrun: %s: registration with ntdll failed (%#x)\n", m->name, (unsigned)st);
+    else if (tls)
+        printf("winrun: %s: implicit TLS, %lu bytes, index %u\n", m->name,
+               (unsigned long)(tls->end - tls->start + tls->zero_fill), *(uint32_t *)tls->index);
+    return st;
+}
+
+static void tls_callbacks(struct module *m, DWORD reason)
+{
+    const struct tls_dir64 *tls = tls_dir_of(m);
+    if (!tls || !tls->callbacks)
+        return;
+    uint64_t hi = (uint64_t)m->base + m->size;
+    for (uint64_t *cb = (uint64_t *)tls->callbacks; (uint64_t)(cb + 1) <= hi && *cb; cb++) {
+        ((void (WINAPI *)(void *, DWORD, void *))*cb)(m->base, reason, NULL);
+        printf("winrun: %s: TLS callback %#lx (reason %u) done\n", m->name,
+               (unsigned long)(*cb - (uint64_t)m->base), reason);
+    }
 }
 
 /* ------------------------------------------------------------ main */
@@ -698,8 +774,12 @@ int main(void)
         return fail("this is a DLL, not a program");
     exe->next = modules;
     modules = exe;
-    if (exe->opt->dir_count > DIR_TLS && exe->opt->dirs[DIR_TLS].size)
-        printf("winrun: warning: TLS directory ignored (not supported yet)\n");
+
+    /* ntdll is in every Windows process, imported or not: it owns the
+     * PEB/TEB (gs:), the heap and thread creation. */
+    struct module *ntdll;
+    if (load_module("ntdll.dll", &ntdll) || !ntdll_register)
+        return fail("cannot initialise ntdll.dll");
 
     unsigned bound;
     NTSTATUS st = bind_imports(exe, &bound);
@@ -712,6 +792,9 @@ int main(void)
         printf("winrun: a DLL failed to initialise\n");
         return 3;
     }
+    if (register_image(exe, NULL))
+        return 3;
+    tls_callbacks(exe, 1);
 
     int (WINAPI *entry)(void) = (int (WINAPI *)(void))(exe->base + exe->opt->entry_rva);
     int rc = entry();

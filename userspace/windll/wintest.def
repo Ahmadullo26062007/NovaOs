@@ -2,5 +2,7 @@ LIBRARY wintest.dll
 EXPORTS
 TestAdd
 TestAttachCount DATA
+TestThreadAttach DATA
+TestThreadDetach DATA
 TestGreeting
 TestSecret @7 NONAME

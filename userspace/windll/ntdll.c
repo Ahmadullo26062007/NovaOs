@@ -5,7 +5,6 @@
  * implemented here, like on Windows. kernel32.dll is built on top of it.
  *
  * Simplifications (documented in docs/phase8-system.md, 8.5):
- *  - the last error is process-wide until there is a TEB (8.5b);
  *  - committed memory is always backed (MEM_RESERVE = MEM_COMMIT);
  *  - only the console handles can be written; no files yet.
  */
@@ -90,10 +89,11 @@ DLLEXPORT size_t strlen(const char *s)
 
 /* ------------------------------------------------------------ last error */
 
-static ULONG last_error;                             /* -> TEB in 8.5b */
+/* Per thread, in the TEB (gs:0x68), as on Windows. */
+DLLEXPORT ULONG NTAPI RtlGetLastWin32Error(void) { return nova_teb()->LastErrorValue; }
+DLLEXPORT void NTAPI RtlSetLastWin32Error(ULONG e) { nova_teb()->LastErrorValue = e; }
 
-DLLEXPORT ULONG NTAPI RtlGetLastWin32Error(void) { return last_error; }
-DLLEXPORT void NTAPI RtlSetLastWin32Error(ULONG e) { last_error = e; }
+DLLEXPORT TEB *NTAPI NtCurrentTeb(void) { return nova_teb(); }
 
 DLLEXPORT ULONG NTAPI RtlNtStatusToDosError(NTSTATUS s)
 {
@@ -236,7 +236,7 @@ static int win_prot(ULONG protect, int64_t *prot)
 }
 
 /* Allocations by base address, so MEM_RELEASE with size 0 knows the size. */
-#define MAX_VM 512
+#define MAX_VM 4096
 static struct { ULONG_PTR base; SIZE_T size; } vm_table[MAX_VM];
 static volatile int vm_lock;
 
@@ -534,11 +534,461 @@ DLLEXPORT PVOID NTAPI RtlDestroyHeap(HANDLE handle)
     return NULL;
 }
 
-/* ------------------------------------------------------------ loader */
+/* ------------------------------------------------------------ handles
+ *
+ * Kernel objects of this process (so far: threads). Handle values are
+ * multiples of 4 from 0x2000 up, like on Windows they are small numbers;
+ * the console handles 0x1000-0x1002 and the pseudo handles -1/-2 are
+ * separate. */
 
+#define MAX_HANDLES 256
+#define HANDLE_BASE 0x2000u
+enum { H_FREE, H_THREAD };
+static struct { int type; void *obj; } handles[MAX_HANDLES];
+static volatile int handle_lock;
+
+static HANDLE handle_new(int type, void *obj)
+{
+    HANDLE h = NULL;
+    lock(&handle_lock);
+    for (unsigned i = 0; i < MAX_HANDLES; i++)
+        if (handles[i].type == H_FREE) {
+            handles[i].type = type;
+            handles[i].obj = obj;
+            h = (HANDLE)(ULONG_PTR)(HANDLE_BASE + 4 * i);
+            break;
+        }
+    unlock(&handle_lock);
+    return h;
+}
+
+static int handle_index(HANDLE h)
+{
+    ULONG_PTR v = (ULONG_PTR)h;
+    if (v < HANDLE_BASE || (v & 3) || (v - HANDLE_BASE) / 4 >= MAX_HANDLES)
+        return -1;
+    return (int)((v - HANDLE_BASE) / 4);
+}
+
+static void *handle_get(HANDLE h, int type)
+{
+    int i = handle_index(h);
+    void *obj = NULL;
+    lock(&handle_lock);
+    if (i >= 0 && handles[i].type == type)
+        obj = handles[i].obj;
+    unlock(&handle_lock);
+    return obj;
+}
+
+/* Removes a handle; returns its type (H_FREE if it was not valid). */
+static int handle_take(HANDLE h, void **obj)
+{
+    int i = handle_index(h), type = H_FREE;
+    lock(&handle_lock);
+    if (i >= 0 && handles[i].type != H_FREE) {
+        type = handles[i].type;
+        *obj = handles[i].obj;
+        handles[i].type = H_FREE;
+    }
+    unlock(&handle_lock);
+    return type;
+}
+
+/* ------------------------------------------------------------ PEB, TEBs */
+
+static PEB *peb;
 static struct nova_ldr_ops ldr;
+static TEB *teb_list;                                /* every live TEB */
+static volatile int teb_lock;
 
-DLLEXPORT void NTAPI NovaLdrSetOps(const struct nova_ldr_ops *ops) { ldr = *ops; }
+static TEB *teb_new(void)
+{
+    TEB *t = vm_alloc(sizeof(TEB));                  /* zeroed */
+    if (!t)
+        return NULL;
+    t->Tib.Self = &t->Tib;
+    t->ProcessEnvironmentBlock = peb;
+    t->ClientId.UniqueProcess = (HANDLE)(ULONG_PTR)sc(SYS_GETPID, 0, 0, 0, 0);
+    lock(&teb_lock);
+    t->NovaNextTeb = teb_list;
+    teb_list = t;
+    unlock(&teb_lock);
+    return t;
+}
+
+static void teb_free(TEB *t)
+{
+    lock(&teb_lock);
+    for (TEB **pp = &teb_list; *pp; pp = &(*pp)->NovaNextTeb)
+        if (*pp == t) {
+            *pp = t->NovaNextTeb;
+            break;
+        }
+    unlock(&teb_lock);
+    vm_free(t);
+}
+
+static void set_gs(TEB *t) { sc(SYS_SET_GS, (int64_t)t, 0, 0, 0); }
+
+/* ------------------------------------------------------------ modules, implicit TLS
+ *
+ * Every image is registered before its DllMain runs. Images with a TLS
+ * directory (__declspec(thread) data) get a TLS index; each thread owns
+ * an array (TEB.ThreadLocalStoragePointer, gs:0x58) of per-image blocks
+ * copied from the image's template. */
+
+#define MAX_MODULES 32
+static struct {
+    PVOID base;
+    DLL_MAIN dll_main;                               /* NULL for the executable */
+    const IMAGE_TLS_DIRECTORY64 *tls;
+    ULONG tls_index;
+} mods[MAX_MODULES];
+static volatile int nmods;
+static ULONG ntls;                                   /* TLS indexes handed out */
+static volatile int mod_lock;
+
+static void *tls_block_new(const IMAGE_TLS_DIRECTORY64 *tls)
+{
+    SIZE_T data = tls->EndAddressOfRawData - tls->StartAddressOfRawData;
+    SIZE_T total = data + tls->SizeOfZeroFill;
+    void *b = RtlAllocateHeap(peb->ProcessHeap, HEAP_ZERO_MEMORY, total ? total : 1);
+    if (b)
+        memcpy(b, (const void *)tls->StartAddressOfRawData, data);
+    return b;
+}
+
+/* The TLS array of a new thread: one block per registered TLS image. */
+static void **tls_array_new(void)
+{
+    lock(&mod_lock);
+    int n = nmods;
+    ULONG count = ntls;
+    unlock(&mod_lock);
+    void **arr = RtlAllocateHeap(peb->ProcessHeap, HEAP_ZERO_MEMORY, (count ? count : 1) * 8);
+    for (int i = 0; arr && i < n; i++)
+        if (mods[i].tls)
+            arr[mods[i].tls_index] = tls_block_new(mods[i].tls);
+    return arr;
+}
+
+static void tls_array_free(TEB *teb)
+{
+    void **arr = teb->ThreadLocalStoragePointer;
+    if (!arr)
+        return;
+    teb->ThreadLocalStoragePointer = NULL;
+    for (ULONG i = 0; i < ntls; i++)
+        RtlFreeHeap(peb->ProcessHeap, 0, arr[i]);
+    RtlFreeHeap(peb->ProcessHeap, 0, arr);
+}
+
+/* TLS callbacks, then DllMain, of every image: forwards for ATTACH,
+ * backwards for DETACH (as the Windows loader does). */
+static void notify_images(ULONG reason)
+{
+    int n = __atomic_load_n(&nmods, __ATOMIC_ACQUIRE);
+    for (int k = 0; k < n; k++) {
+        int i = reason == DLL_THREAD_DETACH ? n - 1 - k : k;
+        if (mods[i].tls && mods[i].tls->AddressOfCallBacks)
+            for (PIMAGE_TLS_CALLBACK *cb = (PIMAGE_TLS_CALLBACK *)mods[i].tls->AddressOfCallBacks;
+                 *cb; cb++)
+                (*cb)(mods[i].base, reason, NULL);
+        if (mods[i].dll_main)
+            mods[i].dll_main(mods[i].base, reason, NULL);
+    }
+}
+
+DLLEXPORT NTSTATUS NTAPI NovaProcessInit(const struct nova_ldr_ops *ops, PVOID exe_base)
+{
+    if (peb)
+        return STATUS_INVALID_PARAMETER;             /* once per process */
+    ldr = *ops;
+    peb = vm_alloc(sizeof(PEB));
+    if (!peb)
+        return STATUS_NO_MEMORY;
+    peb->ImageBaseAddress = exe_base;
+    peb->ProcessHeap = RtlCreateHeap(HEAP_GROWABLE, NULL, 0, 0, NULL, NULL);
+    TEB *teb = peb->ProcessHeap ? teb_new() : NULL;
+    if (!teb)
+        return STATUS_NO_MEMORY;
+    teb->ClientId.UniqueThread = (HANDLE)(ULONG_PTR)sc(SYS_GETTID, 0, 0, 0, 0);
+    set_gs(teb);                                     /* main thread: gs -> TEB */
+    return STATUS_SUCCESS;
+}
+
+/* Called on the main thread before the image's DllMain / entry point. */
+DLLEXPORT NTSTATUS NTAPI NovaLdrRegisterModule(PVOID base, DLL_MAIN dll_main,
+                                               const IMAGE_TLS_DIRECTORY64 *tls)
+{
+    lock(&mod_lock);
+    int i = nmods;
+    if (i >= MAX_MODULES) {
+        unlock(&mod_lock);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    mods[i].base = base;
+    mods[i].dll_main = dll_main;
+    mods[i].tls = tls;
+    if (tls) {
+        mods[i].tls_index = ntls++;
+        *(ULONG *)tls->AddressOfIndex = mods[i].tls_index;
+    }
+    __atomic_store_n(&nmods, i + 1, __ATOMIC_RELEASE);
+    unlock(&mod_lock);
+
+    /* The calling thread gets its block now. Threads that already run
+     * do not (Windows XP behaved the same for LoadLibrary'd DLLs). */
+    if (tls) {
+        TEB *teb = nova_teb();
+        void **old = teb->ThreadLocalStoragePointer;
+        void **arr = RtlAllocateHeap(peb->ProcessHeap, HEAP_ZERO_MEMORY, ntls * 8);
+        if (!arr)
+            return STATUS_NO_MEMORY;
+        for (ULONG k = 0; old && k + 1 < ntls; k++)
+            arr[k] = old[k];
+        arr[mods[i].tls_index] = tls_block_new(tls);
+        teb->ThreadLocalStoragePointer = arr;
+        RtlFreeHeap(peb->ProcessHeap, 0, old);
+    }
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------ TLS slots */
+
+static uint64_t tls_bitmap;
+
+/* A new slot is zero in every thread (TlsAlloc guarantees it). */
+DLLEXPORT NTSTATUS NTAPI NovaTlsAlloc(ULONG *index)
+{
+    NTSTATUS st = STATUS_NO_MORE_ENTRIES;
+    lock(&teb_lock);
+    for (ULONG i = 0; i < NOVA_TLS_SLOTS; i++)
+        if (!(tls_bitmap & (1ull << i))) {
+            tls_bitmap |= 1ull << i;
+            for (TEB *t = teb_list; t; t = t->NovaNextTeb)
+                t->TlsSlots[i] = NULL;
+            *index = i;
+            st = STATUS_SUCCESS;
+            break;
+        }
+    unlock(&teb_lock);
+    return st;
+}
+
+DLLEXPORT NTSTATUS NTAPI NovaTlsFree(ULONG index)
+{
+    NTSTATUS st = STATUS_INVALID_PARAMETER;
+    lock(&teb_lock);
+    if (index < NOVA_TLS_SLOTS && (tls_bitmap & (1ull << index))) {
+        tls_bitmap &= ~(1ull << index);
+        for (TEB *t = teb_list; t; t = t->NovaNextTeb)
+            t->TlsSlots[index] = NULL;
+        st = STATUS_SUCCESS;
+    }
+    unlock(&teb_lock);
+    return st;
+}
+
+/* ------------------------------------------------------------ threads */
+
+struct nova_thread {
+    volatile uint32_t done;              /* set to 1 by the kernel at exit */
+    NTSTATUS exit_status;
+    ULONG tid;
+    void *stack;
+    TEB *teb;
+    NTSTATUS (NTAPI *start)(PVOID);
+    PVOID param;
+    volatile int closed;                 /* its handle is closed */
+    struct nova_thread *next;
+};
+
+static struct nova_thread *threads;      /* created by RtlCreateUserThread */
+static volatile int thread_lock;
+
+/* Frees threads that have exited and whose handle is closed: only then is
+ * nobody on their stack or using their TEB any more. */
+static void reap_threads(void)
+{
+    struct nova_thread *dead = NULL;
+    lock(&thread_lock);
+    for (struct nova_thread **pp = &threads; *pp;) {
+        struct nova_thread *t = *pp;
+        if (t->closed && __atomic_load_n(&t->done, __ATOMIC_ACQUIRE)) {
+            *pp = t->next;
+            t->next = dead;
+            dead = t;
+        } else {
+            pp = &t->next;
+        }
+    }
+    unlock(&thread_lock);
+    while (dead) {
+        struct nova_thread *t = dead;
+        dead = t->next;
+        vm_free(t->stack);
+        teb_free(t->teb);
+        RtlFreeHeap(peb->ProcessHeap, 0, t);
+    }
+}
+
+DLLEXPORT __attribute__((noreturn)) void NTAPI RtlExitUserThread(NTSTATUS status)
+{
+    TEB *teb = nova_teb();
+    struct nova_thread *t = teb->NovaThread;
+    notify_images(DLL_THREAD_DETACH);
+    tls_array_free(teb);
+    if (t)
+        t->exit_status = status;
+    /* The kernel sets t->done once we are off the user stack. */
+    sc(SYS_THREAD_EXIT, (int64_t)status, t ? (int64_t)&t->done : 0, 0, 0);
+    __builtin_unreachable();
+}
+
+/* First code of a new thread. The kernel enters it with the System V
+ * convention (argument in rdi), hence the attribute. */
+__attribute__((sysv_abi, noreturn)) static void thread_start(struct nova_thread *t)
+{
+    set_gs(t->teb);
+    t->teb->ClientId.UniqueThread = (HANDLE)(ULONG_PTR)sc(SYS_GETTID, 0, 0, 0, 0);
+    t->teb->ThreadLocalStoragePointer = tls_array_new();
+    notify_images(DLL_THREAD_ATTACH);
+    RtlExitUserThread(t->start(t->param));
+}
+
+DLLEXPORT NTSTATUS NTAPI RtlCreateUserThread(HANDLE process, PVOID sd, BOOLEAN suspended,
+                                             ULONG zero_bits, SIZE_T max_stack,
+                                             SIZE_T commit_stack,
+                                             NTSTATUS (NTAPI *start)(PVOID), PVOID param,
+                                             HANDLE *thread, CLIENT_ID *cid)
+{
+    (void)sd; (void)zero_bits; (void)commit_stack;
+    if (process != NtCurrentProcess())
+        return STATUS_INVALID_HANDLE;
+    if (suspended)
+        return STATUS_NOT_IMPLEMENTED;               /* CREATE_SUSPENDED: later */
+    reap_threads();
+
+    SIZE_T size = max_stack ? (max_stack + 0xFFFF) & ~(SIZE_T)0xFFFF : (1 << 20);
+    struct nova_thread *t = RtlAllocateHeap(peb->ProcessHeap, HEAP_ZERO_MEMORY, sizeof(*t));
+    uint8_t *stack = t ? vm_alloc(size + PAGE) : NULL;   /* + guard page */
+    TEB *teb = stack ? teb_new() : NULL;
+    HANDLE h = teb ? handle_new(H_THREAD, t) : NULL;
+    if (!h) {
+        if (teb)
+            teb_free(teb);
+        if (stack)
+            vm_free(stack);
+        RtlFreeHeap(peb->ProcessHeap, 0, t);
+        return STATUS_NO_MEMORY;
+    }
+    sc(SYS_MPROTECT, (int64_t)stack, PAGE, 0, 0);    /* guard: overflow faults */
+    teb->Tib.StackBase = stack + PAGE + size;
+    teb->Tib.StackLimit = stack + PAGE;
+    teb->NovaThread = t;
+    t->stack = stack;
+    t->teb = teb;
+    t->start = start;
+    t->param = param;
+    lock(&thread_lock);
+    t->next = threads;
+    threads = t;
+    unlock(&thread_lock);
+
+    /* System V entry: rsp % 16 == 8, as if a call had pushed a return. */
+    uint64_t top = (((uint64_t)stack + PAGE + size) & ~15ull) - 8;
+    int64_t tid = sc(SYS_THREAD_CREATE, (int64_t)thread_start, (int64_t)top, (int64_t)t, 0);
+    if (tid < 0) {
+        void *o;
+        handle_take(h, &o);
+        t->done = 1;                                 /* never ran: reap it */
+        t->closed = 1;
+        reap_threads();
+        return errno_status(tid);
+    }
+    t->tid = (ULONG)tid;
+    *thread = h;
+    if (cid) {
+        cid->UniqueProcess = teb->ClientId.UniqueProcess;
+        cid->UniqueThread = (HANDLE)(ULONG_PTR)tid;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* timeout: NULL = infinite, negative = relative (100 ns units). */
+DLLEXPORT NTSTATUS NTAPI NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, LARGE_INTEGER *timeout)
+{
+    (void)alertable;
+    struct nova_thread *t = handle_get(h, H_THREAD);
+    if (!t)
+        return STATUS_INVALID_HANDLE;
+    int64_t ms = -1;
+    if (timeout) {
+        if (timeout->QuadPart > 0)
+            return STATUS_NOT_IMPLEMENTED;           /* absolute time: no RTC */
+        ms = (-timeout->QuadPart + 9999) / 10000;
+    }
+    int64_t start = sc(SYS_UPTIME, 0, 0, 0, 0);
+    while (!__atomic_load_n(&t->done, __ATOMIC_ACQUIRE)) {
+        int64_t left = 0;                            /* 0 = no timeout */
+        if (ms >= 0) {
+            left = ms - (sc(SYS_UPTIME, 0, 0, 0, 0) - start);
+            if (left <= 0)
+                return STATUS_TIMEOUT;
+        }
+        sc(SYS_FUTEX, (int64_t)&t->done, FUTEX_WAIT, 0, left);
+    }
+    return STATUS_SUCCESS;
+}
+
+DLLEXPORT NTSTATUS NTAPI NtClose(HANDLE h)
+{
+    if (h == NOVA_HANDLE_STDIN || h == NOVA_HANDLE_STDOUT || h == NOVA_HANDLE_STDERR)
+        return STATUS_SUCCESS;
+    void *obj = NULL;
+    int type = handle_take(h, &obj);
+    if (type == H_FREE)
+        return STATUS_INVALID_HANDLE;
+    if (type == H_THREAD) {
+        ((struct nova_thread *)obj)->closed = 1;
+        reap_threads();
+    }
+    return STATUS_SUCCESS;
+}
+
+DLLEXPORT NTSTATUS NTAPI NtQueryInformationThread(HANDLE h, ULONG cls, PVOID info, ULONG len,
+                                                  PULONG ret_len)
+{
+    if (cls != 0)                                    /* ThreadBasicInformation */
+        return STATUS_NOT_IMPLEMENTED;
+    if (len < sizeof(THREAD_BASIC_INFORMATION))
+        return STATUS_INFO_LENGTH_MISMATCH;
+    THREAD_BASIC_INFORMATION *tbi = info;
+    memset(tbi, 0, sizeof(*tbi));
+    TEB *teb;
+    if (h == NtCurrentThread()) {
+        teb = nova_teb();
+        tbi->ExitStatus = STATUS_PENDING;
+    } else {
+        struct nova_thread *t = handle_get(h, H_THREAD);
+        if (!t)
+            return STATUS_INVALID_HANDLE;
+        teb = t->teb;
+        tbi->ExitStatus = __atomic_load_n(&t->done, __ATOMIC_ACQUIRE) ? t->exit_status
+                                                                      : STATUS_PENDING;
+    }
+    tbi->TebBaseAddress = teb;
+    tbi->ClientId = teb->ClientId;
+    tbi->AffinityMask = 1;
+    tbi->Priority = tbi->BasePriority = 8;
+    if (ret_len)
+        *ret_len = sizeof(*tbi);
+    return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------ loader */
 
 DLLEXPORT NTSTATUS NTAPI NovaLdrLoadDll(const char *name, HMODULE *module)
 {
