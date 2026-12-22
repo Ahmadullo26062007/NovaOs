@@ -4,7 +4,7 @@ NovaOS — noldan yozilayotgan, x86_64 uchun mustaqil operatsion tizim.
 Kernel C va Assembly'da yozilgan, Limine bootloader orqali yuklanadi.
 Bu Linux distributivi emas: hech qanday host kutubxonasi kernelga bog'lanmaydi.
 
-**Joriy holat:** v0.8 — Phase 8.1–8.5e: FAT32; `mmap`, thread'lar, futex, TLS; ko'p yadroli scheduler, SMEP/SMAP; mlibc (C kutubxonasi); PE DLL loader + o'z `ntdll.dll`/`kernel32.dll`, TEB/PEB, Windows thread'lari, TLS, SEH; Wine'ning haqiqiy `msvcrt.dll` i shu qatlam ustida ishlaydi; Windows dasturlari diskdagi fayllar bilan ishlaydi. Oldingi bosqichlar: 1–7.
+**Joriy holat:** v0.8 — Phase 8.1–8.5e, 9.1: FAT32; `mmap`, thread'lar, futex, TLS; ko'p yadroli scheduler, SMEP/SMAP; mlibc (C kutubxonasi); PE DLL loader + o'z `ntdll.dll`/`kernel32.dll`, TEB/PEB, Windows thread'lari, TLS, SEH; Wine'ning haqiqiy `msvcrt.dll` i shu qatlam ustida ishlaydi; Windows dasturlari diskdagi fayllar bilan ishlaydi; Wine'ning UCRT'i (`ucrtbase.dll`) API set nomlari orqali. Oldingi bosqichlar: 1–7.
 
 ## Tez boshlash
 
@@ -80,7 +80,7 @@ NovaOS/
 ```
 
 Batafsil: [docs/building.md](docs/building.md), [docs/phase1-boot.md](docs/phase1-boot.md),
-[docs/phase2-core.md](docs/phase2-core.md), [docs/phase3-hardware.md](docs/phase3-hardware.md), [docs/phase4-graphics.md](docs/phase4-graphics.md), [docs/phase5-userspace.md](docs/phase5-userspace.md), [docs/phase6-apps.md](docs/phase6-apps.md), [docs/phase7-windows.md](docs/phase7-windows.md), [docs/phase8-system.md](docs/phase8-system.md),
+[docs/phase2-core.md](docs/phase2-core.md), [docs/phase3-hardware.md](docs/phase3-hardware.md), [docs/phase4-graphics.md](docs/phase4-graphics.md), [docs/phase5-userspace.md](docs/phase5-userspace.md), [docs/phase6-apps.md](docs/phase6-apps.md), [docs/phase7-windows.md](docs/phase7-windows.md), [docs/phase8-system.md](docs/phase8-system.md), [docs/phase9-win32.md](docs/phase9-win32.md),
 [docs/third-party.md](docs/third-party.md).
 
 ## Yo'l xaritasi

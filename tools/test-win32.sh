@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NovaOS — Windows PE test (Phase 7.1, 8.5a-d): runs real PE32+ executables
+# NovaOS — Windows PE test (Phase 7.1, 8.5, 9.1): runs real PE32+ executables
 # built with clang (MSVC target) + lld-link through the winrun loader, with
 # the NovaOS ntdll.dll / kernel32.dll and a test DLL loaded as PE DLLs.
 set -euo pipefail
@@ -17,6 +17,7 @@ M+=";$(type_cmd 'run windll.exe');wait checks passed,"
 M+=";$(type_cmd 'run winthread.exe');wait winthread: finished"
 M+=";$(type_cmd 'run winseh.exe');wait exited with code -1073741819"
 [ -f build/apps/msvcrt.dll ] && M+=";$(type_cmd 'run wincrt.exe');wait wincrt: done"
+[ -f build/apps/ucrtbase.dll ] && M+=";$(type_cmd 'run winucrt.exe');wait winucrt: atexit"
 
 QEMU_EXTRA="-smp 4" MON_CMDS="$M" SETTLE=0.5 tools/qemu-test.sh uefi "$ISO" "$OUT" "desktop started"
 
@@ -64,6 +65,15 @@ if [ -f build/apps/msvcrt.dll ]; then          # Wine's C runtime (from the host
     grep -q "wincrt: FAILED" "$LOG" && { grep "wincrt: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 else
     echo "  skip: wincrt.exe (Wine's msvcrt.dll is not installed on this host)"
+fi
+if [ -f build/apps/ucrtbase.dll ]; then        # Wine's UCRT through API-set names
+    check "winrun: loaded ucrtbase.dll"
+    check "winucrt: hello from ucrtbase.dll"
+    check "winucrt: all checks passed"
+    check "winucrt: atexit handler ran"
+    grep -q "winucrt: FAILED" "$LOG" && { grep "winucrt: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
+else
+    echo "  skip: winucrt.exe (Wine's ucrtbase.dll is not installed on this host)"
 fi
 grep -q "winseh: FAILED" "$LOG" && { grep "winseh: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -q "winthread: FAILED" "$LOG" && { grep "winthread: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }

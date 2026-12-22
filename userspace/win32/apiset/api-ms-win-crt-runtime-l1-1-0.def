@@ -1,0 +1,11 @@
+; Import library: the api-ms-win-crt-runtime-l1-1-0 API set (Windows resolves it to ucrtbase.dll).
+LIBRARY api-ms-win-crt-runtime-l1-1-0.dll
+EXPORTS
+_configure_narrow_argv
+_initialize_narrow_environment
+__p___argc
+__p___argv
+_set_app_type
+exit
+_crt_atexit
+_errno

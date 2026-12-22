@@ -1,0 +1,6 @@
+; Import library: the api-ms-win-crt-math-l1-1-0 API set (Windows resolves it to ucrtbase.dll).
+LIBRARY api-ms-win-crt-math-l1-1-0.dll
+EXPORTS
+sqrt
+pow
+floor

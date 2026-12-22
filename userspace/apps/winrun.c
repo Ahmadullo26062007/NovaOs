@@ -225,10 +225,40 @@ static bool normalize(const char *in, char *out, size_t size)
     return n > 0;
 }
 
+/* API sets: virtual DLL names that Windows resolves to a host DLL through
+ * its API-set schema. NovaOS maps the C runtime sets to ucrtbase.dll and
+ * the core/extension sets to kernel32.dll. */
+static bool starts(const char *s, const char *p)
+{
+    while (*p)
+        if (*s++ != *p++)
+            return false;
+    return true;
+}
+
+static bool apiset_map(char *norm, size_t size)
+{
+    const char *host = starts(norm, "api-ms-win-crt-") ? "ucrtbase.dll" :
+                       (starts(norm, "api-ms-win-core-") || starts(norm, "ext-ms-win-")) ? "kernel32.dll"
+                                                                                       : NULL;
+    if (!host || strlen(host) + 1 > size)
+        return false;
+    memcpy(norm, host, strlen(host) + 1);
+    return true;
+}
+
+static bool normalize_dll(const char *in, char *out, size_t size)
+{
+    if (!normalize(in, out, size))
+        return false;
+    apiset_map(out, size);
+    return true;
+}
+
 static struct module *find_module(const char *name)
 {
     char norm[64];
-    if (!normalize(name, norm, sizeof(norm)))
+    if (!normalize_dll(name, norm, sizeof(norm)))
         return NULL;
     for (struct module *m = modules; m; m = m->next)
         if (!strcmp_s(m->name, norm))
@@ -605,7 +635,7 @@ static NTSTATUS load_module(const char *name, struct module **out)
     if (!m)
         return STATUS_NO_MEMORY;
     memset(m, 0, sizeof(*m));
-    if (!normalize(name, m->name, sizeof(m->name)))
+    if (!normalize_dll(name, m->name, sizeof(m->name)))
         return STATUS_DLL_NOT_FOUND;
     m->refs = 1;
 

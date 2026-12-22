@@ -187,6 +187,12 @@ $(BUILD_DIR)/apps/winbad.exe: $(WIN_DIR)/winbad-imports.lib
 $(BUILD_DIR)/apps/wincrt.exe: $(WIN_DIR)/msvcrt.lib
 $(BUILD_DIR)/apps/wincrt.exe: WIN_ENTRY := mainCRTStartup
 $(BUILD_DIR)/apps/wincrtio.exe: $(WIN_DIR)/msvcrt.lib
+APISET_LIBS := $(patsubst userspace/win32/apiset/%.def,$(WIN_DIR)/%.lib,$(wildcard userspace/win32/apiset/*.def))
+$(WIN_DIR)/%.lib: userspace/win32/apiset/%.def
+	@mkdir -p $(dir $@)
+	$(Q)$(DLLTOOL) -m i386:x86-64 -d $< -l $@
+$(BUILD_DIR)/apps/winucrt.exe: $(APISET_LIBS)
+$(BUILD_DIR)/apps/winucrt.exe: WIN_ENTRY := mainCRTStartup
 $(BUILD_DIR)/apps/wincrtio.exe: WIN_ENTRY := mainCRTStartup
 
 $(BUILD_DIR)/apps/%.exe: $(WIN_DIR)/%.obj $(WIN_IMPLIBS)
@@ -235,8 +241,9 @@ $(BUILD_DIR)/apps/wintest.dll: $(WIN_DIR)/dll/wintest.obj userspace/windll/winte
 # Wine's C runtime (a PE DLL) from the host's Wine installation, if there
 # is one; it is copied into the image, not stored in the repository.
 WINE_DLL_DIR ?= /usr/lib/x86_64-linux-gnu/wine/x86_64-windows
-WINE_DLLS := $(if $(WIN_DLLS),$(if $(wildcard $(WINE_DLL_DIR)/msvcrt.dll),$(BUILD_DIR)/apps/msvcrt.dll))
-$(BUILD_DIR)/apps/msvcrt.dll: $(WINE_DLL_DIR)/msvcrt.dll
+WINE_DLL_NAMES := msvcrt ucrtbase
+WINE_DLLS := $(if $(WIN_DLLS),$(foreach d,$(WINE_DLL_NAMES),$(if $(wildcard $(WINE_DLL_DIR)/$(d).dll),$(BUILD_DIR)/apps/$(d).dll)))
+$(BUILD_DIR)/apps/%.dll: $(WINE_DLL_DIR)/%.dll
 	@mkdir -p $(dir $@)
 	cp $< $@
 WIN_DLLS += $(WINE_DLLS)

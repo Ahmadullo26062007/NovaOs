@@ -4,6 +4,8 @@
 |---|---|---|---|
 | Limine bootloader | 11.x (`v11.x-binary`, 11.4.1 bilan sinalgan) | BSD-2-Clause | `third_party/limine/` (`make deps`) |
 | Limine protocol header (`limine.h`) | `limine-protocol` trunk | 0BSD | `third_party/limine-protocol/` (`make deps`) |
+| mlibc (C kutubxonasi) | master `eb300eb` | MIT | `third_party/mlibc/` (`tools/build-mlibc.sh` yuklaydi) |
+| Wine PE DLL'lari: `msvcrt.dll`, `ucrtbase.dll` | host'dagi Wine 9.0 | LGPL-2.1-or-later | build paytida `/usr/lib/x86_64-linux-gnu/wine/x86_64-windows` dan ISO'ga nusxalanadi, repozitoriyada yo'q |
 | Terminus Font 8x16 | console-setup tarkibidagi `Uni2-Terminus16.psf.gz` | SIL Open Font License 1.1 | `kernel/graphics/font_terminus16.c` (generatsiya qilingan) |
 
 Manbalar: <https://github.com/limine-bootloader/limine>,
@@ -17,3 +19,11 @@ Copyright (c) 2010 Dimitar Toshkov Zhekov, with Reserved Font Name
 (<https://openfontlicense.org>). NovaOS kernelga shriftning faqat ASCII
 glyph'larini bitmap ko'rinishida joylashtiradi; shriftning o'zi alohida
 tarqatilmaydi va nomi o'zgartirilmagan.
+
+## Wine DLL'lari
+
+`msvcrt.dll` va `ucrtbase.dll` — Wine loyihasining (<https://www.winehq.org>)
+o'zgartirilmagan PE fayllari, LGPL-2.1-or-later. Ular NovaOS
+repozitoriyasiga kirmaydi: `make` ularni host tizimidagi Wine
+o'rnatmasidan ISO tasviriga nusxalaydi. ISO'ni tarqatganda LGPL talablari
+(manba kodini taklif qilish) shu fayllarga taalluqli.
