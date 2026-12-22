@@ -261,3 +261,10 @@ GetConsoleScreenBufferInfo
 SetConsoleTextAttribute
 MoveFileA
 MoveFileW
+ReadConsoleA
+ReadConsoleW
+ReadConsoleInputA
+ReadConsoleInputW
+PeekConsoleInputA
+PeekConsoleInputW
+FlushConsoleInputBuffer

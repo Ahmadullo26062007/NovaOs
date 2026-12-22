@@ -12,7 +12,8 @@
 #   MON_CMDS="a;b"        QEMU monitor commands run (in order, ';'-separated)
 #                         once the shell is up, before KEYS (mouse_move,
 #                         sendkey, device_add, ...). Pseudo-commands:
-#                         "sleep N" and "wait TEXT" (until TEXT is on serial),
+#                         "sleep N", "wait TEXT" (until TEXT is on serial) and
+#                         "waitn N TEXT" (until TEXT is on N lines of serial),
 #   EXPECT_EXIT=1         after the keys, QEMU must terminate on its own
 #                         (guest power-off; reboot also exits via -no-reboot).
 #
@@ -99,6 +100,12 @@ if [ "$ok" = 1 ] && { [ -n "${KEYS:-}" ] || [ -n "${MON_CMDS:-}" ]; }; then
         for c in "${cmds[@]}"; do
             case "$c" in
                 sleep\ *) sleep "${c#sleep }" ;;
+                waitn\ *)                   # "waitn N TEXT": TEXT on N lines
+                    local_n=${c#waitn }; local_t=${local_n#* }; local_n=${local_n%% *}
+                    for ((w = 0; w < 80; w++)); do
+                        [ "$(grep -cF -- "$local_t" "$SERIAL")" -ge "$local_n" ] && break
+                        sleep 0.25
+                    done ;;
                 wait\ *)
                     for ((w = 0; w < 80; w++)); do
                         grep -qF -- "${c#wait }" "$SERIAL" && break

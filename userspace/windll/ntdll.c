@@ -2114,6 +2114,53 @@ static NTSTATUS file_seek_to(struct nova_file *f, LARGE_INTEGER *offset)
                                                            : STATUS_SUCCESS;
 }
 
+/* Console input (the kernel's line discipline, fd 0). Like the Windows
+ * console: in line mode Enter gives "\r\n" and a line starting with
+ * Ctrl+Z (0x1A) reads as end of file; in raw mode Enter gives "\r".
+ * Programs started with "run" (not the console's foreground) read end of
+ * file at once. */
+static char console_owed;            /* '\n' of a "\r\n" that did not fit */
+
+static NTSTATUS console_read(void *buf, ULONG len, ULONG_PTR *got)
+{
+    char *out = buf;
+    *got = 0;
+    if (!len)
+        return STATUS_SUCCESS;
+    if (console_owed) {
+        out[0] = console_owed;
+        console_owed = 0;
+        *got = 1;
+        return STATUS_SUCCESS;
+    }
+    bool line = sc(SYS_CONSOLE, CONSOLE_GETMODE, 0, 0, 0) & 1;
+    char tmp[512];
+    ULONG want = len > 1 ? len - 1 : 1;          /* room for the '\r' of "\r\n" */
+    if (want > sizeof(tmp))
+        want = sizeof(tmp);
+    int64_t r = sc(SYS_READ, 0, (int64_t)tmp, want, 0);
+    if (r < 0)
+        return STATUS_INVALID_HANDLE;
+    if (r == 0 || (line && tmp[0] == 0x1A))
+        return STATUS_END_OF_FILE;
+    ULONG n = 0;
+    for (int64_t i = 0; i < r; i++) {
+        if (tmp[i] == '\n') {
+            out[n++] = '\r';
+            if (!line)
+                continue;
+            if (n < len)
+                out[n++] = '\n';
+            else
+                console_owed = '\n';
+        } else {
+            out[n++] = tmp[i];
+        }
+    }
+    *got = n;
+    return STATUS_SUCCESS;
+}
+
 DLLEXPORT NTSTATUS NTAPI NtReadFile(HANDLE h, HANDLE event, PVOID apc, PVOID apc_ctx,
                                     IO_STATUS_BLOCK *io, void *buf, ULONG len,
                                     LARGE_INTEGER *offset, PULONG key)
@@ -2121,7 +2168,7 @@ DLLEXPORT NTSTATUS NTAPI NtReadFile(HANDLE h, HANDLE event, PVOID apc, PVOID apc
     (void)event; (void)apc; (void)apc_ctx; (void)key;
     io->Information = 0;
     if (h == NOVA_HANDLE_STDIN)
-        return io->u.Status = STATUS_END_OF_FILE;    /* no console input for programs yet */
+        return io->u.Status = console_read(buf, len, &io->Information);
     struct nova_file *f = file_of(h);
     if (!f)
         return io->u.Status = STATUS_INVALID_HANDLE;
@@ -2586,6 +2633,12 @@ DLLEXPORT NTSTATUS NTAPI NtFlushVirtualMemory(HANDLE process, PVOID *base, SIZE_
 }
 
 /* Number of CPUs online (GetSystemInfo). */
+/* Console input control for kernel32 (SYS_CONSOLE: modes, key codes). */
+DLLEXPORT int64_t NTAPI NovaConsole(ULONG op, ULONG arg, PVOID buf, ULONG n)
+{
+    return sc(SYS_CONSOLE, op, arg, (int64_t)buf, n);
+}
+
 DLLEXPORT ULONG NTAPI NovaCpuCount(void)
 {
     int64_t n = sc(SYS_CPUCOUNT, 0, 0, 0, 0);

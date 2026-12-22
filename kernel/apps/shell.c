@@ -8,10 +8,12 @@
 #include <nova/acpi.h>
 #include <nova/audio.h>
 #include <nova/blockdev.h>
+#include <nova/conin.h>
 #include <nova/console.h>
 #include <nova/format.h>
 #include <nova/heap.h>
 #include <nova/irq.h>
+#include <nova/keyboard.h>
 #include <nova/kprintf.h>
 #include <nova/mouse.h>
 #include <nova/panic.h>
@@ -30,6 +32,7 @@
 
 static char line[128];
 static size_t len;
+static bool fg_started;               /* the command gave the console to a program */
 
 void shell_banner(void)
 {
@@ -218,6 +221,40 @@ static void cmd_write(const char *args, bool append)
         kprintf("wrote %zu bytes to %s\n", strlen(args) + 1, path);
 }
 
+/* "<program> [argument]"; Windows .exe files go through winrun. A
+ * foreground program gets the console input until it exits. */
+static int start_program(const char *spec, bool foreground)
+{
+    char prog[VFS_PATH_MAX];
+    const char *p = spec, *arg;
+    size_t n = 0;
+    while (*p && *p != ' ' && n + 1 < sizeof(prog))
+        prog[n++] = *p++;
+    prog[n] = '\0';
+    while (*p == ' ')
+        p++;
+    arg = p;
+    int pid;
+    struct vfs_stat st;
+    if (n > 4 && !strcmp(prog + n - 4, ".exe")) {
+        if (prog[0] == '/' ? vfs_stat(prog, &st) != 0 : !program_find(prog))
+            pid = -2;
+        else if (foreground)
+            pid = process_spawn_fg("winrun", spec);      /* "x.exe args" */
+        else
+            pid = process_spawn_arg("winrun", spec);
+    } else {
+        pid = foreground ? process_spawn_fg(prog, arg) : process_spawn_arg(prog, arg);
+    }
+    if (pid > 0 && !foreground)
+        kprintf("started '%s' as pid %d\n", prog, pid);
+    else if (pid == -2)
+        kprintf("%s: no program '%s' (see 'apps')\n", foreground ? "exec" : "run", prog);
+    else if (pid <= 0)
+        kprintf("%s: cannot start '%s' (error %d)\n", foreground ? "exec" : "run", prog, pid);
+    return pid;
+}
+
 static void run_command(const char *cmd)
 {
     klog("shell", "command: '%s'", cmd);
@@ -225,7 +262,8 @@ static void run_command(const char *cmd)
         return;
     } else if (!strcmp(cmd, "help")) {
         kprintf("commands: help, mem, uptime, irq, acpi, cpus, lspci, lsusb,\n"
-                "          mouse, lsblk, ps, apps, run <name>, kill <pid>,\n          killall <name>,\n"
+                "          mouse, lsblk, ps, apps, run <name>, exec <name> (foreground,\n"
+                "          reads the keyboard; Ctrl+C stops it), kill <pid>, killall <name>,\n"
                 "          beep [hz], ls [path], cat <file>, write|append <file> <text>,\n"
                 "          mkdir <dir>, rm <path>,\n"
                 "          readsec <lba> (first disk), clear,\n"
@@ -306,32 +344,9 @@ static void run_command(const char *cmd)
             kprintf("%s ", program_name(i));
         kprintf(program_count() ? "\n" : "no programs\n");
     } else if (!strncmp_prefix(cmd, "run ")) {
-        /* "run <program> [argument]"; Windows .exe files go through winrun. */
-        char prog[VFS_PATH_MAX];
-        const char *p = cmd + 4, *arg = "";
-        size_t n = 0;
-        while (*p && *p != ' ' && n + 1 < sizeof(prog))
-            prog[n++] = *p++;
-        prog[n] = '\0';
-        while (*p == ' ')
-            p++;
-        arg = p;
-        int pid;
-        struct vfs_stat st;
-        if (n > 4 && !strcmp(prog + n - 4, ".exe")) {
-            if (prog[0] == '/' ? vfs_stat(prog, &st) != 0 : !program_find(prog))
-                pid = -2;
-            else
-                pid = process_spawn_arg("winrun", cmd + 4);   /* "x.exe args" */
-        } else {
-            pid = process_spawn_arg(prog, arg);
-        }
-        if (pid > 0)
-            kprintf("started '%s' as pid %d\n", prog, pid);
-        else if (pid == -2)
-            kprintf("run: no program '%s' (see 'apps')\n", prog);
-        else
-            kprintf("run: cannot start '%s' (error %d)\n", prog, pid);
+        start_program(cmd + 4, false);
+    } else if (!strncmp_prefix(cmd, "exec ")) {
+        fg_started = start_program(cmd + 5, true) > 0;
     } else if (!strncmp_prefix(cmd, "killall ")) {
         int n = 0;
         struct process_info pi;
@@ -386,10 +401,32 @@ static void run_command(const char *cmd)
     }
 }
 
+/* Prints the prompt again whenever a foreground program has exited. */
+static void fg_waiter(void *arg)
+{
+    (void)arg;
+    uint32_t seen = 0;
+    for (;;) {
+        seen = conin_wait_detached(seen);
+        prompt();
+    }
+}
+
 void shell_start(void)
 {
+    static bool waiter;
+    if (!waiter)
+        waiter = thread_create("shellfg", fg_waiter, NULL) != NULL;
     len = 0;
     prompt();
+}
+
+void shell_key(uint16_t key)
+{
+    if (conin_active())
+        conin_key(key);
+    else if (!(key & (KEYMOD_CTRL | KEYMOD_ALT)))  /* no shell shortcuts yet */
+        shell_input((char)(key & 0xFF));
 }
 
 void shell_input(char c)
@@ -400,9 +437,11 @@ void shell_input(char c)
     if (c == '\n') {
         console_putc('\n');
         line[len] = '\0';
+        fg_started = false;
         run_command(line);
         len = 0;
-        prompt();
+        if (!fg_started)
+            prompt();                            /* else fg_waiter prints it */
     } else if (c == '\b') {
         if (len) {
             len--;

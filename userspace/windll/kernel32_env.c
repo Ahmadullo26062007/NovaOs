@@ -6,6 +6,9 @@
  * Code page 1252 is treated as Latin-1 (0x80-0x9F map 1:1), UTF-8 is
  * converted properly. There is no time zone database: local time = UTC. */
 #include "nt.h"
+#include <nova/syscall.h>
+
+#define STATUS_END_OF_FILE ((NTSTATUS)0xC0000011)
 
 DLLIMPORT void NTAPI RtlSetLastWin32Error(ULONG);
 DLLIMPORT PVOID NTAPI RtlAllocateHeap(HANDLE, ULONG, SIZE_T);
@@ -17,6 +20,9 @@ DLLIMPORT NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PVOID, PVOID, IO_STATUS_BLO
                                      const void *, ULONG, LARGE_INTEGER *, PULONG);
 DLLIMPORT NTSTATUS NTAPI NovaLdrGetModuleName(HMODULE, char *, ULONG);
 DLLIMPORT NTSTATUS NTAPI NtQueryInformationFile(HANDLE, IO_STATUS_BLOCK *, PVOID, ULONG, ULONG);
+DLLIMPORT NTSTATUS NTAPI NtReadFile(HANDLE, HANDLE, PVOID, PVOID, IO_STATUS_BLOCK *, void *, ULONG,
+                                    LARGE_INTEGER *, PULONG);
+DLLIMPORT int64_t NTAPI NovaConsole(ULONG, ULONG, PVOID, ULONG);
 DLLIMPORT NTSTATUS NTAPI RtlInitializeCriticalSectionEx(PVOID, ULONG, ULONG);
 DLLIMPORT BOOLEAN NTAPI RtlTryEnterCriticalSection(PVOID);
 DLLIMPORT void *memset(void *, int, size_t);
@@ -1045,20 +1051,50 @@ static bool is_console(HANDLE h)
     return h == NOVA_HANDLE_STDIN || h == NOVA_HANDLE_STDOUT || h == NOVA_HANDLE_STDERR;
 }
 
+/* Input modes map to the kernel's line discipline: ENABLE_LINE_INPUT =
+ * line editing, ENABLE_ECHO_INPUT = echo (only with line input, as on
+ * Windows). Ctrl+C is always handled by the console (it ends the program).
+ * Other flags are remembered and reported back but have no effect. */
+#define ENABLE_PROCESSED_INPUT 0x1
+#define ENABLE_LINE_INPUT      0x2
+#define ENABLE_ECHO_INPUT      0x4
+static DWORD in_extra;                           /* other input flags set by the program */
+static DWORD out_mode = 0x3;                     /* processed output + wrap */
+
 BOOL WINAPI GetConsoleMode(HANDLE h, DWORD *mode)
 {
     if (!is_console(h)) {
         set_error(ERROR_INVALID_HANDLE);
         return 0;
     }
-    *mode = h == NOVA_HANDLE_STDIN ? 0x7 : 0x3;      /* processed + echo / wrap */
+    if (h == NOVA_HANDLE_STDIN) {
+        int64_t m = NovaConsole(CONSOLE_GETMODE, 0, NULL, 0);
+        *mode = ENABLE_PROCESSED_INPUT | in_extra | (m & 1 ? ENABLE_LINE_INPUT : 0) |
+                (m & 2 ? ENABLE_ECHO_INPUT : 0);
+    } else {
+        *mode = out_mode;
+    }
     return 1;
 }
 
 BOOL WINAPI SetConsoleMode(HANDLE h, DWORD mode)
 {
-    (void)mode;
-    return is_console(h);
+    if (!is_console(h)) {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if (h != NOVA_HANDLE_STDIN) {
+        out_mode = mode;
+        return 1;
+    }
+    if ((mode & ENABLE_ECHO_INPUT) && !(mode & ENABLE_LINE_INPUT)) {
+        set_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    in_extra = mode & ~(DWORD)(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);
+    NovaConsole(CONSOLE_SETMODE,
+                (mode & ENABLE_LINE_INPUT ? 1 : 0) | (mode & ENABLE_ECHO_INPUT ? 2 : 0), NULL, 0);
+    return 1;
 }
 
 BOOL WINAPI SetConsoleCtrlHandler(PVOID handler, BOOL add) { (void)handler; (void)add; return 1; }
@@ -1085,10 +1121,215 @@ BOOL WINAPI WriteConsoleW(HANDLE h, const WCHAR *buf, DWORD n, DWORD *written, P
 
 BOOL WINAPI FlushFileBuffers(HANDLE h) { (void)h; return 1; }
 
+/* ------------------------------------------------------------ console input */
+
+typedef struct {
+    BOOL bKeyDown;
+    WORD wRepeatCount, wVirtualKeyCode, wVirtualScanCode;
+    union { WCHAR UnicodeChar; char AsciiChar; } uChar;
+    DWORD dwControlKeyState;
+} KEY_EVENT_RECORD;
+typedef struct {
+    WORD EventType;
+    union { KEY_EVENT_RECORD KeyEvent; BYTE pad[16]; } Event;
+} INPUT_RECORD;
+#define KEY_EVENT 1
+#define LEFT_ALT_PRESSED  0x02
+#define LEFT_CTRL_PRESSED 0x08
+#define SHIFT_PRESSED     0x10
+#define ENHANCED_KEY      0x100
+
+static bool is_stdin(HANDLE h)
+{
+    if (h == NOVA_HANDLE_STDIN)
+        return 1;
+    set_error(ERROR_INVALID_HANDLE);
+    return 0;
+}
+
+/* Virtual-key code and scan code of a NovaOS key (US layout). */
+static WORD key_vk(unsigned c, WORD *scan)
+{
+    static const char row1[] = "qwertyuiop", row2[] = "asdfghjkl", row3[] = "zxcvbnm";
+    static const struct { unsigned char c; WORD vk, scan; } tab[] = {
+        { '\n', 0x0D, 0x1C }, { '\b', 0x08, 0x0E }, { '\t', 0x09, 0x0F }, { 27, 0x1B, 0x01 },
+        { ' ', 0x20, 0x39 }, { 0x80, 0x26, 0x48 }, { 0x81, 0x28, 0x50 }, { 0x82, 0x25, 0x4B },
+        { 0x83, 0x27, 0x4D }, { 0x84, 0x24, 0x47 }, { 0x85, 0x23, 0x4F }, { 0x86, 0x2E, 0x53 },
+        { 0x87, 0x21, 0x49 }, { 0x88, 0x22, 0x51 }, { 0x89, 0x2D, 0x52 },
+        { ';', 0xBA, 0x27 }, { ':', 0xBA, 0x27 }, { '=', 0xBB, 0x0D }, { '+', 0xBB, 0x0D },
+        { ',', 0xBC, 0x33 }, { '<', 0xBC, 0x33 }, { '-', 0xBD, 0x0C }, { '_', 0xBD, 0x0C },
+        { '.', 0xBE, 0x34 }, { '>', 0xBE, 0x34 }, { '/', 0xBF, 0x35 }, { '?', 0xBF, 0x35 },
+        { '`', 0xC0, 0x29 }, { '~', 0xC0, 0x29 }, { '[', 0xDB, 0x1A }, { '{', 0xDB, 0x1A },
+        { '\\', 0xDC, 0x2B }, { '|', 0xDC, 0x2B }, { ']', 0xDD, 0x1B }, { '}', 0xDD, 0x1B },
+        { '\'', 0xDE, 0x28 }, { '"', 0xDE, 0x28 },
+        { '!', '1', 0x02 }, { '@', '2', 0x03 }, { '#', '3', 0x04 }, { '$', '4', 0x05 },
+        { '%', '5', 0x06 }, { '^', '6', 0x07 }, { '&', '7', 0x08 }, { '*', '8', 0x09 },
+        { '(', '9', 0x0A }, { ')', '0', 0x0B },
+    };
+    *scan = 0;
+    if (c >= 'A' && c <= 'Z')
+        c += 'a' - 'A';
+    if (c >= 'a' && c <= 'z') {
+        for (int i = 0; row1[i]; i++)
+            if (row1[i] == (char)c)
+                *scan = (WORD)(0x10 + i);
+        for (int i = 0; row2[i]; i++)
+            if (row2[i] == (char)c)
+                *scan = (WORD)(0x1E + i);
+        for (int i = 0; row3[i]; i++)
+            if (row3[i] == (char)c)
+                *scan = (WORD)(0x2C + i);
+        return (WORD)(c - 'a' + 'A');
+    }
+    if (c >= '1' && c <= '9') {
+        *scan = (WORD)(0x02 + c - '1');
+        return (WORD)c;
+    }
+    if (c == '0') {
+        *scan = 0x0B;
+        return '0';
+    }
+    if (c >= 0x90 && c < 0x9C) {                 /* F1..F12 */
+        *scan = (WORD)(c < 0x9A ? 0x3B + c - 0x90 : 0x57 + c - 0x9A);
+        return (WORD)(0x70 + c - 0x90);
+    }
+    for (unsigned i = 0; i < sizeof(tab) / sizeof(tab[0]); i++)
+        if (tab[i].c == c) {
+            *scan = tab[i].scan;
+            return tab[i].vk;
+        }
+    return 0;
+}
+
+static bool strchr_k(const char *s, char c)
+{
+    for (; *s; s++)
+        if (*s == c)
+            return 1;
+    return 0;
+}
+
+/* One key-down event (NovaOS reports key presses only, no releases). */
+static void key_record(uint16_t key, INPUT_RECORD *r)
+{
+    unsigned c = key & 0xFF;
+    memset(r, 0, sizeof(*r));
+    r->EventType = KEY_EVENT;
+    KEY_EVENT_RECORD *k = &r->Event.KeyEvent;
+    k->bKeyDown = 1;
+    k->wRepeatCount = 1;
+    k->wVirtualKeyCode = key_vk(c, &k->wVirtualScanCode);
+    WCHAR ch = 0;
+    if (key & 0x200) {                           /* Ctrl+letter: control code */
+        if ((c | 0x20) >= 'a' && (c | 0x20) <= 'z')
+            ch = (WCHAR)((c | 0x20) - 'a' + 1);
+    } else if (c == '\n') {
+        ch = '\r';
+    } else if (c < 0x80) {
+        ch = (WCHAR)c;
+    }
+    k->uChar.UnicodeChar = ch;
+    k->dwControlKeyState = (key & 0x100 ? SHIFT_PRESSED : 0) | (key & 0x200 ? LEFT_CTRL_PRESSED : 0) |
+                           (key & 0x400 ? LEFT_ALT_PRESSED : 0) |
+                           (c >= 0x80 && c < 0x90 ? ENHANCED_KEY : 0);
+    /* Shift is implied by an upper-case letter or a shifted symbol. */
+    if (!(key & 0x700) && ((c >= 'A' && c <= 'Z') || (c < 0x80 && c && strchr_k("~!@#$%^&*()_+{}|:\"<>?", (char)c))))
+        k->dwControlKeyState |= SHIFT_PRESSED;
+}
+
+static BOOL read_input(HANDLE h, INPUT_RECORD *recs, DWORD n, DWORD *got, bool peek, bool ansi)
+{
+    if (!is_stdin(h))
+        return 0;
+    uint16_t keys[64];
+    if (n > 64)
+        n = 64;
+    /* ReadConsoleInput waits for at least one event; Peek never waits. */
+    int64_t r = n ? NovaConsole(CONSOLE_READKEYS, (peek ? CONSOLE_KEYS_PEEK : CONSOLE_KEYS_WAIT),
+                                keys, n) : 0;
+    if (r < 0) {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    for (int64_t i = 0; i < r; i++) {
+        key_record(keys[i], &recs[i]);
+        if (ansi)
+            recs[i].Event.KeyEvent.uChar.UnicodeChar &= 0xFF;
+    }
+    if (got)
+        *got = (DWORD)r;
+    return 1;
+}
+
+BOOL WINAPI ReadConsoleInputW(HANDLE h, INPUT_RECORD *r, DWORD n, DWORD *got)
+{
+    return read_input(h, r, n, got, 0, 0);
+}
+
+BOOL WINAPI ReadConsoleInputA(HANDLE h, INPUT_RECORD *r, DWORD n, DWORD *got)
+{
+    return read_input(h, r, n, got, 0, 1);
+}
+
+BOOL WINAPI PeekConsoleInputW(HANDLE h, INPUT_RECORD *r, DWORD n, DWORD *got)
+{
+    return read_input(h, r, n, got, 1, 0);
+}
+
+BOOL WINAPI PeekConsoleInputA(HANDLE h, INPUT_RECORD *r, DWORD n, DWORD *got)
+{
+    return read_input(h, r, n, got, 1, 1);
+}
+
 BOOL WINAPI GetNumberOfConsoleInputEvents(HANDLE h, DWORD *n)
 {
-    (void)h;
-    *n = 0;                                          /* no console input for programs yet */
+    if (!is_stdin(h))
+        return 0;
+    int64_t r = NovaConsole(CONSOLE_PENDING, 0, NULL, 0);
+    *n = r > 0 ? (DWORD)r : 0;
+    return 1;
+}
+
+BOOL WINAPI FlushConsoleInputBuffer(HANDLE h)
+{
+    if (!is_stdin(h))
+        return 0;
+    NovaConsole(CONSOLE_FLUSH, 0, NULL, 0);
+    return 1;
+}
+
+/* ReadConsole reads like ReadFile on the console handle (line or raw mode,
+ * see ntdll's console_read); input is ASCII (US layout). */
+BOOL WINAPI ReadConsoleA(HANDLE h, void *buf, DWORD n, DWORD *got, PVOID control)
+{
+    (void)control;
+    if (!is_stdin(h))
+        return 0;
+    IO_STATUS_BLOCK io;
+    NTSTATUS s = NtReadFile(h, NULL, NULL, NULL, &io, buf, n, NULL, NULL);
+    if (got)
+        *got = (DWORD)io.Information;
+    if (s == STATUS_END_OF_FILE)
+        return 1;                                /* 0 characters */
+    if (!NT_SUCCESS(s)) {
+        set_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    return 1;
+}
+
+BOOL WINAPI ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *got, PVOID control)
+{
+    char tmp[512];
+    DWORD k = 0;
+    if (n > sizeof(tmp))
+        n = sizeof(tmp);
+    if (!ReadConsoleA(h, tmp, n, &k, control))
+        return 0;
+    for (DWORD i = 0; i < k; i++)
+        buf[i] = (WCHAR)(unsigned char)tmp[i];
+    if (got)
+        *got = k;
     return 1;
 }
 

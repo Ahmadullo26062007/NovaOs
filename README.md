@@ -4,7 +4,7 @@ NovaOS — noldan yozilayotgan, x86_64 uchun mustaqil operatsion tizim.
 Kernel C va Assembly'da yozilgan, Limine bootloader orqali yuklanadi.
 Bu Linux distributivi emas: hech qanday host kutubxonasi kernelga bog'lanmaydi.
 
-**Joriy holat:** v0.8 — Phase 8.1–8.5e, 9.1–9.8: FAT32; `mmap`, thread'lar, futex, TLS; ko'p yadroli scheduler, SMEP/SMAP; mlibc (C kutubxonasi); PE DLL loader + o'z `ntdll.dll`/`kernel32.dll`, TEB/PEB, Windows thread'lari, TLS, SEH; Wine'ning haqiqiy `msvcrt.dll` i shu qatlam ustida ishlaydi; Windows dasturlari diskdagi fayllar bilan ishlaydi; Wine'ning UCRT'i (`ucrtbase.dll`) API set nomlari orqali; o'z `user32`/`gdi32` imiz bilan Win32 GUI dasturlari (EDIT, menyular, resurslardan dialoglar, Ctrl/Alt accelerator'lar va mnemonic'lar, ListBox/ComboBox/ScrollBar); mingw-w64 GCC bilan yig'ilgan C, C++ (exception'lar) va GUI dasturlari, shuningdek haqiqiy Lua 5.4 va SQLite 3 o'zgarishsiz ishlaydi. Oldingi bosqichlar: 1–7.
+**Joriy holat:** v0.8 — Phase 8.1–8.5e, 9.1–9.9: FAT32; `mmap`, thread'lar, futex, TLS; ko'p yadroli scheduler, SMEP/SMAP; mlibc (C kutubxonasi); PE DLL loader + o'z `ntdll.dll`/`kernel32.dll`, TEB/PEB, Windows thread'lari, TLS, SEH; Wine'ning haqiqiy `msvcrt.dll` i shu qatlam ustida ishlaydi; Windows dasturlari diskdagi fayllar bilan ishlaydi; Wine'ning UCRT'i (`ucrtbase.dll`) API set nomlari orqali; o'z `user32`/`gdi32` imiz bilan Win32 GUI dasturlari (EDIT, menyular, resurslardan dialoglar, Ctrl/Alt accelerator'lar va mnemonic'lar, ListBox/ComboBox/ScrollBar); mingw-w64 GCC bilan yig'ilgan C, C++ (exception'lar) va GUI dasturlari, shuningdek haqiqiy Lua 5.4 va SQLite 3 o'zgarishsiz ishlaydi — terminalda interaktiv ham (`exec`, konsol kiritishi). Oldingi bosqichlar: 1–7.
 
 ## Tez boshlash
 
@@ -26,7 +26,7 @@ tugmasi — start menyu. QEMU oynasida sichqonchani ishlatish uchun oyna ichiga
 bosing; sichqonchani qaytarib olish — **Ctrl+Alt+G**.
 
 Shell buyruqlari: `help`, `mem`, `uptime`, `irq`, `acpi`, `cpus`, `lspci`, `lsusb`,
-`mouse`, `lsblk`, `ls`, `cat`, `write`, `append`, `mkdir`, `rm`, `ps`, `apps`, `killall <nom>`, `run <nom>` (masalan `run snake`, `run winhello.exe`), `kill <pid>`, `beep`,
+`mouse`, `lsblk`, `ls`, `cat`, `write`, `append`, `mkdir`, `rm`, `ps`, `apps`, `killall <nom>`, `run <nom>` (masalan `run snake`, `run winhello.exe`), `exec <nom>` (foreground: dastur klaviaturadan o'qiydi, Ctrl+C to'xtatadi, masalan `exec lua.exe`), `kill <pid>`, `beep`,
 `readsec <lba>`, `clear`, `crash`,
 `exit` / `shutdown` / `poweroff` (ACPI orqali o'chirish — QEMU oynasi yopiladi),
 `reboot`.

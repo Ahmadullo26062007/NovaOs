@@ -54,8 +54,7 @@ static struct console_target null_target = {
 static void on_key(struct window *w, uint16_t key)
 {
     (void)w;
-    if (!(key & (KEYMOD_CTRL | KEYMOD_ALT)))     /* no shell shortcuts yet */
-        shell_input((char)(key & 0xFF));
+    shell_key(key);
 }
 
 static void on_close(struct window *w)

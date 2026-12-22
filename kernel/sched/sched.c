@@ -356,6 +356,34 @@ int sched_futex_wait(uint64_t key1, uint64_t uaddr, uint32_t val, uint64_t timeo
     return r;
 }
 
+int sched_kwait(uint64_t key1, uint64_t key2, const volatile uint32_t *word, uint32_t val,
+                uint64_t timeout_ms)
+{
+    uint64_t f = irq_save();
+    spin_lock(&sched_lock);
+    struct thread *t = this_cpu()->current;
+    int r;
+    if (*word != val) {
+        r = -11;
+    } else if (t->kill_pending) {
+        r = -4;
+    } else {
+        t->wait_key1 = key1;
+        t->wait_key2 = key2;
+        t->wait_result = 0;
+        t->wake_ms = timeout_ms ? timer_uptime_ms() + timeout_ms : 0;
+        t->state = T_BLOCKED;
+        t->next = blocked;
+        blocked = t;
+        schedule_locked();
+        irq_restore(f);
+        return t->wait_result;
+    }
+    spin_unlock(&sched_lock);
+    irq_restore(f);
+    return r;
+}
+
 int sched_wake(uint64_t key1, uint64_t key2, int max)
 {
     uint64_t f = spin_lock_irqsave(&sched_lock);

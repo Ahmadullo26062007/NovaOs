@@ -264,7 +264,18 @@ $(PORT_DIR)/sqlite/%.o: $(SQLITE_DIR)/sqlite3.c
 	@echo "  CC      $(SQLITE_DIR)/$*.c (mingw, slow)"
 	$(Q)$(MINGW_CC) -O2 -c $(SQLITE_DIR)/$*.c -o $@
 
-$(BUILD_DIR)/apps/sqlite3.exe: $(PORT_DIR)/sqlite/sqlite3.o $(PORT_DIR)/sqlite/shell.o
+# Wine's msvcrt cannot read the console in _O_WTEXT mode: see wtext-shim.c.
+$(PORT_DIR)/sqlite/shell.o: $(SQLITE_DIR)/sqlite3.c
+	@mkdir -p $(dir $@)
+	@echo "  CC      $(SQLITE_DIR)/shell.c (mingw, _setmode shim)"
+	$(Q)$(MINGW_CC) -O2 -D_setmode=nova_setmode -c $(SQLITE_DIR)/shell.c -o $@
+
+$(PORT_DIR)/sqlite/wtext-shim.o: userspace/ports/wtext-shim.c
+	@mkdir -p $(dir $@)
+	$(Q)$(MINGW_CC) -O2 -Wall -Wextra -Werror -c $< -o $@
+
+$(BUILD_DIR)/apps/sqlite3.exe: $(PORT_DIR)/sqlite/sqlite3.o $(PORT_DIR)/sqlite/shell.o \
+    $(PORT_DIR)/sqlite/wtext-shim.o
 	@mkdir -p $(dir $@)
 	$(Q)$(MINGW_CC) -s $^ -o $@
 	@echo "  EXE     $@ (SQLite 3.47.2, mingw)"
@@ -536,6 +547,7 @@ test: $(ISO)
 	tools/test-audio.sh $(ISO) $(BUILD_DIR)/test-audio
 	tools/test-win32.sh $(ISO) $(BUILD_DIR)/test-win32
 	tools/test-fs.sh $(ISO) $(BUILD_DIR)/test-fs
+	tools/test-console.sh $(ISO) $(BUILD_DIR)/test-console
 	tools/test-threads.sh $(ISO) $(BUILD_DIR)/test-threads
 	tools/test-libc.sh $(ISO) $(BUILD_DIR)/test-libc
 	@# Desktop: drag, close, start menu, taskbar focus/minimise, typing; a

@@ -110,6 +110,16 @@ static const WCHAR *wide(const char *a, WCHAR *buf, int size)
 #define TRUNCATE_EXISTING 5
 #define FILE_FLAG_DELETE_ON_CLOSE 0x04000000
 
+static bool wide_ieq(const WCHAR *w, const char *a)
+{
+    for (; *a; w++, a++) {
+        WCHAR c = *w >= 'a' && *w <= 'z' ? (WCHAR)(*w - 32) : *w;
+        if (c != (WCHAR)*a)
+            return 0;
+    }
+    return *w == 0;
+}
+
 HANDLE WINAPI CreateFileW(const WCHAR *name, DWORD access, DWORD share, PVOID sa, DWORD creation,
                           DWORD flags, HANDLE templ)
 {
@@ -120,6 +130,11 @@ HANDLE WINAPI CreateFileW(const WCHAR *name, DWORD access, DWORD share, PVOID sa
         set_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
+    /* The console devices (msvcrt's _getch/_cputs open them by name). */
+    if (wide_ieq(name, "CONIN$"))
+        return NOVA_HANDLE_STDIN;
+    if (wide_ieq(name, "CONOUT$"))
+        return NOVA_HANDLE_STDOUT;
     OBJECT_ATTRIBUTES oa;
     UNICODE_STRING us;
     IO_STATUS_BLOCK io;

@@ -105,9 +105,9 @@ NOVA_NORETURN static void text_mode_loop(void)
     uint64_t last_sec = (uint64_t)-1;
     shell_start();
     for (;;) {
-        char c;
-        while (keyboard_getchar(&c))
-            shell_input(c);
+        uint16_t key;
+        while (keyboard_getkey(&key))
+            shell_key(key);
 
         uint64_t sec = timer_uptime_ms() / 1000;
         if (sec != last_sec) {

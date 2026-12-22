@@ -56,6 +56,9 @@ const char *program_name(size_t i);
  * error: -2 not found, -8 bad executable, -12 out of memory. */
 int process_spawn(const char *name);
 int process_spawn_arg(const char *name, const char *arg);
+/* Same, as the console's foreground process (nova/conin.h): it gets the
+ * keyboard input until it exits. */
+int process_spawn_fg(const char *name, const char *arg);
 /* A path ("/disk0/x.elf") loads the program through the VFS. */
 /* Boot module (file in /boot/apps) by name, or NULL. */
 const struct boot_module *program_find(const char *name);

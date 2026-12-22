@@ -535,7 +535,103 @@ Host bularni mtools orqali ko'radi.
 - **Fayl vaqtlari:** VFS'da yo'q. `SetFileTime` hech narsa qilmaydi.
 - **`GetDiskFreeSpace`:** qat'iy qiymat qaytaradi: 512 baytli sektorlar, 1 GiB bo'sh joy.
 - **Konsol:** ranglar yo'q — `SetConsoleTextAttribute` hech narsa qilmaydi. Konsol kiritish
-  hali yo'q: `sqlite3.exe` interaktiv rejimda darhol EOF oladi.
+  9.8 da yo'q edi (`sqlite3.exe` interaktiv rejimda darhol EOF olardi) — 9.9 da qo'shildi.
 - **Rename:** faqat harflar katta-kichikligi o'zgaradigan rename rad etiladi.
 - **Diskni ishlatish:** sqlite3 test'i SATA/AHCI orqali FAT32 disk'da o'tadi; boshqa
   disklarda sinalmagan.
+
+## 9.9 Konsol kiritishi: dasturlar klaviaturadan o'qiydi
+
+Shell'ning yangi `exec <dastur> [argumentlar]` buyrug'i dasturni konsolning **foreground**
+dasturi qilib ishga tushiradi. U tugaguncha terminalda bosilgan tugmalar shell'ga emas, unga
+boradi; tugagach shell prompt'i qaytadi. `run` avvalgidek fonda ishga tushiradi — bunday
+dasturning stdin'i darhol fayl oxiri (EOF).
+
+### Kernel: `kernel/drivers/input/conin.c` (`nova/conin.h`)
+- **Navbat:** 16-bitli tugma kodlari navbati va tahrir qatori.
+- **Qator rejimi** (default): bosilgan belgilar echo qilinadi, Backspace oxirgisini o'chiradi,
+  Enter qatorni navbatga o'tkazadi. Bitta `read` ko'pi bilan bitta qator qaytaradi.
+- **Xom rejim:** har bir tugma (strelkalar, Ctrl/Alt bilan) darhol navbatga tushadi.
+- **Maxsus tugmalar:**
+  - Ctrl+C — har qanday rejimda foreground dasturni to'xtatadi (`^C`);
+  - Ctrl+D — bo'sh qatorda EOF;
+  - Ctrl+Z — `0x1A` belgisi (Windows EOF belgisi).
+- **`read(0)`:** foreground jarayon uchun kirish kelguncha bloklanadi. Boshqa jarayonlarga
+  0 (EOF) qaytaradi.
+- **Kutish:** yangi `sched_kwait` — futex kutishining kernel so'zi uchun varianti.
+  Jarayon o'ldirilsa, kutish `-EINTR` bilan uziladi.
+- **Foreground'ni bog'lash:** `process_spawn_fg` jarayonni thread yaratilishi bilan, u
+  ishlab ketishidan oldin bog'laydi (`proc_lock` ostida). Jarayon yo'q bo'lganda
+  `conin_process_gone` konsolni shell'ga qaytaradi. `shellfg` kernel thread'i prompt'ni
+  qayta chiqaradi.
+- **Yangi syscall:** `SYS_CONSOLE` (38): rejimni olish/o'rnatish, navbatdagi tugmalar soni,
+  tozalash, tugma kodlarini o'qish (kutib yoki `peek`). `SYS_COUNT` endi 39.
+- **Klaviaturadan kelish yo'li:** terminal va matn rejimi tugmalarni `shell_key()` ga beradi,
+  u foreground dastur bo'lsa `conin_key()` ga yuboradi.
+
+### ntdll / kernel32
+- **`NtReadFile(stdin)`** — Windows konsoli kabi:
+  - qator rejimida Enter `"\r\n"` beradi;
+  - `Ctrl+Z` bilan boshlangan qator EOF;
+  - xom rejimda Enter `"\r"` beradi.
+- **`GetConsoleMode` / `SetConsoleMode`:** `ENABLE_LINE_INPUT` va `ENABLE_ECHO_INPUT`
+  kernel rejimiga o'tadi. Echo faqat qator rejimi bilan birga bo'lishi mumkin (Windows'dagidek).
+  Boshqa bayroqlar eslab qolinadi, lekin ta'sir qilmaydi.
+- **Yangi funksiyalar:** `ReadConsoleA/W`, `ReadConsoleInputA/W`, `PeekConsoleInputA/W`,
+  `FlushConsoleInputBuffer`. `GetNumberOfConsoleInputEvents` endi haqiqiy son qaytaradi.
+- **`KEY_EVENT` yozuvlari:** virtual-key, scan code, belgi, Shift/Ctrl/Alt holati. Strelkalar
+  uchun `ENHANCED_KEY` beriladi.
+- **`CreateFile("CONIN$" / "CONOUT$")`:** konsol handle'larini qaytaradi — Wine msvcrt'ning
+  `_getch` / `_kbhit` funksiyalari shulardan foydalanadi.
+
+### SQLite: Wine CRT bo'shlig'i va shim
+SQLite shell konsolda stdin'ni `_O_WTEXT` rejimiga o'tkazadi va `fgetws` bilan o'qiydi.
+Microsoft CRT'da bu `ReadConsoleW` orqali ishlaydi. Wine'ning `msvcrt.dll` i esa `ReadConsoleW`
+ni umuman import qilmaydi: u baytlarni `ReadFile` bilan o'qib, UTF-16 deb qabul qiladi
+("got odd number of bytes in UTF16 mode").
+
+Shuning uchun `shell.c` `-D_setmode=nova_setmode` bilan kompilyatsiya qilinadi:
+- `userspace/ports/wtext-shim.c` `_O_WTEXT` ni `_O_U8TEXT` ga almashtiradi;
+- natijada belgilar o'sha `ReadFile` orqali UTF-8 dan to'g'ri o'giriladi;
+- SQLite manbasi o'zgarmaydi.
+
+### Test — `tools/test-console.sh` (`make test` ichida)
+
+**`mgcon.exe` (mingw, `exec` bilan), 10/10:**
+- stdin konsol, default rejim: processed + line + echo;
+- `fgets` "hello nova" — Backspace bilan tahrirlangan;
+- `ReadFile` `"abc\r\n"` (5 bayt);
+- echo o'chiq: sir so'z o'qiladi va serial logda **yo'q** (test buni tekshiradi);
+- `_getch`: `x`, keyin strelka = `0xE0 0x48`;
+- `GetNumberOfConsoleInputEvents` / `PeekConsoleInput` / `ReadConsoleInput`: Shift+Q va
+  Ctrl+A (VK, belgi, modifikator bayroqlari), so'ng navbat bo'sh;
+- uchta qatordan keyin Ctrl+Z, Enter = EOF.
+
+**Fonda (`run mgcon.exe bg`):** stdin darhol EOF, 0 ta event.
+
+**Lua 5.4 REPL (`exec lua.exe`):**
+- `print(6*7)` → `42`; satrlar; `#x`;
+- ko'p qatorli `for` (`>>` prompt'i);
+- Ctrl+Z bilan chiqish;
+- `while true do end` → Ctrl+C dasturni to'xtatadi, shell qaytadi.
+
+**SQLite shell (`exec sqlite3.exe`):** `select 6*7;`, jadval yaratish, `insert`,
+`'sum=' || sum(a)` → `sum=42`, `.quit`.
+
+**Oxirida:** shell yana buyruq qabul qiladi (`uptime`).
+
+**Sinovlar:** KVM (1 va 4 CPU) va TCG (2 CPU).
+
+**Test vositasi:** `qemu-test.sh` ga `waitn N TEXT` qo'shildi — matn N marta chiqquncha kutadi.
+Ikkinchi Lua sessiyasi birinchisining chiqishi bilan adashmasligi uchun kerak bo'ldi: TCG'da
+klaviatura Lua tayyor bo'lmasdan yuborilgan edi.
+
+### Cheklovlar
+- **Bitta foreground:** faqat bitta foreground dastur. Pipe va stdin'ni faylga yo'naltirish yo'q.
+- **Klaviatura:** faqat ASCII (US joylashuvi). `ReadConsoleW` belgilarni bevosita kengaytiradi.
+- **`ReadConsoleInput`:** faqat tugma bosilish (key-down) event'lari. Qo'yib yuborish,
+  sichqoncha va oyna o'lchami event'lari yo'q.
+- **Ctrl+C:** jarayonni darhol to'xtatadi. `SetConsoleCtrlHandler` handler'lari chaqirilmaydi.
+- **Qator tahriri:** strelkalar va tarix yo'q.
+- **Konsol chiqishi:** o'zgarmadi — ranglar yo'q, kursor joylashuvi yo'q.
+

@@ -49,7 +49,19 @@
 #define SYS_CPUCOUNT    35  /* cpucount() -> CPUs online                  */
 #define SYS_RENAME      36  /* rename(from, to): same file system         */
 #define SYS_FTRUNCATE   37  /* ftruncate(fd, size)                        */
-#define SYS_COUNT    38
+#define SYS_CONSOLE     38  /* console(op, arg, buf, n): CONSOLE_* below   */
+#define SYS_COUNT    39
+
+/* SYS_CONSOLE operations (console input of the foreground process; fd 0
+ * reads the same input as bytes). Modes: 1 = line editing, 2 = echo. */
+#define CONSOLE_GETMODE  0
+#define CONSOLE_SETMODE  1      /* arg = mode */
+#define CONSOLE_PENDING  2      /* -> keys queued */
+#define CONSOLE_FLUSH    3
+#define CONSOLE_READKEYS 4      /* arg = CONSOLE_KEYS_*, buf = uint16_t[n] key
+                                   codes (char | KEYMOD_* bits, KEY_* codes) */
+#define CONSOLE_KEYS_WAIT 1
+#define CONSOLE_KEYS_PEEK 2
 
 /* SYS_VMQUERY result: the run of pages starting at the page of addr that
  * share one state (scanned up to NOVA_VMQUERY_MAX bytes). */

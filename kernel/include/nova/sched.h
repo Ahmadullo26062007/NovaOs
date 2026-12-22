@@ -56,6 +56,11 @@ struct thread *thread_create_for(const char *name, void (*fn)(void *), void *arg
  * atomically with the wait). 0 = woken, -11 changed, -110 timeout,
  * -4 interrupted (kill), -14 bad address. */
 int sched_futex_wait(uint64_t key1, uint64_t uaddr, uint32_t val, uint64_t timeout_ms);
+/* Same for a kernel word: blocks while *word == val (checked under the
+ * scheduler lock, so a writer that changes the word and then calls
+ * sched_wake(key1, key2) is never missed). Same results. */
+int sched_kwait(uint64_t key1, uint64_t key2, const volatile uint32_t *word, uint32_t val,
+                uint64_t timeout_ms);
 /* Wakes up to `max` threads blocked on the key; returns how many. */
 int sched_wake(uint64_t key1, uint64_t key2, int max);
 

@@ -3,6 +3,7 @@
 #include <arch/x86_64/cpu.h>
 #include <arch/x86_64/fpu.h>
 #include <arch/x86_64/gdt.h>
+#include <nova/conin.h>
 #include <nova/heap.h>
 #include <nova/kprintf.h>
 #include <nova/process.h>
@@ -215,6 +216,50 @@ static int64_t sys_futex(struct process *p, uint64_t addr, uint64_t op, uint64_t
     return sched_futex_wait((uint64_t)p, addr, (uint32_t)val, timeout_ms);
 }
 
+/* fd 0: console input (nova/conin.h); end of file unless foreground. */
+static int64_t sys_read_console(struct process *p, uint64_t buf, uint64_t len)
+{
+    if (len > 512)
+        len = 512;
+    if (!vmm_space_check(p->as, buf, len, true))
+        return -E_FAULT;
+    char tmp[512];
+    int64_t r = conin_read(p->pid, tmp, len);
+    if (r > 0 && copy_to_user(buf, tmp, (size_t)r))
+        return -E_FAULT;
+    return r == -4 ? -E_INTR : r;
+}
+
+static int64_t sys_console(struct process *p, uint64_t op, uint64_t arg, uint64_t buf,
+                           uint64_t n)
+{
+    switch (op) {
+    case CONSOLE_GETMODE:
+        return conin_get_mode(p->pid);
+    case CONSOLE_SETMODE:
+        return conin_set_mode(p->pid, (uint32_t)arg) ? -E_INVAL : 0;
+    case CONSOLE_PENDING:
+        return conin_pending(p->pid);
+    case CONSOLE_FLUSH:
+        conin_flush(p->pid);
+        return 0;
+    case CONSOLE_READKEYS: {
+        uint16_t keys[64];
+        if (n > 64)
+            n = 64;
+        if (!vmm_space_check(p->as, buf, n * 2, true))
+            return -E_FAULT;
+        int64_t r = conin_read_keys(p->pid, keys, n, arg & CONSOLE_KEYS_WAIT,
+                                    arg & CONSOLE_KEYS_PEEK);
+        if (r > 0 && copy_to_user(buf, keys, (size_t)r * 2))
+            return -E_FAULT;
+        return r == -4 ? -E_INTR : r;
+    }
+    default:
+        return -E_INVAL;
+    }
+}
+
 static int64_t sys_write(struct process *p, uint64_t fd, uint64_t buf, uint64_t len)
 {
     if (fd >= 3)
@@ -355,7 +400,8 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
         r = sys_open(p, f->rdi, f->rsi);
         break;
     case SYS_READ:
-        r = sys_rw(p, f->rdi, f->rsi, f->rdx, false);
+        r = f->rdi == 0 ? sys_read_console(p, f->rsi, f->rdx)
+                        : sys_rw(p, f->rdi, f->rsi, f->rdx, false);
         break;
     case SYS_CLOSE: {
         struct file *file = fd_get(p, f->rdi);
@@ -493,6 +539,9 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
             r = vfs_rename(from, to);
         break;
     }
+    case SYS_CONSOLE:
+        r = sys_console(p, f->rdi, f->rsi, f->rdx, f->r10);
+        break;
     case SYS_CPUCOUNT:
         r = smp_online_count();
         break;

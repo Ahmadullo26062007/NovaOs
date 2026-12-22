@@ -1,6 +1,7 @@
 /* NovaOS — process creation, ELF64 loading and teardown. */
 #include <arch/x86_64/cpu.h>
 #include <nova/format.h>
+#include <nova/conin.h>
 #include <nova/heap.h>
 #include <nova/kprintf.h>
 #include <nova/pmm.h>
@@ -298,7 +299,7 @@ static void *read_program_file(const char *path, size_t *size)
     return buf;
 }
 
-int process_spawn_arg(const char *name, const char *arg)
+static int spawn(const char *name, const char *arg, bool foreground)
 {
     const void *image;
     size_t image_size;
@@ -358,6 +359,8 @@ int process_spawn_arg(const char *name, const char *arg)
     if (p->thread) {
         p->threads = p->thread;
         p->nthreads = 1;
+        if (foreground)
+            conin_attach(p->pid);                /* before it can read */
     }
     spin_unlock_irqrestore(&proc_lock, f);
     if (!p->thread) {
@@ -373,6 +376,16 @@ int process_spawn_arg(const char *name, const char *arg)
 out:
     kfree(owned);
     return ret;
+}
+
+int process_spawn_arg(const char *name, const char *arg)
+{
+    return spawn(name, arg, false);
+}
+
+int process_spawn_fg(const char *name, const char *arg)
+{
+    return spawn(name, arg, true);
 }
 
 struct process *process_current(void)
@@ -428,6 +441,7 @@ static void destroy_process(struct process *p)
 {
     klog("proc", "pid %u '%s' gone, resources freed", p->pid, p->name);
     uwin_process_exit(p);
+    conin_process_gone(p->pid);
     for (int i = 0; i < PROCESS_FDS; i++)
         vfs_close(p->fds[i]);                    /* no I/O: write-through */
     vmm_space_destroy(p->as);
