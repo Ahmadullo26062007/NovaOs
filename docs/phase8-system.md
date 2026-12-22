@@ -10,7 +10,7 @@
 | 8.5b TEB/PEB (`gs:`), `CreateThread`, TLS | ✅ |
 | 8.5c SEH: CPU istisnolari dasturga, `.pdata` unwind, `__try/__except/__finally`, VEH | ✅ |
 | 8.5d Wine'ning haqiqiy `msvcrt.dll` i (PE) NovaOS ntdll/kernel32 ustida | ✅ |
-| 8.5e fayllar (`CreateFile`/`ReadFile`), ko'proq Wine DLL'lari | rejada |
+| 8.5e Fayllar: NT fayl API + Win32 `CreateFile`/`FindFirstFile`, msvcrt `fopen` | ✅ |
 
 ## 8.1 Fayl tizimlari
 
@@ -521,6 +521,46 @@ critical section'lar, FLS, `GetCurrentDirectory` (`C:\`).
 
 ### Cheklovlar
 
-Fayl handle'lari yo'q (`CreateFile*`, `ReadFile` — keyingi qadam), stdin
-yo'q, faqat en-US locale, vaqt zonasi yo'q, `VirtualProtect`/`VirtualQuery`
+stdin yo'q, faqat en-US locale, vaqt zonasi yo'q, `VirtualProtect`/`VirtualQuery`
 yo'q; Wine DLL'larining 52 ta importi hali stub.
+
+## 8.5e Fayllar
+
+Windows dasturlari NovaOS VFS'idagi fayllar bilan ishlaydi. Drayv `C:` —
+VFS ildizi: `C:\disk0\x.txt` = `/disk0/x.txt`, `C:\apps` = `/apps`
+(faqat o'qish). Joriy katalog doim `C:\`.
+
+- ntdll (haqiqiy NT imzolar bilan): `NtCreateFile` (dispozitsiyalar
+  SUPERSEDE…OVERWRITE_IF, `FILE_DIRECTORY_FILE` → katalog yaratish,
+  `FILE_DELETE_ON_CLOSE`), `NtOpenFile`, `NtReadFile` (`END_OF_FILE`),
+  `NtWriteFile` (fayl handle'lari ham), `NtQueryInformationFile`
+  (Basic/Standard/Position), `NtSetInformationFile` (Position,
+  Disposition), `NtQueryAttributesFile`, `NtDeleteFile`; NovaOS xatolari
+  NTSTATUS'ga, so'ng Win32 kodlariga (2, 3, 5, 19, 80, 112, 145, 183 ...).
+  Katalog ro'yxati uchun `NovaQueryDirectory` (NT `NtQueryDirectoryFile`
+  hali yo'q).
+- kernel32: `CreateFileA/W`, `ReadFile`, `SetFilePointer(Ex)`,
+  `GetFileSize(Ex)`, `SetEndOfFile`, `DeleteFile`, `Create/RemoveDirectory`,
+  `GetFileAttributes(Ex)`, `SetFileAttributes`, `FindFirstFile/FindNextFile/
+  FindClose` (`*`, `?`), `GetFullPathName`; `GetFileType` fayllar uchun
+  `FILE_TYPE_DISK`.
+- `winbad.exe` endi `CreateNamedPipeA` ni import qiladi (CreateFileA endi
+  mavjud).
+
+### Test — `tools/test-fs.sh` (FAT32 disk bilan)
+
+`winfile.exe` (Win32 API, 21 tekshiruv) va `wincrtio.exe` (Wine msvcrt
+`fopen/fprintf/fgets/fread/fseek/ftell/remove`, 9 tekshiruv). Host
+tomonda mtools bilan: `WINFILE.TXT` mazmuni, `WINDIR\inner.txt`,
+o'chirilgan fayl yo'qligi, `CRTIO.TXT` matn rejimida `\r\n` bilan;
+`fsck.fat` xatosiz. KVM va TCG.
+
+Topilgan xatolar: ikkalasi ham testning o'zida (kutilgan offset va satr
+uzunligi noto'g'ri hisoblangan edi).
+
+### Cheklovlar
+
+Fayl vaqtlari (FAT32 vaqtlari VFS orqali o'tmaydi — boot vaqti
+ko'rsatiladi), `SetEndOfFile` faqat o'lchamni o'zgartirmasa (truncate
+yo'q), qayta nomlash (`MoveFile`) yo'q, faqat `C:` drayvi, bir nechta
+jarayon orasida fayl qulflari yo'q.

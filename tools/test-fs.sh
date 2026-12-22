@@ -29,6 +29,8 @@ M+=";$(type_cmd 'write /apps/x y');sleep 0.3"
 M+=";$(type_cmd 'run /disk0/hello.elf');wait Hello from userspace"
 M+=";$(type_cmd 'run /disk0/winhello.exe');wait ExitProcess"
 M+=";$(type_cmd 'run fstest');wait 'fstest' exited"
+M+=";$(type_cmd 'run winfile.exe');wait winfile: done"
+[ -f build/apps/msvcrt.dll ] && M+=";$(type_cmd 'run wincrtio.exe');wait wincrtio: done"
 
 QEMU_EXTRA="-drive id=fat,file=$IMG,format=raw,if=none -device ide-hd,drive=fat,bus=ide.4" \
 MON_CMDS="$M" SETTLE=0.5 tools/qemu-test.sh uefi "$ISO" "$OUT" "mounted fat32 on /disk0"
@@ -45,7 +47,9 @@ check "write: /apps/x: read-only file system"
 check "Hello from userspace!"
 check "Hello from a Windows PE executable!"
 check "fstest: all checks passed"
-grep -q "FAILED" "$LOG" && { echo "  FAIL: an fstest check failed"; fail=1; }
+check "winfile: all checks passed"
+[ -f build/apps/msvcrt.dll ] && check "wincrtio: all checks passed"
+grep -q "FAILED" "$LOG" && { grep "FAILED" "$LOG" | sed 's/^/  /'; echo "  FAIL: a check failed"; fail=1; }
 
 # Host side: the image NovaOS wrote must be readable and consistent.
 export MTOOLS_SKIP_CHECK=1
@@ -57,6 +61,19 @@ mcopy -n -i "$P" "::/fstest/Data File.bin" "$SCRATCH/data.bin"
 if python3 -c "import sys; d=open(sys.argv[1],'rb').read(); sys.exit(d != bytes((i*7+3)&255 for i in range(5000)))" "$SCRATCH/data.bin"; then
     echo "  ok: 5000-byte file identical on the host"
 else echo "  MISSING: Data File.bin content"; fail=1; fi
+# Files written through the Win32 API and through msvcrt (text mode: \r\n).
+if [ "$(mtype -i "$P" ::/WINFILE.TXT)" = $'Written by a Windows program on NovaOS\r\nline two\r' ]; then
+    echo "  ok: host reads WINFILE.TXT written with WriteFile"
+else echo "  MISSING: host view of WINFILE.TXT"; fail=1; fi
+if mdir -i "$P" ::/WINDIR | grep -qi "inner    txt"; then echo "  ok: CreateDirectoryA + file inside"
+else echo "  MISSING: WINDIR/inner.txt"; fail=1; fi
+if mdir -i "$P" ::/ | grep -qi "SCRATCH  TMP"; then echo "  FAIL: DeleteFileA left SCRATCH.TMP"; fail=1
+else echo "  ok: DeleteFileA removed SCRATCH.TMP"; fi
+if [ -f build/apps/msvcrt.dll ]; then
+    if [ "$(mtype -i "$P" ::/CRTIO.TXT | od -An -c | tr -s ' ')" = "$(printf 'pi=3.142 n=42\r\nsecond line\r\n' | od -An -c | tr -s ' ')" ]; then
+        echo "  ok: host reads CRTIO.TXT (msvcrt fprintf, text mode \\r\\n)"
+    else echo "  MISSING: host view of CRTIO.TXT"; fail=1; fi
+fi
 if mdir -i "$P" ::/ | grep -q "TMP      TXT"; then echo "  FAIL: deleted file still present"; fail=1; else echo "  ok: deleted file gone"; fi
 dd if="$IMG" of="$SCRATCH/part.img" bs=512 skip=2048 status=none
 if fsck.fat -n "$SCRATCH/part.img" >"$SCRATCH/fsck.txt" 2>&1; then

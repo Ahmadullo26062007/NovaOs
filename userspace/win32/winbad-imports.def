@@ -1,5 +1,5 @@
-; Import library for winbad.exe only: CreateFileA is NOT exported by the
-; NovaOS kernel32.dll, which is exactly what the test checks.
+; Import library for winbad.exe only: CreateNamedPipeA is NOT exported by
+; the NovaOS kernel32.dll, which is exactly what the test checks.
 LIBRARY kernel32.dll
 EXPORTS
-CreateFileA
+CreateNamedPipeA

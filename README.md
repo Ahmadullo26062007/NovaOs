@@ -4,7 +4,7 @@ NovaOS — noldan yozilayotgan, x86_64 uchun mustaqil operatsion tizim.
 Kernel C va Assembly'da yozilgan, Limine bootloader orqali yuklanadi.
 Bu Linux distributivi emas: hech qanday host kutubxonasi kernelga bog'lanmaydi.
 
-**Joriy holat:** v0.8 — Phase 8.1–8.5d: FAT32; `mmap`, thread'lar, futex, TLS; ko'p yadroli scheduler, SMEP/SMAP; mlibc (C kutubxonasi); PE DLL loader + o'z `ntdll.dll`/`kernel32.dll`, TEB/PEB, Windows thread'lari, TLS, SEH; Wine'ning haqiqiy `msvcrt.dll` i shu qatlam ustida ishlaydi. Oldingi bosqichlar: 1–7.
+**Joriy holat:** v0.8 — Phase 8.1–8.5e: FAT32; `mmap`, thread'lar, futex, TLS; ko'p yadroli scheduler, SMEP/SMAP; mlibc (C kutubxonasi); PE DLL loader + o'z `ntdll.dll`/`kernel32.dll`, TEB/PEB, Windows thread'lari, TLS, SEH; Wine'ning haqiqiy `msvcrt.dll` i shu qatlam ustida ishlaydi; Windows dasturlari diskdagi fayllar bilan ishlaydi. Oldingi bosqichlar: 1–7.
 
 ## Tez boshlash
 

@@ -16,6 +16,7 @@ DLLIMPORT NTSTATUS NTAPI NtQuerySystemTime(LARGE_INTEGER *);
 DLLIMPORT NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PVOID, PVOID, IO_STATUS_BLOCK *,
                                      const void *, ULONG, LARGE_INTEGER *, PULONG);
 DLLIMPORT NTSTATUS NTAPI NovaLdrGetModuleName(HMODULE, char *, ULONG);
+DLLIMPORT NTSTATUS NTAPI NtQueryInformationFile(HANDLE, IO_STATUS_BLOCK *, PVOID, ULONG, ULONG);
 DLLIMPORT NTSTATUS NTAPI RtlInitializeCriticalSectionEx(PVOID, ULONG, ULONG);
 DLLIMPORT BOOLEAN NTAPI RtlTryEnterCriticalSection(PVOID);
 DLLIMPORT void *memset(void *, int, size_t);
@@ -781,12 +782,17 @@ void WINAPI GetStartupInfoA(STARTUPINFO *si)
 void WINAPI GetStartupInfoW(STARTUPINFO *si) { GetStartupInfoA(si); }
 
 #define FILE_TYPE_UNKNOWN 0
+#define FILE_TYPE_DISK    1
 #define FILE_TYPE_CHAR    2
 
 DWORD WINAPI GetFileType(HANDLE h)
 {
     if (h == NOVA_HANDLE_STDIN || h == NOVA_HANDLE_STDOUT || h == NOVA_HANDLE_STDERR)
         return FILE_TYPE_CHAR;
+    IO_STATUS_BLOCK io;
+    BYTE info[24];
+    if (NT_SUCCESS(NtQueryInformationFile(h, &io, info, sizeof(info), 5)))
+        return FILE_TYPE_DISK;
     set_error(ERROR_INVALID_HANDLE);
     return FILE_TYPE_UNKNOWN;
 }

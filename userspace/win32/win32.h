@@ -55,6 +55,32 @@ IMPORT DWORD WINAPI TlsAlloc(void);
 IMPORT BOOL WINAPI TlsFree(DWORD);
 IMPORT void *WINAPI TlsGetValue(DWORD);
 IMPORT BOOL WINAPI TlsSetValue(DWORD, void *);
+IMPORT BOOL WINAPI ReadFile(HANDLE, void *, DWORD, DWORD *, void *);
+IMPORT DWORD WINAPI SetFilePointer(HANDLE, long, long *, DWORD);
+IMPORT BOOL WINAPI GetFileSizeEx(HANDLE, long long *);
+IMPORT BOOL WINAPI DeleteFileA(const char *);
+IMPORT BOOL WINAPI CreateDirectoryA(const char *, void *);
+IMPORT BOOL WINAPI RemoveDirectoryA(const char *);
+IMPORT DWORD WINAPI GetFileAttributesA(const char *);
+IMPORT DWORD WINAPI GetFullPathNameA(const char *, DWORD, char *, char **);
+typedef struct {
+    DWORD dwFileAttributes;
+    DWORD ft[6];
+    DWORD nFileSizeHigh, nFileSizeLow, dwReserved0, dwReserved1;
+    char cFileName[260];
+    char cAlternateFileName[14];
+} WIN32_FIND_DATAA;
+IMPORT HANDLE WINAPI FindFirstFileA(const char *, WIN32_FIND_DATAA *);
+IMPORT BOOL WINAPI FindNextFileA(HANDLE, WIN32_FIND_DATAA *);
+IMPORT BOOL WINAPI FindClose(HANDLE);
+#define GENERIC_READ 0x80000000
+#define GENERIC_WRITE 0x40000000
+#define CREATE_NEW 1
+#define CREATE_ALWAYS 2
+#define OPEN_EXISTING 3
+#define OPEN_ALWAYS 4
+#define FILE_ATTRIBUTE_DIRECTORY 0x10
+#define INVALID_HANDLE_VALUE ((HANDLE)(long long)-1)
 
 /* SEH */
 typedef struct { unsigned long long Low; long long High; } M128A_T;

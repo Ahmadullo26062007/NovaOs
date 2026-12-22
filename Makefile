@@ -186,6 +186,8 @@ WIN_IMPLIBS := $(WIN_DIR)/kernel32.lib $(WIN_DIR)/user32.lib $(WIN_DIR)/wintest.
 $(BUILD_DIR)/apps/winbad.exe: $(WIN_DIR)/winbad-imports.lib
 $(BUILD_DIR)/apps/wincrt.exe: $(WIN_DIR)/msvcrt.lib
 $(BUILD_DIR)/apps/wincrt.exe: WIN_ENTRY := mainCRTStartup
+$(BUILD_DIR)/apps/wincrtio.exe: $(WIN_DIR)/msvcrt.lib
+$(BUILD_DIR)/apps/wincrtio.exe: WIN_ENTRY := mainCRTStartup
 
 $(BUILD_DIR)/apps/%.exe: $(WIN_DIR)/%.obj $(WIN_IMPLIBS)
 	@mkdir -p $(dir $@)
@@ -215,7 +217,8 @@ $(BUILD_DIR)/apps/ntdll.dll: $(NTDLL_OBJS)
 	    /export:RtlCaptureContext /implib:$(WIN_DIR)/ntdll.lib /out:$@ $(NTDLL_OBJS)
 	@echo "  DLL     $@"
 
-KERNEL32_OBJS := $(WIN_DIR)/dll/kernel32.obj $(WIN_DIR)/dll/kernel32_env.obj
+KERNEL32_OBJS := $(WIN_DIR)/dll/kernel32.obj $(WIN_DIR)/dll/kernel32_env.obj \
+    $(WIN_DIR)/dll/kernel32_file.obj
 $(BUILD_DIR)/apps/kernel32.dll: $(KERNEL32_OBJS) userspace/windll/kernel32.def $(WIN_DIR)/ntdll.lib
 	@mkdir -p $(dir $@)
 	$(Q)$(LLD_LINK) /nologo /dll /nodefaultlib /entry:DllMain /dynamicbase \

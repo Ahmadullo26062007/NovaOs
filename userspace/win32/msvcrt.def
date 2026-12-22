@@ -38,3 +38,14 @@ isalpha
 getenv
 _setjmp
 longjmp
+fopen
+fclose
+fprintf
+fgets
+fputs
+fread
+fwrite
+fseek
+ftell
+feof
+remove

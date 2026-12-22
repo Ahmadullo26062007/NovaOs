@@ -109,6 +109,19 @@ DLLEXPORT ULONG NTAPI RtlNtStatusToDosError(NTSTATUS s)
     case STATUS_DLL_NOT_FOUND:          return ERROR_MOD_NOT_FOUND;
     case STATUS_PROCEDURE_NOT_FOUND:    return ERROR_PROC_NOT_FOUND;
     case STATUS_INVALID_IMAGE_FORMAT:   return ERROR_BAD_EXE_FORMAT;
+    case (NTSTATUS)0xC0000011:          return 38;   /* END_OF_FILE -> ERROR_HANDLE_EOF */
+    case (NTSTATUS)0xC0000022:          return 5;    /* ACCESS_DENIED */
+    case (NTSTATUS)0xC0000033:          return 123;  /* OBJECT_NAME_INVALID -> ERROR_INVALID_NAME */
+    case (NTSTATUS)0xC0000034:          return 2;    /* -> ERROR_FILE_NOT_FOUND */
+    case (NTSTATUS)0xC0000035:          return 183;  /* COLLISION -> ERROR_ALREADY_EXISTS */
+    case (NTSTATUS)0xC000003A:          return 3;    /* -> ERROR_PATH_NOT_FOUND */
+    case (NTSTATUS)0xC000007F:          return 112;  /* DISK_FULL */
+    case (NTSTATUS)0xC00000A2:          return 19;   /* MEDIA_WRITE_PROTECTED -> ERROR_WRITE_PROTECT */
+    case (NTSTATUS)0xC00000BA:          return 5;    /* FILE_IS_A_DIRECTORY -> ACCESS_DENIED */
+    case (NTSTATUS)0xC00000BB:          return 50;   /* NOT_SUPPORTED */
+    case (NTSTATUS)0xC0000101:          return 145;  /* DIRECTORY_NOT_EMPTY */
+    case (NTSTATUS)0xC0000103:          return 267;  /* NOT_A_DIRECTORY -> ERROR_DIRECTORY */
+    case (NTSTATUS)0x8000001A:          return 18;   /* NO_MORE_ENTRIES -> ERROR_NO_MORE_FILES */
     case (NTSTATUS)0xC0000142:          return 1114; /* DLL_INIT_FAILED */
     default:                            return 317;  /* ERROR_MR_MID_NOT_FOUND */
     }
@@ -192,12 +205,19 @@ static int console_fd(HANDLE h)
 
 DLLEXPORT NTSTATUS NTAPI NtWriteFile(HANDLE file, HANDLE event, PVOID apc, PVOID apc_ctx,
                                      IO_STATUS_BLOCK *iosb, const void *buf, ULONG len,
+                                     LARGE_INTEGER *offset, PULONG key);
+static NTSTATUS file_write(HANDLE file, IO_STATUS_BLOCK *iosb, const void *buf, ULONG len,
+                           LARGE_INTEGER *offset);
+
+/* Console handles here; file handles in file_write (further down). */
+DLLEXPORT NTSTATUS NTAPI NtWriteFile(HANDLE file, HANDLE event, PVOID apc, PVOID apc_ctx,
+                                     IO_STATUS_BLOCK *iosb, const void *buf, ULONG len,
                                      LARGE_INTEGER *offset, PULONG key)
 {
-    (void)event; (void)apc; (void)apc_ctx; (void)offset; (void)key;
+    (void)event; (void)apc; (void)apc_ctx; (void)key;
     int fd = console_fd(file);
     if (fd < 0)
-        return STATUS_INVALID_HANDLE;
+        return file_write(file, iosb, buf, len, offset);
     ULONG done = 0;
     while (done < len) {
         ULONG chunk = len - done > 4096 ? 4096 : len - done;   /* console limit */
@@ -543,7 +563,7 @@ DLLEXPORT PVOID NTAPI RtlDestroyHeap(HANDLE handle)
 
 #define MAX_HANDLES 256
 #define HANDLE_BASE 0x2000u
-enum { H_FREE, H_THREAD };
+enum { H_FREE, H_THREAD, H_FILE };
 static struct { int type; void *obj; } handles[MAX_HANDLES];
 static volatile int handle_lock;
 
@@ -985,6 +1005,10 @@ DLLEXPORT NTSTATUS NTAPI NtClose(HANDLE h)
     int type = handle_take(h, &obj);
     if (type == H_FREE)
         return STATUS_INVALID_HANDLE;
+    if (type == H_FILE) {
+        extern void nova_file_close(void *);
+        nova_file_close(obj);
+    }
     if (type == H_THREAD) {
         ((struct nova_thread *)obj)->closed = 1;
         reap_threads();
@@ -1310,14 +1334,6 @@ DLLEXPORT NTSTATUS NTAPI LdrAddRefDll(ULONG flags, HMODULE module)
     return STATUS_SUCCESS;                           /* DLLs are never unloaded */
 }
 
-DLLEXPORT NTSTATUS NTAPI NtQueryInformationFile(HANDLE h, IO_STATUS_BLOCK *io, PVOID info,
-                                                ULONG len, ULONG cls)
-{
-    (void)h; (void)info; (void)len; (void)cls;
-    io->u.Status = STATUS_NOT_IMPLEMENTED;
-    io->Information = 0;
-    return STATUS_NOT_IMPLEMENTED;                   /* no files on handles yet */
-}
 
 /* The image that contains pc (msvcrt uses it to find its own module). */
 PVOID nova_module_base(int i);
@@ -1335,4 +1351,429 @@ DLLEXPORT PVOID NTAPI RtlPcToFileHeader(PVOID pc, PVOID *base)
         }
     }
     return *base;
+}
+
+/* ------------------------------------------------------------ files
+ *
+ * File handles wrap NovaOS file descriptors. Paths: the NT form
+ * "\??\C:\dir\file" or a DOS path "C:\dir\file" / "\dir\file" / "file"
+ * (relative to the current directory, always C:\). Drive C: is the root
+ * of the NovaOS VFS: C:\disk0\x.txt = /disk0/x.txt, C:\apps = /apps. */
+
+typedef struct {
+    ULONG Length;
+    HANDLE RootDirectory;
+    UNICODE_STRING *ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor, SecurityQualityOfService;
+} OBJECT_ATTRIBUTES;
+
+#define STATUS_END_OF_FILE           ((NTSTATUS)0xC0000011)
+#define STATUS_ACCESS_DENIED         ((NTSTATUS)0xC0000022)
+#define STATUS_OBJECT_NAME_INVALID   ((NTSTATUS)0xC0000033)
+#define STATUS_OBJECT_NAME_NOT_FOUND ((NTSTATUS)0xC0000034)
+#define STATUS_OBJECT_NAME_COLLISION ((NTSTATUS)0xC0000035)
+#define STATUS_OBJECT_PATH_NOT_FOUND ((NTSTATUS)0xC000003A)
+#define STATUS_DISK_FULL             ((NTSTATUS)0xC000007F)
+#define STATUS_MEDIA_WRITE_PROTECTED ((NTSTATUS)0xC00000A2)
+#define STATUS_FILE_IS_A_DIRECTORY   ((NTSTATUS)0xC00000BA)
+#define STATUS_NOT_A_DIRECTORY       ((NTSTATUS)0xC0000103)
+#define STATUS_DIRECTORY_NOT_EMPTY   ((NTSTATUS)0xC0000101)
+#define STATUS_NOT_SUPPORTED         ((NTSTATUS)0xC00000BB)
+
+#define FILE_SUPERSEDE    0
+#define FILE_OPEN         1
+#define FILE_CREATE       2
+#define FILE_OPEN_IF      3
+#define FILE_OVERWRITE    4
+#define FILE_OVERWRITE_IF 5
+#define FILE_DIRECTORY_FILE     0x01
+#define FILE_NON_DIRECTORY_FILE 0x40
+#define FILE_DELETE_ON_CLOSE    0x1000
+#define GENERIC_READ   0x80000000u
+#define GENERIC_WRITE  0x40000000u
+#define FILE_READ_DATA   0x0001
+#define FILE_WRITE_DATA  0x0002
+#define FILE_APPEND_DATA 0x0004
+
+struct nova_stat_k { uint64_t size; uint32_t is_dir, readonly; };
+struct nova_dirent_k { char name[128]; uint64_t size; uint32_t is_dir; };
+
+struct nova_file {
+    int fd;                             /* -1 for an open directory */
+    bool append, delete_on_close;
+    char path[256];
+};
+
+static NTSTATUS file_status(int64_t r)
+{
+    switch (-r) {
+    case 2:  return STATUS_OBJECT_NAME_NOT_FOUND;    /* ENOENT */
+    case 13: return STATUS_ACCESS_DENIED;            /* EACCES */
+    case 17: return STATUS_OBJECT_NAME_COLLISION;    /* EEXIST */
+    case 20: return STATUS_NOT_A_DIRECTORY;          /* ENOTDIR */
+    case 21: return STATUS_FILE_IS_A_DIRECTORY;      /* EISDIR */
+    case 28: return STATUS_DISK_FULL;                /* ENOSPC */
+    case 30: return STATUS_MEDIA_WRITE_PROTECTED;    /* EROFS */
+    case 39: return STATUS_DIRECTORY_NOT_EMPTY;      /* ENOTEMPTY */
+    default: return errno_status(r);
+    }
+}
+
+/* DOS or NT path (UTF-16) -> NovaOS path. */
+DLLEXPORT NTSTATUS NTAPI NovaDosPathToNova(const uint16_t *w, ULONG wlen, char *out, ULONG size)
+{
+    ULONG i = 0, n = 0;
+    if (wlen >= 4 && w[0] == '\\' && w[1] == '?' && w[2] == '?' && w[3] == '\\')
+        i = 4;                                       /* \??\ */
+    if (wlen - i >= 2 && w[i + 1] == ':') {
+        if ((w[i] | 0x20) != 'c')
+            return STATUS_OBJECT_PATH_NOT_FOUND;     /* only drive C: exists */
+        i += 2;
+    }
+    if (i >= wlen || (w[i] != '\\' && w[i] != '/'))
+        out[n++] = '/';                              /* relative: current dir is C:\ */
+    for (; i < wlen && w[i]; i++) {
+        if (n + 2 >= size)
+            return STATUS_OBJECT_NAME_INVALID;
+        uint16_t c = w[i];
+        if (c >= 0x80 || c < 0x20 || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' ||
+            c == '|')
+            return STATUS_OBJECT_NAME_INVALID;
+        c = c == '\\' ? '/' : c;
+        if (c == '/' && n && out[n - 1] == '/')
+            continue;                                /* collapse "\\" */
+        out[n++] = (char)c;
+    }
+    while (n > 1 && out[n - 1] == '/')
+        n--;
+    out[n] = 0;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS oa_path(OBJECT_ATTRIBUTES *oa, char *out)
+{
+    if (!oa || !oa->ObjectName || oa->RootDirectory)
+        return STATUS_OBJECT_NAME_INVALID;           /* relative-to-handle: not yet */
+    return NovaDosPathToNova(oa->ObjectName->Buffer, oa->ObjectName->Length / 2, out, 256);
+}
+
+void nova_file_close(void *obj);
+void nova_file_close(void *obj)
+{
+    struct nova_file *f = obj;
+    if (f->fd >= 0)
+        sc(SYS_CLOSE, f->fd, 0, 0, 0);
+    if (f->delete_on_close)
+        sc(SYS_UNLINK, (int64_t)f->path, 0, 0, 0);
+    RtlFreeHeap(peb->ProcessHeap, 0, f);
+}
+
+DLLEXPORT NTSTATUS NTAPI NtCreateFile(HANDLE *out, ULONG access, OBJECT_ATTRIBUTES *oa,
+                                      IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc, ULONG attrs,
+                                      ULONG share, ULONG disposition, ULONG options, PVOID ea,
+                                      ULONG ealen)
+{
+    (void)alloc; (void)attrs; (void)share; (void)ea; (void)ealen;
+    char path[256];
+    NTSTATUS st = oa_path(oa, path);
+    if (st)
+        return io->u.Status = st;
+    struct nova_stat_k ks;
+    bool exists = sc(SYS_STAT, (int64_t)path, (int64_t)&ks, 0, 0) == 0;
+    ULONG info = 1;                                  /* FILE_OPENED */
+
+    if (options & FILE_DIRECTORY_FILE) {             /* open or create a directory */
+        if (!exists) {
+            if (disposition != FILE_CREATE && disposition != FILE_OPEN_IF)
+                return io->u.Status = STATUS_OBJECT_NAME_NOT_FOUND;
+            int64_t r = sc(SYS_MKDIR, (int64_t)path, 0, 0, 0);
+            if (r < 0)
+                return io->u.Status = file_status(r);
+            info = 2;                                /* FILE_CREATED */
+        } else if (!ks.is_dir) {
+            return io->u.Status = STATUS_NOT_A_DIRECTORY;
+        } else if (disposition == FILE_CREATE) {
+            return io->u.Status = STATUS_OBJECT_NAME_COLLISION;
+        }
+    } else {
+        if (exists && ks.is_dir) {
+            if (options & FILE_NON_DIRECTORY_FILE)
+                return io->u.Status = STATUS_FILE_IS_A_DIRECTORY;
+        } else {
+            if (exists && disposition == FILE_CREATE)
+                return io->u.Status = STATUS_OBJECT_NAME_COLLISION;
+            if (!exists && (disposition == FILE_OPEN || disposition == FILE_OVERWRITE))
+                return io->u.Status = STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+    }
+
+    struct nova_file *f = RtlAllocateHeap(peb->ProcessHeap, HEAP_ZERO_MEMORY, sizeof(*f));
+    if (!f)
+        return io->u.Status = STATUS_NO_MEMORY;
+    memcpy(f->path, path, strlen(path) + 1);
+    f->fd = -1;
+    f->delete_on_close = (options & FILE_DELETE_ON_CLOSE) != 0;
+    if (!(exists && ks.is_dir) && !(options & FILE_DIRECTORY_FILE)) {
+        bool rd = access & (GENERIC_READ | FILE_READ_DATA | 0x10000000u /* GENERIC_ALL */);
+        bool wr = access & (GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA | 0x10000000u);
+        int64_t flags = wr ? (rd ? 2 : 1) : 0;       /* O_RDWR / O_WRONLY / O_RDONLY */
+        if (!exists)
+            flags |= 0x40, info = 2;                 /* O_CREAT, FILE_CREATED */
+        else if (disposition == FILE_SUPERSEDE || disposition == FILE_OVERWRITE ||
+                 disposition == FILE_OVERWRITE_IF)
+            flags |= 0x200, info = 3;                /* O_TRUNC, FILE_OVERWRITTEN */
+        if (!exists && !wr)
+            flags = (flags & ~3) | 1;                /* creating needs write access */
+        f->append = (access & FILE_APPEND_DATA) && !(access & (FILE_WRITE_DATA | GENERIC_WRITE));
+        int64_t fd = sc(SYS_OPEN, (int64_t)path, flags | (f->append ? 0x400 : 0), 0, 0);
+        if (fd < 0) {
+            RtlFreeHeap(peb->ProcessHeap, 0, f);
+            return io->u.Status = file_status(fd);
+        }
+        f->fd = (int)fd;
+    }
+    HANDLE h = handle_new(H_FILE, f);
+    if (!h) {
+        nova_file_close(f);
+        return io->u.Status = STATUS_INSUFFICIENT_RESOURCES;
+    }
+    *out = h;
+    io->u.Status = STATUS_SUCCESS;
+    io->Information = info;
+    return STATUS_SUCCESS;
+}
+
+DLLEXPORT NTSTATUS NTAPI NtOpenFile(HANDLE *out, ULONG access, OBJECT_ATTRIBUTES *oa,
+                                    IO_STATUS_BLOCK *io, ULONG share, ULONG options)
+{
+    return NtCreateFile(out, access, oa, io, NULL, 0, share, FILE_OPEN, options, NULL, 0);
+}
+
+static struct nova_file *file_of(HANDLE h) { return handle_get(h, H_FILE); }
+
+/* offset: NULL, or FILE_USE_FILE_POINTER_POSITION (-2), or an absolute offset. */
+static NTSTATUS file_seek_to(struct nova_file *f, LARGE_INTEGER *offset)
+{
+    if (!offset || offset->QuadPart == -2)
+        return STATUS_SUCCESS;
+    if (offset->QuadPart == -1)                      /* FILE_WRITE_TO_END_OF_FILE */
+        return sc(SYS_SEEK, f->fd, 0, 2, 0) < 0 ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+    return sc(SYS_SEEK, f->fd, offset->QuadPart, 0, 0) < 0 ? STATUS_INVALID_PARAMETER
+                                                           : STATUS_SUCCESS;
+}
+
+DLLEXPORT NTSTATUS NTAPI NtReadFile(HANDLE h, HANDLE event, PVOID apc, PVOID apc_ctx,
+                                    IO_STATUS_BLOCK *io, void *buf, ULONG len,
+                                    LARGE_INTEGER *offset, PULONG key)
+{
+    (void)event; (void)apc; (void)apc_ctx; (void)key;
+    io->Information = 0;
+    if (h == NOVA_HANDLE_STDIN)
+        return io->u.Status = STATUS_END_OF_FILE;    /* no console input for programs yet */
+    struct nova_file *f = file_of(h);
+    if (!f)
+        return io->u.Status = STATUS_INVALID_HANDLE;
+    if (f->fd < 0)
+        return io->u.Status = STATUS_FILE_IS_A_DIRECTORY;
+    NTSTATUS st = file_seek_to(f, offset);
+    if (st)
+        return io->u.Status = st;
+    int64_t r = sc(SYS_READ, f->fd, (int64_t)buf, len, 0);
+    if (r < 0)
+        return io->u.Status = file_status(r);
+    io->Information = (ULONG_PTR)r;
+    if (r == 0 && len)
+        return io->u.Status = STATUS_END_OF_FILE;
+    return io->u.Status = STATUS_SUCCESS;
+}
+
+static NTSTATUS file_write(HANDLE h, IO_STATUS_BLOCK *io, const void *buf, ULONG len,
+                           LARGE_INTEGER *offset)
+{
+    io->Information = 0;
+    struct nova_file *f = file_of(h);
+    if (!f)
+        return io->u.Status = STATUS_INVALID_HANDLE;
+    if (f->fd < 0)
+        return io->u.Status = STATUS_FILE_IS_A_DIRECTORY;
+    NTSTATUS st = file_seek_to(f, offset);
+    if (st)
+        return io->u.Status = st;
+    ULONG done = 0;
+    while (done < len) {
+        int64_t r = sc(SYS_WRITE, f->fd, (int64_t)((const char *)buf + done), len - done, 0);
+        if (r < 0) {
+            io->Information = done;
+            return io->u.Status = file_status(r);
+        }
+        if (r == 0)
+            break;
+        done += (ULONG)r;
+    }
+    io->Information = done;
+    return io->u.Status = done == len ? STATUS_SUCCESS : STATUS_DISK_FULL;
+}
+
+typedef struct {
+    LARGE_INTEGER CreationTime, LastAccessTime, LastWriteTime, ChangeTime;
+    ULONG FileAttributes;
+} FILE_BASIC_INFORMATION;
+
+typedef struct {
+    LARGE_INTEGER AllocationSize, EndOfFile;
+    ULONG NumberOfLinks;
+    BOOLEAN DeletePending, Directory;
+} FILE_STANDARD_INFORMATION;
+
+#define FILE_ATTRIBUTE_READONLY  0x01
+#define FILE_ATTRIBUTE_DIRECTORY 0x10
+#define FILE_ATTRIBUTE_ARCHIVE   0x20
+
+static ULONG attributes_of(const struct nova_stat_k *ks)
+{
+    return (ks->is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE) |
+           (ks->readonly ? FILE_ATTRIBUTE_READONLY : 0);
+}
+
+/* FAT32 times are not passed up by the VFS yet: every time is boot time. */
+static void fill_basic(FILE_BASIC_INFORMATION *b, const struct nova_stat_k *ks)
+{
+    LARGE_INTEGER now;
+    NtQuerySystemTime(&now);
+    b->CreationTime = b->LastAccessTime = b->LastWriteTime = b->ChangeTime = now;
+    b->FileAttributes = attributes_of(ks);
+}
+
+DLLEXPORT NTSTATUS NTAPI NtQueryAttributesFile(OBJECT_ATTRIBUTES *oa, FILE_BASIC_INFORMATION *b)
+{
+    char path[256];
+    NTSTATUS st = oa_path(oa, path);
+    if (st)
+        return st;
+    struct nova_stat_k ks;
+    int64_t r = sc(SYS_STAT, (int64_t)path, (int64_t)&ks, 0, 0);
+    if (r < 0)
+        return file_status(r);
+    fill_basic(b, &ks);
+    return STATUS_SUCCESS;
+}
+
+DLLEXPORT NTSTATUS NTAPI NtQueryInformationFile(HANDLE h, IO_STATUS_BLOCK *io, PVOID info,
+                                                ULONG len, ULONG cls)
+{
+    io->Information = 0;
+    struct nova_file *f = file_of(h);
+    if (!f)
+        return io->u.Status = STATUS_INVALID_HANDLE;
+    struct nova_stat_k ks;
+    int64_t r = sc(SYS_STAT, (int64_t)f->path, (int64_t)&ks, 0, 0);
+    if (r < 0)
+        return io->u.Status = file_status(r);
+    switch (cls) {
+    case 4: {                                        /* FileBasicInformation */
+        if (len < sizeof(FILE_BASIC_INFORMATION))
+            return io->u.Status = STATUS_INFO_LENGTH_MISMATCH;
+        fill_basic(info, &ks);
+        io->Information = sizeof(FILE_BASIC_INFORMATION);
+        break;
+    }
+    case 5: {                                        /* FileStandardInformation */
+        if (len < sizeof(FILE_STANDARD_INFORMATION))
+            return io->u.Status = STATUS_INFO_LENGTH_MISMATCH;
+        FILE_STANDARD_INFORMATION *si = info;
+        memset(si, 0, sizeof(*si));
+        si->EndOfFile.QuadPart = (int64_t)ks.size;
+        si->AllocationSize.QuadPart = (int64_t)((ks.size + 4095) & ~4095ull);
+        si->NumberOfLinks = 1;
+        si->DeletePending = f->delete_on_close;
+        si->Directory = ks.is_dir != 0;
+        io->Information = sizeof(*si);
+        break;
+    }
+    case 14: {                                       /* FilePositionInformation */
+        if (len < 8)
+            return io->u.Status = STATUS_INFO_LENGTH_MISMATCH;
+        int64_t pos = f->fd >= 0 ? sc(SYS_SEEK, f->fd, 0, 1, 0) : 0;
+        if (pos < 0)
+            return io->u.Status = file_status(pos);
+        ((LARGE_INTEGER *)info)->QuadPart = pos;
+        io->Information = 8;
+        break;
+    }
+    default:
+        return io->u.Status = STATUS_NOT_IMPLEMENTED;
+    }
+    return io->u.Status = STATUS_SUCCESS;
+}
+
+DLLEXPORT NTSTATUS NTAPI NtSetInformationFile(HANDLE h, IO_STATUS_BLOCK *io, PVOID info,
+                                              ULONG len, ULONG cls)
+{
+    io->Information = 0;
+    struct nova_file *f = file_of(h);
+    if (!f)
+        return io->u.Status = STATUS_INVALID_HANDLE;
+    switch (cls) {
+    case 13:                                         /* FileDispositionInformation */
+        if (len < 1)
+            return io->u.Status = STATUS_INFO_LENGTH_MISMATCH;
+        f->delete_on_close = *(BOOLEAN *)info != 0;
+        return io->u.Status = STATUS_SUCCESS;
+    case 14: {                                       /* FilePositionInformation */
+        if (len < 8 || f->fd < 0)
+            return io->u.Status = STATUS_INVALID_PARAMETER;
+        int64_t r = sc(SYS_SEEK, f->fd, ((LARGE_INTEGER *)info)->QuadPart, 0, 0);
+        return io->u.Status = r < 0 ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+    }
+    case 20: {                                       /* FileEndOfFileInformation */
+        /* The NovaOS VFS has no truncate yet: only "no change" works. */
+        struct nova_stat_k ks;
+        if (len < 8 || sc(SYS_STAT, (int64_t)f->path, (int64_t)&ks, 0, 0) < 0)
+            return io->u.Status = STATUS_INVALID_PARAMETER;
+        return io->u.Status = (uint64_t)((LARGE_INTEGER *)info)->QuadPart == ks.size
+                                  ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+    }
+    default:
+        return io->u.Status = STATUS_NOT_IMPLEMENTED;
+    }
+}
+
+DLLEXPORT NTSTATUS NTAPI NtDeleteFile(OBJECT_ATTRIBUTES *oa)
+{
+    char path[256];
+    NTSTATUS st = oa_path(oa, path);
+    if (st)
+        return st;
+    int64_t r = sc(SYS_UNLINK, (int64_t)path, 0, 0, 0);
+    return r < 0 ? file_status(r) : STATUS_SUCCESS;
+}
+
+/* Directory listing for kernel32's FindFirstFile (NovaOS-specific: the
+ * NT NtQueryDirectoryFile interface is not implemented). */
+DLLEXPORT NTSTATUS NTAPI NovaQueryDirectory(const char *path, ULONG index, char *name,
+                                            ULONG name_size, uint64_t *size, BOOLEAN *is_dir)
+{
+    struct nova_dirent_k d;
+    int64_t r = sc(SYS_READDIR, (int64_t)path, index, (int64_t)&d, 0);
+    if (r < 0)
+        return r == -2 ? STATUS_NO_MORE_ENTRIES : file_status(r);
+    size_t n = strlen(d.name);
+    if (n + 1 > name_size)
+        return STATUS_OBJECT_NAME_INVALID;
+    memcpy(name, d.name, n + 1);
+    *size = d.size;
+    *is_dir = d.is_dir != 0;
+    return STATUS_SUCCESS;
+}
+
+DLLEXPORT NTSTATUS NTAPI NovaQueryAttributes(const char *path, ULONG *attrs, uint64_t *size)
+{
+    struct nova_stat_k ks;
+    int64_t r = sc(SYS_STAT, (int64_t)path, (int64_t)&ks, 0, 0);
+    if (r < 0)
+        return file_status(r);
+    *attrs = attributes_of(&ks);
+    *size = ks.size;
+    return STATUS_SUCCESS;
 }
