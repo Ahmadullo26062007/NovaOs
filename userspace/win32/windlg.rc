@@ -1,0 +1,24 @@
+// Resources of windlg.exe (compiled with llvm-rc).
+#include "windlg.h"
+
+STRINGTABLE
+{
+    1,  "Hello from a string table"
+    17, "String seventeen"
+}
+
+IDR_DATA RCDATA { "raw resource bytes\0" }
+
+IDD_MAIN DIALOG 0, 0, 200, 112
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "NovaOS dialog"
+FONT 8, "MS Shell Dlg"
+{
+    LTEXT         "Name:", -1, 10, 12, 40, 10
+    EDITTEXT      IDC_NAME, 55, 10, 130, 14, ES_AUTOHSCROLL
+    LTEXT         "Age:", -1, 10, 34, 40, 10
+    EDITTEXT      IDC_AGE, 55, 32, 60, 14, ES_NUMBER
+    AUTOCHECKBOX  "Subscribe", IDC_SUBSCRIBE, 55, 54, 90, 12, WS_TABSTOP
+    DEFPUSHBUTTON "OK", IDOK, 80, 90, 50, 14
+    PUSHBUTTON    "Cancel", IDCANCEL, 140, 90, 50, 14
+}

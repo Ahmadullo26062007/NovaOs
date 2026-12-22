@@ -182,3 +182,11 @@ FindFirstFileA
 FindNextFileA
 LockFile
 UnlockFile
+FindResourceExW
+FindResourceW
+FindResourceA
+FindResourceExA
+LoadResource
+LockResource
+FreeResource
+SizeofResource

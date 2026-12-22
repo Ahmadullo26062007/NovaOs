@@ -193,12 +193,18 @@ $(WIN_DIR)/%.lib: userspace/win32/apiset/%.def
 	$(Q)$(DLLTOOL) -m i386:x86-64 -d $< -l $@
 $(BUILD_DIR)/apps/winucrt.exe: $(APISET_LIBS)
 $(BUILD_DIR)/apps/winucrt.exe: WIN_ENTRY := mainCRTStartup
+# Programs with resources: userspace/win32/<name>.rc -> .res, linked in.
+LLVM_RC ?= $(shell command -v llvm-rc 2>/dev/null || command -v llvm-rc-18 2>/dev/null)
+$(WIN_DIR)/%.res: userspace/win32/%.rc $(wildcard userspace/win32/*.h)
+	@mkdir -p $(dir $@)
+	$(Q)$(LLVM_RC) /nologo /I userspace/win32 /FO $@ $<
+$(BUILD_DIR)/apps/windlg.exe: $(WIN_DIR)/windlg.res
 $(BUILD_DIR)/apps/wincrtio.exe: WIN_ENTRY := mainCRTStartup
 
 $(BUILD_DIR)/apps/%.exe: $(WIN_DIR)/%.obj $(WIN_IMPLIBS)
 	@mkdir -p $(dir $@)
 	$(Q)$(LLD_LINK) /nologo /nodefaultlib /entry:$(or $(WIN_ENTRY),main) /subsystem:console \
-	    /dynamicbase /out:$@ $< $(filter %.lib,$^)
+	    /dynamicbase /out:$@ $< $(filter %.lib %.res,$^)
 	@echo "  EXE     $@"
 
 # The NovaOS Windows DLLs (Phase 8.5): real PE32+ DLLs, no C runtime.
@@ -224,7 +230,7 @@ $(BUILD_DIR)/apps/ntdll.dll: $(NTDLL_OBJS)
 	@echo "  DLL     $@"
 
 KERNEL32_OBJS := $(WIN_DIR)/dll/kernel32.obj $(WIN_DIR)/dll/kernel32_env.obj \
-    $(WIN_DIR)/dll/kernel32_file.obj
+    $(WIN_DIR)/dll/kernel32_file.obj $(WIN_DIR)/dll/kernel32_res.obj
 $(BUILD_DIR)/apps/kernel32.dll: $(KERNEL32_OBJS) userspace/windll/kernel32.def $(WIN_DIR)/ntdll.lib
 	@mkdir -p $(dir $@)
 	$(Q)$(LLD_LINK) /nologo /dll /nodefaultlib /entry:DllMain /dynamicbase \
@@ -260,10 +266,12 @@ $(BUILD_DIR)/apps/gdi32.dll: $(GDI32_OBJS) $(WIN_DIR)/ntdll.lib
 	    /implib:$(WIN_DIR)/gdi32.lib /out:$@ $(GDI32_OBJS) $(WIN_DIR)/ntdll.lib
 	@echo "  DLL     $@"
 
-$(BUILD_DIR)/apps/user32.dll: $(WIN_DIR)/dll/user32.obj $(WIN_DIR)/gdi32.lib $(WIN_DIR)/ntdll.lib
+$(BUILD_DIR)/apps/user32.dll: $(WIN_DIR)/dll/user32.obj $(WIN_DIR)/gdi32.lib $(WIN_DIR)/ntdll.lib \
+                              $(WIN_DIR)/kernel32.lib
 	@mkdir -p $(dir $@)
 	$(Q)$(LLD_LINK) /nologo /dll /nodefaultlib /entry:DllMain /dynamicbase \
-	    /implib:$(WIN_DIR)/user32.lib /out:$@ $< $(WIN_DIR)/gdi32.lib $(WIN_DIR)/ntdll.lib
+	    /implib:$(WIN_DIR)/user32.lib /out:$@ $< $(WIN_DIR)/gdi32.lib $(WIN_DIR)/ntdll.lib \
+	    $(WIN_DIR)/kernel32.lib
 	@echo "  DLL     $@"
 
 $(WIN_DIR)/gdi32.lib: $(BUILD_DIR)/apps/gdi32.dll ;

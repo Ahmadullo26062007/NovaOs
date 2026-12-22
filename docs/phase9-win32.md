@@ -5,7 +5,7 @@
 | 9.1 Wine'ning `ucrtbase.dll` i (UCRT) + API set nomlari | ✅ |
 | 9.2 GUI: o'z `user32.dll` / `gdi32.dll` (NovaOS oyna API'si ustida) | ✅ |
 | 9.3 Maxsus tugmalar, `EDIT` control, menyular | ✅ |
-| 9.4 Resurslar: `LoadString`, dialoglar (`DialogBox`) | rejada |
+| 9.4 Resurslar: `LoadString`, `FindResource`, dialoglar (`DialogBox`) | ✅ |
 
 ## Nega Wine'ning `user32`/`gdi32` i emas
 
@@ -88,8 +88,7 @@ o'rtasiga tushardi — bitta `write` ga o'tkazildi.
 
 Bitta GUI thread; oyna joyini kompozitor tanlaydi (`CreateWindow` ning
 x, y si e'tiborsiz, `GetWindowRect` joyni bilmaydi); `TranslateMessage`
-hech narsa qilmaydi (NovaOS belgini o'zi beradi); resurslardan dialoglar,
-scroll bar, clipboard, region/path, boshqa shriftlar va ROP'lar yo'q; sichqoncha
+hech narsa qilmaydi (NovaOS belgini o'zi beradi); scroll bar, clipboard, region/path, boshqa shriftlar va ROP'lar yo'q; sichqoncha
 yo'li testda faqat kod darajasida (QEMU'ning nisbiy sichqonchasi bilan
 aniq nuqtaga bosish ishonchsiz).
 
@@ -138,3 +137,41 @@ element rangi ~1600 piksel). Birinchi urinishda o'tdi; KVM va TCG.
 Alt bilan tezkor tugmalar (`&File` → Alt+F) va accelerator jadvallari
 yo'q (klaviatura drayveri Alt/Ctrl kombinatsiyalarini hali uzatmaydi);
 EDIT'da tanlash, clipboard, undo yo'q.
+
+## 9.4 Resurslar va dialoglar
+
+- Build: `userspace/win32/<nom>.rc` → `llvm-rc` → `.res` → lld-link exe'ga
+  qo'shadi.
+- kernel32: `FindResource(Ex)A/W` (resurs katalogi: tur → nom → birinchi
+  til; nom raqam, `"#123"` yoki katta-kichik harfga befarq satr),
+  `LoadResource`, `LockResource`, `SizeofResource`, `FreeResource`.
+- user32: `LoadStringA/W` (16 tadan satr bloklari; `buf_len == 0` da
+  ko'rsatkich qaytaradi), dialoglar `DIALOG` va `DIALOGEX` shablonlaridan:
+  `DialogBoxParamA/W`, `DialogBoxIndirectParamA`, `CreateDialogParamA/W`,
+  `CreateDialogIndirectParamA`, `EndDialog`, `IsDialogMessageA/W` (Tab —
+  keyingi `WS_TABSTOP` element, Enter — fokusdagi push button yoki default
+  button, Esc — `IDCANCEL`, `ES_WANTRETURN` hurmat qilinadi),
+  `Get/SetDlgItemText`, `Get/SetDlgItemInt`, `SendDlgItemMessage`,
+  `CheckDlgButton`, `IsDlgButtonChecked`, `MapDialogRect`,
+  `GetDialogBaseUnits`. Dialog birliklari: shrift 8x16 bo'lgani uchun
+  1 birlik = 2 piksel. Boshqaruv elementlari: BUTTON (push, default push —
+  ikki qavat ramka, `BS_(AUTO)CHECKBOX` — `BM_GET/SETCHECK`), EDIT, STATIC;
+  boshqalari (ListBox, ComboBox, ScrollBar) hozircha STATIC sifatida
+  ko'rsatiladi va log yoziladi.
+
+### Test — `windlg.exe` (`windlg.rc`)
+
+String table (1 va 17 — ikki blok), yo'q satr, `LoadStringW` ko'rsatkich
+shakli, RCDATA (`FindResource/LoadResource/SizeofResource`), yo'q resurs →
+1814; dialog: `WM_INITDIALOG` (lParam 42, `SetDlgItemText`), klaviatura
+bilan: End, `os`, Tab, `33`, Tab, bo'shliq (check box), Enter (default OK) →
+`DialogBoxParamA` 77 qaytaradi, matn `novaos`, `GetDlgItemInt` 33, check box
+belgilangan; ikkinchi dialog Esc → `IDCANCEL`. 12/12, birinchi urinishda;
+ekran rasmi ham ko'rib chiqildi. KVM va TCG.
+
+### Cheklovlar
+
+Dialog shrifti e'tiborsiz (har doim 8x16); `DWLP_MSGRESULT` yo'q; dialog
+menyulari, ikonlar/kursorlar/bitmap resurslari (`LoadIcon/LoadBitmap`
+haqiqiy rasm bilan) yo'q; ListBox/ComboBox/ScrollBar elementlari yo'q;
+Shift+Tab yo'q (klaviatura drayveri Shift+Tab ni alohida bermaydi).

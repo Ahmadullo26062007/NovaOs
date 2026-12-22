@@ -48,6 +48,10 @@ DLLIMPORT HANDLE WINAPI CreatePen(int, int, uint32_t);
 DLLIMPORT BOOL WINAPI DeleteObject(HANDLE);
 DLLIMPORT BOOL WINAPI MoveToEx(HANDLE, int, int, POINT *);
 DLLIMPORT BOOL WINAPI LineTo(HANDLE, int, int);
+/* kernel32 */
+DLLIMPORT PVOID WINAPI FindResourceW(HANDLE, const WCHAR *, const WCHAR *);
+DLLIMPORT PVOID WINAPI FindResourceA(HANDLE, const char *, const char *);
+DLLIMPORT PVOID WINAPI LoadResource(HANDLE, PVOID);
 
 #define PATCOPY 0x00F00021u
 
@@ -236,6 +240,7 @@ struct wnd {
     void *ctl;                              /* control state (EDIT) */
     RECT invalid;                           /* in client coordinates */
     bool has_invalid, erase, visible, destroyed, pressed;
+    int check;                              /* BUTTON check boxes: BST_* */
     LONG_PTR userdata;
     struct wnd *next_all;
 };
@@ -343,6 +348,7 @@ typedef struct {
 static LRESULT WINAPI button_proc(HWND, unsigned, WPARAM, LPARAM);
 static LRESULT WINAPI static_proc(HWND, unsigned, WPARAM, LPARAM);
 static LRESULT WINAPI edit_proc(HWND, unsigned, WPARAM, LPARAM);
+static LRESULT WINAPI dialog_proc(HWND, unsigned, WPARAM, LPARAM);
 DLLEXPORT LRESULT WINAPI DefWindowProcA(HWND, unsigned, WPARAM, LPARAM);
 DLLEXPORT BOOL WINAPI ShowWindow(HWND, int);
 
@@ -355,6 +361,7 @@ static void builtin_classes(void)
     register_class("BUTTON", button_proc, (HANDLE)(ULONG_PTR)(15 + 1));   /* COLOR_BTNFACE */
     register_class("STATIC", static_proc, (HANDLE)(ULONG_PTR)(15 + 1));
     register_class("EDIT", edit_proc, (HANDLE)(ULONG_PTR)(5 + 1));
+    register_class("#32770", dialog_proc, (HANDLE)(ULONG_PTR)(15 + 1));   /* dialogs */
 }
 
 DLLEXPORT HWND WINAPI CreateWindowExA(DWORD exstyle, const char *cls_name, const char *title,
@@ -1152,10 +1159,56 @@ DLLEXPORT int WINAPI DrawTextW(HANDLE hdc, const WCHAR *s, int n, RECT *r, unsig
 
 /* ------------------------------------------------------------ controls */
 
+#define BS_TYPEMASK      0x0F
+#define BS_DEFPUSHBUTTON 0x01
+#define BS_CHECKBOX      0x02
+#define BS_AUTOCHECKBOX  0x03
+#define BM_GETCHECK      0x00F0
+#define BM_SETCHECK      0x00F1
+
+static bool is_checkbox(struct wnd *b)
+{
+    unsigned t = b->style & BS_TYPEMASK;
+    return t == BS_CHECKBOX || t == BS_AUTOCHECKBOX;
+}
+
 static void notify_click(struct wnd *b)
 {
+    if ((b->style & BS_TYPEMASK) == BS_AUTOCHECKBOX) {
+        b->check = !b->check;
+        invalidate(b, NULL, true);
+    }
     if (b->parent)
         send(b->parent, WM_COMMAND, (WPARAM)((b->id & 0xFFFF) | (BN_CLICKED << 16)), (LPARAM)b);
+}
+
+static void paint_checkbox(struct wnd *b, HANDLE dc, RECT r)
+{
+    FillRect(dc, &r, (HANDLE)(ULONG_PTR)(15 + 1));
+    int top = (int)(r.bottom - 13) / 2;
+    RECT box = { 0, top, 13, top + 13 };
+    FillRect(dc, &box, (HANDLE)(ULONG_PTR)(5 + 1));
+    HANDLE frame = CreateSolidBrush(0x333333);
+    FrameRect(dc, &box, frame);
+    DeleteObject(frame);
+    if (b->check) {                         /* a check mark */
+        HANDLE pen = CreatePen(0, 2, 0x000000), old = SelectObject(dc, pen);
+        MoveToEx(dc, 3, top + 6, NULL);
+        LineTo(dc, 5, top + 9);
+        LineTo(dc, 10, top + 3);
+        SelectObject(dc, old);
+        DeleteObject(pen);
+    }
+    SetBkMode(dc, 1);
+    SetTextColor(dc, 0x000000);
+    RECT text = { 18, 0, r.right, r.bottom };
+    DrawTextA(dc, b->text, -1, &text, DT_VCENTER | DT_SINGLELINE);
+    if (focus_wnd == b) {
+        HANDLE f = CreateSolidBrush(0xD77800);
+        RECT fr = { 16, 0, r.right, r.bottom };
+        FrameRect(dc, &fr, f);
+        DeleteObject(f);
+    }
 }
 
 static LRESULT WINAPI button_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
@@ -1169,9 +1222,19 @@ static LRESULT WINAPI button_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
         HANDLE dc = BeginPaint(h, &ps);
         RECT r;
         GetClientRect(h, &r);
+        if (is_checkbox(b)) {
+            paint_checkbox(b, dc, r);
+            EndPaint(h, &ps);
+            return 0;
+        }
         FillRect(dc, &r, (HANDLE)(ULONG_PTR)(b->pressed ? 16 + 1 : 15 + 1));
-        HANDLE border = CreateSolidBrush(focus_wnd == b ? 0xD77800 : 0xADADAD);
+        bool def = (b->style & BS_TYPEMASK) == BS_DEFPUSHBUTTON;
+        HANDLE border = CreateSolidBrush(focus_wnd == b || def ? 0xD77800 : 0xADADAD);
         FrameRect(dc, &r, border);
+        if (def) {                          /* the default button: a double frame */
+            RECT in = { r.left + 1, r.top + 1, r.right - 1, r.bottom - 1 };
+            FrameRect(dc, &in, border);
+        }
         DeleteObject(border);
         SetBkMode(dc, 1);
         SetTextColor(dc, 0x000000);
@@ -1197,11 +1260,17 @@ static LRESULT WINAPI button_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_CHAR:
-        if (wp == ' ' || wp == '\r')
+        if (wp == ' ' || (wp == '\r' && !is_checkbox(b)))
             notify_click(b);                /* keyboard activation */
         return 0;
     case BM_CLICK:
         notify_click(b);
+        return 0;
+    case BM_GETCHECK:
+        return b->check;
+    case BM_SETCHECK:
+        b->check = (int)wp;
+        invalidate(b, NULL, true);
         return 0;
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
@@ -1947,6 +2016,445 @@ DLLEXPORT BOOL WINAPI DrawMenuBar(HWND h)
     present(w);
     return 1;
 }
+
+/* ------------------------------------------------------------ LoadString */
+
+#define RT_STRING 6
+#define RT_DIALOG 5
+
+/* String tables hold 16 counted UTF-16 strings per resource; resource
+ * number id / 16 + 1. buf_len == 0: *buf receives a pointer into the
+ * resource (read-only, not terminated), as on Windows. */
+DLLEXPORT int WINAPI LoadStringW(HANDLE inst, unsigned id, WCHAR *buf, int buf_len)
+{
+    PVOID r = FindResourceW(inst, (const WCHAR *)(ULONG_PTR)(id / 16 + 1),
+                            (const WCHAR *)(ULONG_PTR)RT_STRING);
+    const WORD *p = r ? LoadResource(inst, r) : NULL;
+    if (!p)
+        return 0;
+    for (unsigned i = 0; i < id % 16; i++)
+        p += 1 + p[0];
+    int len = p[0];
+    if (!buf_len) {
+        *(const WORD **)buf = p + 1;
+        return len;
+    }
+    int n = len < buf_len - 1 ? len : buf_len - 1;
+    for (int i = 0; i < n; i++)
+        buf[i] = p[1 + i];
+    buf[n] = 0;
+    return n;
+}
+
+DLLEXPORT int WINAPI LoadStringA(HANDLE inst, unsigned id, char *buf, int buf_len)
+{
+    WCHAR w[512];
+    if (buf_len <= 0)
+        return 0;
+    int n = LoadStringW(inst, id, w, buf_len < 512 ? buf_len : 512);
+    for (int i = 0; i < n; i++)
+        buf[i] = w[i] < 0x80 ? (char)w[i] : '?';
+    buf[n] = 0;
+    return n;
+}
+
+/* ------------------------------------------------------------ dialogs
+ *
+ * Templates (DIALOG and DIALOGEX) become a "#32770" window with child
+ * controls. Dialog units: the system font is 8x16, so one horizontal unit
+ * (1/4 char width) and one vertical unit (1/8 char height) are 2 pixels. */
+
+typedef intptr_t (WINAPI *DLGPROC)(HWND, unsigned, WPARAM, LPARAM);
+#define WM_INITDIALOG 0x0110
+#define WS_TABSTOP    0x00010000u
+#define ES_WANTRETURN 0x1000
+#define IDOK_     1
+#define IDCANCEL_ 2
+
+struct dialog {
+    DLGPROC proc;
+    bool ended;
+    intptr_t result;
+    int def_id;
+};
+
+static struct dialog *dialog_of(struct wnd *w)
+{
+    return w && w->cls && name_eq(w->cls->name, "#32770") ? (struct dialog *)w->ctl : NULL;
+}
+
+static LRESULT WINAPI dialog_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    struct wnd *w = wnd_of(h);
+    struct dialog *d = dialog_of(w);
+    if (d && d->proc) {
+        intptr_t r = d->proc(h, msg, wp, lp);
+        if (r)
+            return msg == WM_INITDIALOG ? r : (msg == WM_ERASEBKGND ? r : 0);
+    }
+    switch (msg) {
+    case WM_CLOSE:                          /* the close box means Cancel */
+        send(w, WM_COMMAND, IDCANCEL_, 0);
+        return 0;
+    case WM_DESTROY:
+        return 0;
+    default:
+        return DefWindowProcA(h, msg, wp, lp);
+    }
+}
+
+DLLEXPORT BOOL WINAPI EndDialog(HWND h, intptr_t result)
+{
+    struct dialog *d = dialog_of(wnd_of(h));
+    if (!d)
+        return 0;
+    d->ended = true;
+    d->result = result;
+    return 1;
+}
+
+/* sz_Or_Ord: 0 = none, 0xFFFF + ordinal, or a UTF-16 string. */
+static const WORD *sz_or_ord(const WORD *p, char *text, size_t size, WORD *ord)
+{
+    if (ord)
+        *ord = 0;
+    if (text)
+        text[0] = 0;
+    if (p[0] == 0xFFFF) {
+        if (ord)
+            *ord = p[1];
+        return p + 2;
+    }
+    size_t n = 0;
+    for (; *p; p++)
+        if (text && n + 1 < size)
+            text[n++] = *p < 0x80 ? (char)*p : '?';
+    if (text)
+        text[n] = 0;
+    return p + 1;
+}
+
+/* Children in creation order (the list is newest first). */
+static int children_of(struct wnd *w, struct wnd **out, int max)
+{
+    int n = 0;
+    for (struct wnd *c = w->children; c && n < max; c = c->sibling)
+        if (!c->destroyed)
+            out[n++] = c;
+    for (int i = 0; i < n / 2; i++) {
+        struct wnd *t = out[i];
+        out[i] = out[n - 1 - i];
+        out[n - 1 - i] = t;
+    }
+    return n;
+}
+
+static struct wnd *next_tabstop(struct wnd *dlg, struct wnd *from)
+{
+    struct wnd *list[64];
+    int n = children_of(dlg, list, 64), at = -1;
+    for (int i = 0; i < n; i++)
+        if (list[i] == from)
+            at = i;
+    for (int k = 1; k <= n; k++) {
+        struct wnd *c = list[(at + k + n) % n];
+        if ((c->style & WS_TABSTOP) && c->visible && !(c->style & WS_DISABLED))
+            return c;
+    }
+    return NULL;
+}
+
+static HWND create_dialog(const BYTE *t, HWND parent, DLGPROC proc, LPARAM param)
+{
+    const WORD *p = (const WORD *)t;
+    bool ex = p[0] == 1 && p[1] == 0xFFFF;
+    DWORD style, exstyle;
+    int count, x, y, cx, cy;
+    if (ex) {
+        exstyle = *(const DWORD *)(p + 4);
+        style = *(const DWORD *)(p + 6);
+        count = p[8];
+        x = (int16_t)p[9]; y = (int16_t)p[10]; cx = (int16_t)p[11]; cy = (int16_t)p[12];
+        p += 13;
+    } else {
+        style = *(const DWORD *)p;
+        exstyle = *(const DWORD *)(p + 2);
+        count = p[4];
+        x = (int16_t)p[5]; y = (int16_t)p[6]; cx = (int16_t)p[7]; cy = (int16_t)p[8];
+        p += 9;
+    }
+    (void)x; (void)y;
+    char title[128];
+    p = sz_or_ord(p, NULL, 0, NULL);                 /* menu (not supported in dialogs) */
+    p = sz_or_ord(p, NULL, 0, NULL);                 /* class */
+    p = sz_or_ord(p, title, sizeof(title), NULL);
+    if (style & 0x40) {                              /* DS_SETFONT: the font is ignored */
+        p += ex ? 3 : 1;                             /* point size (+ weight, italic/charset) */
+        p = sz_or_ord(p, NULL, 0, NULL);
+    }
+    builtin_classes();
+    HWND dlg = CreateWindowExA(exstyle, "#32770", title, style & ~(WS_VISIBLE | WS_CHILD), 0, 0,
+                               cx * 2 + 2 * FRAME_X, cy * 2 + FRAME_TOP + FRAME_BOTTOM, parent,
+                               NULL, NULL, NULL);
+    if (!dlg)
+        return NULL;
+    struct dialog *d = RtlAllocateHeap(heap(), HEAP_ZERO_MEMORY, sizeof(*d));
+    if (!d) {
+        DestroyWindow(dlg);
+        return NULL;
+    }
+    d->proc = proc;
+    d->def_id = IDOK_;
+    dlg->ctl = d;
+
+    for (int i = 0; i < count; i++) {
+        p = (const WORD *)(((ULONG_PTR)p + 3) & ~(ULONG_PTR)3);   /* DWORD aligned */
+        DWORD is, iex;
+        int ix, iy, icx, icy;
+        unsigned id;
+        if (ex) {
+            iex = *(const DWORD *)(p + 2);
+            is = *(const DWORD *)(p + 4);
+            ix = (int16_t)p[6]; iy = (int16_t)p[7]; icx = (int16_t)p[8]; icy = (int16_t)p[9];
+            id = *(const DWORD *)(p + 10);
+            p += 12;
+        } else {
+            is = *(const DWORD *)p;
+            iex = *(const DWORD *)(p + 2);
+            ix = (int16_t)p[4]; iy = (int16_t)p[5]; icx = (int16_t)p[6]; icy = (int16_t)p[7];
+            id = p[8];
+            p += 9;
+        }
+        char cls[64], text[256];
+        WORD atom, ord;
+        p = sz_or_ord(p, cls, sizeof(cls), &atom);
+        p = sz_or_ord(p, text, sizeof(text), &ord);
+        WORD extra = *p++;
+        p = (const WORD *)((const BYTE *)p + extra);
+        const char *cname = cls;
+        if (atom == 0x80)
+            cname = "BUTTON";
+        else if (atom == 0x81)
+            cname = "EDIT";
+        else if (atom == 0x82)
+            cname = "STATIC";
+        else if (atom) {
+            log_line("user32: dialog control class not supported, shown as STATIC\n", NULL, NULL);
+            cname = "STATIC";
+        }
+        if (name_eq(cname, "BUTTON") && (is & BS_TYPEMASK) == BS_DEFPUSHBUTTON)
+            d->def_id = (int)id;
+        CreateWindowExA(iex, cname, text, is | WS_CHILD, ix * 2, iy * 2, icx * 2, icy * 2, dlg,
+                        (HANDLE)(ULONG_PTR)id, NULL, NULL);
+    }
+    struct wnd *first = next_tabstop(dlg, NULL);
+    if (send(dlg, WM_INITDIALOG, (WPARAM)first, param) && first)
+        SetFocus(first);
+    else if (!focus_wnd || top_of(focus_wnd) != dlg)
+        SetFocus(dlg);
+    ShowWindow(dlg, 1);
+    return dlg;
+}
+
+DLLEXPORT HWND WINAPI CreateDialogIndirectParamA(HANDLE inst, const void *tmpl, HWND parent,
+                                                 DLGPROC proc, LPARAM param)
+{
+    (void)inst;
+    return tmpl ? create_dialog(tmpl, parent, proc, param) : NULL;
+}
+
+DLLEXPORT HWND WINAPI CreateDialogParamA(HANDLE inst, const char *name, HWND parent, DLGPROC proc,
+                                         LPARAM param)
+{
+    PVOID r = FindResourceA(inst, name, (const char *)(ULONG_PTR)RT_DIALOG);
+    const void *t = r ? LoadResource(inst, r) : NULL;
+    return t ? create_dialog(t, parent, proc, param) : NULL;
+}
+
+DLLEXPORT HWND WINAPI CreateDialogParamW(HANDLE inst, const WCHAR *name, HWND parent, DLGPROC proc,
+                                         LPARAM param)
+{
+    PVOID r = FindResourceW(inst, name, (const WCHAR *)(ULONG_PTR)RT_DIALOG);
+    const void *t = r ? LoadResource(inst, r) : NULL;
+    return t ? create_dialog(t, parent, proc, param) : NULL;
+}
+
+#define VK_TAB_ 0x09
+#define VK_RETURN_ 0x0D
+#define VK_ESCAPE_ 0x1B
+
+/* Dialog keyboard: Tab = next control, Enter = the focused push button or
+ * the default button, Esc = IDCANCEL. Dispatches everything else. */
+DLLEXPORT BOOL WINAPI IsDialogMessageA(HWND h, MSG *m)
+{
+    struct wnd *dlg = wnd_of(h), *target = wnd_of(m->hwnd);
+    if (!dlg || !target || top_of(target) != dlg)
+        return 0;
+    struct dialog *d = dialog_of(dlg);
+    struct wnd *f = focus_wnd && wnd_of(focus_wnd) && top_of(focus_wnd) == dlg ? focus_wnd : NULL;
+    bool want_return = f && f->cls && name_eq(f->cls->name, "EDIT") && (f->style & ES_WANTRETURN);
+    if ((m->message == WM_KEYDOWN || m->message == WM_KEYUP) &&
+        (m->wParam == VK_TAB_ || m->wParam == VK_ESCAPE_ || (m->wParam == VK_RETURN_ && !want_return)))
+        return 1;                           /* the WM_CHAR does the work */
+    if (m->message == WM_CHAR) {
+        if (m->wParam == '\t') {
+            struct wnd *n = next_tabstop(dlg, f);
+            if (n)
+                SetFocus(n);
+            return 1;
+        }
+        if (m->wParam == 27) {
+            send(dlg, WM_COMMAND, IDCANCEL_, (LPARAM)GetDlgItem(dlg, IDCANCEL_));
+            return 1;
+        }
+        if (m->wParam == '\r' && !want_return) {
+            if (f && f->cls && name_eq(f->cls->name, "BUTTON") && !is_checkbox(f)) {
+                send(f, BM_CLICK, 0, 0);
+            } else {
+                int id = d ? d->def_id : IDOK_;
+                send(dlg, WM_COMMAND, (WPARAM)id, (LPARAM)GetDlgItem(dlg, id));
+            }
+            return 1;
+        }
+    }
+    DispatchMessageA(m);
+    return 1;
+}
+
+DLLEXPORT BOOL WINAPI IsDialogMessageW(HWND h, MSG *m) { return IsDialogMessageA(h, m); }
+
+static intptr_t run_modal(HWND dlg)
+{
+    struct dialog *d = dialog_of(dlg);
+    if (!d)
+        return -1;
+    MSG m;
+    while (!d->ended) {
+        if (!GetMessageA(&m, NULL, 0, 0)) {
+            PostQuitMessage((int)m.wParam); /* keep WM_QUIT for the caller */
+            break;
+        }
+        struct wnd *t = wnd_of(m.hwnd);
+        if (IsDialogMessageA(dlg, &m))
+            continue;
+        if (t && m.message != WM_PAINT && m.message != WM_TIMER)
+            continue;                       /* modal: input to other windows is dropped */
+        DispatchMessageA(&m);
+    }
+    intptr_t r = d->result;
+    DestroyWindow(dlg);
+    RtlFreeHeap(heap(), 0, d);
+    return r;
+}
+
+DLLEXPORT intptr_t WINAPI DialogBoxIndirectParamA(HANDLE inst, const void *tmpl, HWND parent,
+                                                  DLGPROC proc, LPARAM param)
+{
+    HWND dlg = CreateDialogIndirectParamA(inst, tmpl, parent, proc, param);
+    return dlg ? run_modal(dlg) : -1;
+}
+
+DLLEXPORT intptr_t WINAPI DialogBoxParamA(HANDLE inst, const char *name, HWND parent, DLGPROC proc,
+                                          LPARAM param)
+{
+    HWND dlg = CreateDialogParamA(inst, name, parent, proc, param);
+    return dlg ? run_modal(dlg) : -1;
+}
+
+DLLEXPORT intptr_t WINAPI DialogBoxParamW(HANDLE inst, const WCHAR *name, HWND parent, DLGPROC proc,
+                                          LPARAM param)
+{
+    HWND dlg = CreateDialogParamW(inst, name, parent, proc, param);
+    return dlg ? run_modal(dlg) : -1;
+}
+
+DLLEXPORT unsigned WINAPI GetDlgItemTextA(HWND h, int id, char *buf, int max)
+{
+    HWND c = GetDlgItem(h, id);
+    if (!c) {
+        if (max > 0)
+            buf[0] = 0;
+        return 0;
+    }
+    return (unsigned)GetWindowTextA(c, buf, max);
+}
+
+DLLEXPORT BOOL WINAPI SetDlgItemTextA(HWND h, int id, const char *t)
+{
+    HWND c = GetDlgItem(h, id);
+    return c ? SetWindowTextA(c, t) : 0;
+}
+
+DLLEXPORT unsigned WINAPI GetDlgItemInt(HWND h, int id, BOOL *ok, BOOL is_signed)
+{
+    char buf[32];
+    if (ok)
+        *ok = 0;
+    if (!GetDlgItemTextA(h, id, buf, sizeof(buf)))
+        return 0;
+    const char *p = buf;
+    while (*p == ' ')
+        p++;
+    bool neg = is_signed && *p == '-';
+    if (neg)
+        p++;
+    if (*p < '0' || *p > '9')
+        return 0;
+    long long v = 0;
+    for (; *p >= '0' && *p <= '9'; p++)
+        v = v * 10 + (*p - '0');
+    while (*p == ' ')
+        p++;
+    if (*p || v > 0xFFFFFFFFll)
+        return 0;
+    if (ok)
+        *ok = 1;
+    return (unsigned)(neg ? -v : v);
+}
+
+DLLEXPORT BOOL WINAPI SetDlgItemInt(HWND h, int id, unsigned v, BOOL is_signed)
+{
+    char buf[16];
+    int n = 15;
+    buf[15] = 0;
+    bool neg = is_signed && (int)v < 0;
+    unsigned u = neg ? (unsigned)-(int)v : v;
+    do {
+        buf[--n] = (char)('0' + u % 10);
+        u /= 10;
+    } while (u);
+    if (neg)
+        buf[--n] = '-';
+    return SetDlgItemTextA(h, id, buf + n);
+}
+
+DLLEXPORT LRESULT WINAPI SendDlgItemMessageA(HWND h, int id, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    HWND c = GetDlgItem(h, id);
+    return c ? send(c, msg, wp, lp) : 0;
+}
+
+DLLEXPORT BOOL WINAPI CheckDlgButton(HWND h, int id, unsigned state)
+{
+    return SendDlgItemMessageA(h, id, BM_SETCHECK, state, 0) == 0 && GetDlgItem(h, id);
+}
+
+DLLEXPORT unsigned WINAPI IsDlgButtonChecked(HWND h, int id)
+{
+    return (unsigned)SendDlgItemMessageA(h, id, BM_GETCHECK, 0, 0);
+}
+
+DLLEXPORT BOOL WINAPI MapDialogRect(HWND h, RECT *r)
+{
+    (void)h;
+    r->left *= 2;
+    r->right *= 2;
+    r->top *= 2;
+    r->bottom *= 2;
+    return 1;
+}
+
+DLLEXPORT LONG WINAPI GetDialogBaseUnits(void) { return (16 << 16) | 8; }
 
 /* ------------------------------------------------------------ MessageBox */
 

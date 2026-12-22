@@ -34,6 +34,11 @@ M+=";sendkey f10;wait winedit: popup 0;sleep 0.3;screendump $OUT/winedit.ppm;sen
 M+=";sendkey f10;sendkey right;sendkey down;sendkey ret;wait menu: Check"
 M+=";sendkey f10;sendkey left;sendkey ret;wait menu: About"
 M+=";sendkey f10;sendkey esc;sleep 0.3;sendkey f10;sendkey down;sendkey ret;wait winedit: done"
+# 9.4: string table, RCDATA and a modal dialog from a template, by keyboard.
+M+=";$(type_cmd 'run windlg.exe');wait windlg: dialog init;sleep 0.3"
+M+=";sendkey end;sendkey o;sendkey s;sendkey tab;sendkey 3;sendkey 3;sendkey tab;sendkey spc"
+M+=";sleep 0.4;screendump $OUT/windlg.ppm;sendkey ret;wait opening dialog 2;wait windlg: dialog init"
+M+=";sleep 0.3;sendkey esc;wait windlg: done"
 [ -f build/apps/msvcrt.dll ] && M+=";$(type_cmd 'run wincrt.exe');wait wincrt: done"
 [ -f build/apps/ucrtbase.dll ] && M+=";$(type_cmd 'run winucrt.exe');wait winucrt: atexit"
 
@@ -140,6 +145,15 @@ print(f"  screenshot: {hl} pixels of the highlighted menu item")
 sys.exit(0 if hl > 1000 else 1)
 PY
 then echo "  ok: the open menu is on the screen"; else echo "  MISSING: open menu on screen"; fail=1; fi
+for want in "LoadStringA(1)" "LoadStringA(17), second block" "missing string -> 0" \
+            "LoadStringW pointer form" "FindResource/LoadResource/SizeofResource (RCDATA)" \
+            "missing resource -> ERROR_RESOURCE_NAME_NOT_FOUND" "DialogBoxParamA returned EndDialog's value" \
+            "WM_INITDIALOG lParam" "name field (typed after SetDlgItemText)" "GetDlgItemInt = 33" \
+            "check box toggled with space" "Esc -> IDCANCEL"; do
+    check "windlg: ok: $want"
+done
+grep -q "windlg: FAILED" "$LOG" && { grep "windlg: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
+check "[wm    ] created 'NovaOS dialog' at"
 grep -q "winseh: FAILED" "$LOG" && { grep "winseh: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -q "winthread: FAILED" "$LOG" && { grep "winthread: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -q "windll: FAILED" "$LOG" && { grep "windll: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
