@@ -1,0 +1,26 @@
+LIBRARY kernel32.dll
+EXPORTS
+GetStdHandle
+WriteFile
+WriteConsoleA
+ExitProcess
+GetCurrentProcessId
+GetTickCount
+GetTickCount64
+Sleep
+QueryPerformanceCounter
+QueryPerformanceFrequency
+GetLastError=NTDLL.RtlGetLastWin32Error
+SetLastError=NTDLL.RtlSetLastWin32Error
+GetProcessHeap
+HeapAlloc=NTDLL.RtlAllocateHeap
+HeapReAlloc=NTDLL.RtlReAllocateHeap
+HeapSize=NTDLL.RtlSizeHeap
+HeapFree
+VirtualAlloc
+VirtualFree
+lstrlenA
+LoadLibraryA
+GetModuleHandleA
+GetProcAddress
+FreeLibrary

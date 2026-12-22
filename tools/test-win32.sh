@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# NovaOS — Windows PE test (Phase 7.1): runs real PE32+ executables built
-# with clang (MSVC target) + lld-link through the winrun loader.
+# NovaOS — Windows PE test (Phase 7.1, 8.5a): runs real PE32+ executables
+# built with clang (MSVC target) + lld-link through the winrun loader, with
+# the NovaOS ntdll.dll / kernel32.dll and a test DLL loaded as PE DLLs.
 set -euo pipefail
 ISO=${1:?iso}
 OUT=${2:-build/test-win32}
@@ -12,6 +13,7 @@ M="$(type_cmd 'run winhello.exe');wait 'winrun' exited with code"
 M+=";$(type_cmd 'run winbad.exe');wait unsupported import"
 M+=";$(type_cmd 'run winwx.exe');wait killed:"
 M+=";$(type_cmd 'run winmsg.exe');wait MessageBoxA(;sleep 0.5;sendkey ret;wait MessageBoxA returned"
+M+=";$(type_cmd 'run windll.exe');wait checks passed,"
 
 MON_CMDS="$M" SETTLE=0.5 tools/qemu-test.sh uefi "$ISO" "$OUT" "desktop started"
 
@@ -19,12 +21,16 @@ LOG="$OUT/serial-uefi.log"
 fail=0
 check() { if grep -qF -- "$1" "$LOG"; then echo "  ok: $1"; else echo "  MISSING: $1"; fail=1; fi; }
 check "winrun: winhello.exe: 4 sections"
-check "winrun: 1 relocations, 10 imports bound"
+check "winrun: ntdll.dll: "
+check "winrun: loaded ntdll.dll, 0 imports bound"
+check "winrun: loaded kernel32.dll, "
+check "winrun: DllMain(kernel32.dll, PROCESS_ATTACH) -> 1"
+check "winrun: 10 imports bound; starting at RVA"
 check "Hello from a Windows PE executable!"
 check "Sleep(100) took 10"
 check "HeapAlloc zeroed: yes"
 check "counter = 42"
-check "winrun: ExitProcess(7)"
+check "'winrun' exited with code 7"
 check "unsupported import kernel32.dll!CreateFileA"
 check "winwx: writing into my own .text section"
 check "killed: Page Fault (#PF)"
@@ -32,5 +38,13 @@ check "winrun: MessageBoxA(\"NovaOS Win32\")"
 check "winrun: MessageBoxA -> IDOK"
 check "MessageBoxA returned 1"
 check "closed 'NovaOS Win32'"
+check "winrun: user32.dll: built in"
+check "winrun: wintest.dll: 4 sections"
+check "(preferred 0x180000000), 1 relocations"
+check "winrun: loaded wintest.dll"
+check "winrun: DllMain(wintest.dll, PROCESS_ATTACH) -> 1"
+check "winrun: cannot find missing.dll"
+check "windll: all checks passed"
+grep -q "windll: FAILED" "$LOG" && { grep "windll: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -qF "W^X is BROKEN" "$LOG" && { echo "  FAIL: PE code was writable"; fail=1; }
 [ $fail = 0 ] && echo "PASS: Win32 PE loader" || { echo "FAIL: Win32 PE loader"; exit 1; }

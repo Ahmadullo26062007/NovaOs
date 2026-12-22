@@ -1,15 +1,20 @@
-/* winrun — runs Windows x64 PE executables on NovaOS (Phase 7.1).
+/* winrun — runs Windows x64 PE executables on NovaOS (Phase 7.1, 8.5a).
  *
  *   run winrun <file.exe>      (the shell does this for "run <file.exe>")
  *
- * Loader: PE32+ only; sections are copied into memory from SYS_MAP,
- * base relocations (DIR64) applied, imports bound by name to the Win32 shim
- * functions below, section permissions set (W^X), then the entry point is
- * called with the Microsoft x64 calling convention.
+ * PE loader: maps the executable and, recursively, the DLLs it imports
+ * (ntdll.dll, kernel32.dll, ... are real PE DLLs in /apps), applies base
+ * relocations, resolves imports by name and by ordinal through each DLL's
+ * export table (forwarders like kernel32!HeapAlloc -> NTDLL.RtlAllocateHeap
+ * included), sets section permissions (W^X), calls DllMain of every DLL in
+ * dependency order and finally the entry point (Microsoft x64 ABI).
  *
- * Not supported (yet): DLL loading, TLS callbacks, SEH/unwinding, the TEB
- * (gs:), Unicode (W) APIs, threads, files, the registry... An import that
- * is not implemented stops the program with a clear message.
+ * LoadLibraryA / GetModuleHandleA / GetProcAddress reach this loader
+ * through ntdll (NovaLdrSetOps). user32.dll is still built in here: it needs
+ * the NovaOS window API, which is ELF-side.
+ *
+ * Not supported (yet): the TEB/PEB (gs:), TLS, SEH/unwinding, unloading
+ * DLLs, Unicode (W) APIs, threads, files, the registry.
  */
 #include <nova.h>
 
@@ -17,92 +22,15 @@
 typedef uint32_t DWORD;
 typedef int32_t  BOOL;
 typedef void    *HANDLE;
+typedef int32_t  NTSTATUS;
 
-/* ------------------------------------------------------------ shim: kernel32 */
-
-#define STD_INPUT_HANDLE  ((DWORD)-10)
-#define STD_OUTPUT_HANDLE ((DWORD)-11)
-#define STD_ERROR_HANDLE  ((DWORD)-12)
-#define HANDLE_STDOUT ((HANDLE)(uintptr_t)0x1001)
-#define HANDLE_STDERR ((HANDLE)(uintptr_t)0x1002)
-#define HANDLE_HEAP   ((HANDLE)(uintptr_t)0x2001)
-
-static DWORD last_error;
-
-static WINAPI HANDLE w_GetStdHandle(DWORD which)
-{
-    if (which == STD_OUTPUT_HANDLE)
-        return HANDLE_STDOUT;
-    if (which == STD_ERROR_HANDLE)
-        return HANDLE_STDERR;
-    return (HANDLE)(uintptr_t)-1;      /* INVALID_HANDLE_VALUE: no stdin yet */
-}
-
-static WINAPI BOOL w_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written,
-                               void *overlapped)
-{
-    (void)overlapped;
-    if (h != HANDLE_STDOUT && h != HANDLE_STDERR) {
-        last_error = 6;                /* ERROR_INVALID_HANDLE */
-        return 0;
-    }
-    long r = write(1, buf, n);
-    if (written)
-        *written = r > 0 ? (DWORD)r : 0;
-    return r >= 0;
-}
-
-static WINAPI BOOL w_WriteConsoleA(HANDLE h, const void *buf, DWORD n, DWORD *written,
-                                   void *reserved)
-{
-    return w_WriteFile(h, buf, n, written, reserved);
-}
-
-static WINAPI void w_ExitProcess(unsigned code)
-{
-    printf("winrun: ExitProcess(%u)\n", code);
-    exit((int)code);
-}
-
-static WINAPI DWORD w_GetTickCount(void) { return (DWORD)uptime_ms(); }
-static WINAPI uint64_t w_GetTickCount64(void) { return uptime_ms(); }
-static WINAPI void w_Sleep(DWORD ms) { sleep_ms(ms); }
-static WINAPI DWORD w_GetCurrentProcessId(void) { return (DWORD)getpid(); }
-static WINAPI DWORD w_GetLastError(void) { return last_error; }
-static WINAPI void w_SetLastError(DWORD e) { last_error = e; }
-static WINAPI HANDLE w_GetProcessHeap(void) { return HANDLE_HEAP; }
-
-static WINAPI void *w_HeapAlloc(HANDLE heap, DWORD flags, size_t bytes)
-{
-    (void)heap;
-    void *p = malloc(bytes ? bytes : 1);
-    if (p && (flags & 0x8))            /* HEAP_ZERO_MEMORY */
-        memset(p, 0, bytes);
-    return p;
-}
-
-static WINAPI BOOL w_HeapFree(HANDLE heap, DWORD flags, void *p)
-{
-    (void)heap; (void)flags;
-    free(p);
-    return 1;
-}
-
-static WINAPI void *w_VirtualAlloc(void *addr, size_t size, DWORD type, DWORD protect)
-{
-    (void)type; (void)protect;
-    if (addr)
-        return NULL;                   /* fixed addresses not supported */
-    return nova_map(size);             /* zeroed, read/write */
-}
-
-static WINAPI BOOL w_VirtualFree(void *addr, size_t size, DWORD type)
-{
-    (void)addr; (void)size; (void)type;
-    return 1;                          /* memory is returned at exit */
-}
-
-static WINAPI int w_lstrlenA(const char *s) { return s ? (int)strlen(s) : 0; }
+#define STATUS_SUCCESS              0
+#define STATUS_INVALID_HANDLE       ((NTSTATUS)0xC0000008)
+#define STATUS_NO_MEMORY            ((NTSTATUS)0xC0000017)
+#define STATUS_PROCEDURE_NOT_FOUND  ((NTSTATUS)0xC000007A)
+#define STATUS_INVALID_IMAGE_FORMAT ((NTSTATUS)0xC000007B)
+#define STATUS_DLL_NOT_FOUND        ((NTSTATUS)0xC0000135)
+#define STATUS_DLL_INIT_FAILED      ((NTSTATUS)0xC0000142)
 
 /* ------------------------------------------------------------ shim: user32 */
 
@@ -167,64 +95,22 @@ static WINAPI int w_MessageBoxA(HANDLE owner, const char *text, const char *capt
     }
 }
 
-/* ------------------------------------------------------------ export table */
-
-struct export {
-    const char *dll, *name;
-    void *fn;
-};
-
-static const struct export exports[] = {
-    { "kernel32.dll", "GetStdHandle", (void *)w_GetStdHandle },
-    { "kernel32.dll", "WriteFile", (void *)w_WriteFile },
-    { "kernel32.dll", "WriteConsoleA", (void *)w_WriteConsoleA },
-    { "kernel32.dll", "ExitProcess", (void *)w_ExitProcess },
-    { "kernel32.dll", "GetTickCount", (void *)w_GetTickCount },
-    { "kernel32.dll", "GetTickCount64", (void *)w_GetTickCount64 },
-    { "kernel32.dll", "Sleep", (void *)w_Sleep },
-    { "kernel32.dll", "GetCurrentProcessId", (void *)w_GetCurrentProcessId },
-    { "kernel32.dll", "GetLastError", (void *)w_GetLastError },
-    { "kernel32.dll", "SetLastError", (void *)w_SetLastError },
-    { "kernel32.dll", "GetProcessHeap", (void *)w_GetProcessHeap },
-    { "kernel32.dll", "HeapAlloc", (void *)w_HeapAlloc },
-    { "kernel32.dll", "HeapFree", (void *)w_HeapFree },
-    { "kernel32.dll", "VirtualAlloc", (void *)w_VirtualAlloc },
-    { "kernel32.dll", "VirtualFree", (void *)w_VirtualFree },
-    { "kernel32.dll", "lstrlenA", (void *)w_lstrlenA },
-    { "user32.dll", "MessageBoxA", (void *)w_MessageBoxA },
-};
-
-int strcmp_s(const char *a, const char *b);
-
-static int lower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
-
-static bool name_eq_nocase(const char *a, const char *b)
-{
-    while (*a && lower(*a) == lower(*b)) {
-        a++;
-        b++;
-    }
-    return *a == *b;
-}
-
-static void *find_export(const char *dll, const char *name)
-{
-    for (size_t i = 0; i < sizeof(exports) / sizeof(exports[0]); i++)
-        if (name_eq_nocase(exports[i].dll, dll) && !strcmp_s(exports[i].name, name))
-            return exports[i].fn;
-    return NULL;
-}
-
-/* ------------------------------------------------------------ PE loader */
+/* ------------------------------------------------------------ PE structures */
 
 #define IMAGE_DOS_SIGNATURE 0x5A4D
 #define IMAGE_NT_SIGNATURE  0x00004550
 #define IMAGE_FILE_MACHINE_AMD64 0x8664
 #define IMAGE_NT_OPTIONAL_HDR64_MAGIC 0x20B
+#define IMAGE_FILE_RELOCS_STRIPPED 0x0001
+#define IMAGE_FILE_DLL      0x2000
 #define SCN_MEM_EXECUTE 0x20000000u
 #define SCN_MEM_WRITE   0x80000000u
 #define REL_BASED_ABSOLUTE 0
 #define REL_BASED_DIR64    10
+#define DIR_EXPORT 0
+#define DIR_IMPORT 1
+#define DIR_RELOC  5
+#define DIR_TLS    9
 
 struct coff_header {
     uint16_t machine, sections;
@@ -259,11 +145,42 @@ struct import_desc {
     uint32_t lookup_rva, timestamp, forwarder, name_rva, iat_rva;
 } __attribute__((packed));
 
-static int fail(const char *what)
-{
-    printf("winrun: %s\n", what);
-    return 2;
-}
+struct export_dir {
+    uint32_t characteristics, timestamp;
+    uint16_t major, minor;
+    uint32_t name_rva, ordinal_base, nfuncs, nnames, funcs_rva, names_rva, ords_rva;
+} __attribute__((packed));
+
+/* ------------------------------------------------------------ modules */
+
+struct builtin_export {
+    const char *name;
+    void *fn;
+};
+
+struct module {
+    char name[64];                      /* lower case, e.g. "kernel32.dll" */
+    uint8_t *base;                      /* NULL for a built-in module */
+    uint32_t size;
+    struct coff_header *coff;
+    struct opt_header64 *opt;
+    const struct builtin_export *builtin;
+    size_t nbuiltin;
+    bool is_dll, attached;
+    int refs;
+    struct module *next;
+};
+
+static const struct builtin_export user32_exports[] = {
+    { "MessageBoxA", (void *)w_MessageBoxA },
+};
+
+static struct module *modules, *exe;
+static struct module *init_queue[64];   /* DLLs waiting for DllMain, deps first */
+static int ninit;
+static int load_depth;
+
+static int lower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
 
 int strcmp_s(const char *a, const char *b)
 {
@@ -274,118 +191,529 @@ int strcmp_s(const char *a, const char *b)
     return (unsigned char)*a - (unsigned char)*b;
 }
 
-int main(void)
+/* "C:\x\KERNEL32" -> "kernel32.dll" (lower case, no path, default .dll). */
+static bool normalize(const char *in, char *out, size_t size)
 {
-    char file[256];
-    if (nova_getarg(file, sizeof(file)) <= 0)
-        return fail("usage: run winrun <program.exe>");
-
-    long size = nova_file_read(file, NULL, 0);
-    if (size < 0) {
-        printf("winrun: cannot open '%s' (%ld)\n", file, size);
-        return 2;
+    const char *s = in;
+    for (const char *p = in; *p; p++)
+        if (*p == '\\' || *p == '/')
+            s = p + 1;
+    size_t n = 0;
+    bool dot = false;
+    for (; *s; s++) {
+        if (n + 1 >= size)
+            return false;
+        dot |= *s == '.';
+        out[n++] = (char)lower(*s);
     }
-    uint8_t *raw = malloc((size_t)size);
-    if (!raw || nova_file_read(file, raw, (size_t)size) != size)
-        return fail("cannot read the file");
+    if (!dot) {
+        if (n + 5 > size)
+            return false;
+        memcpy(out + n, ".dll", 4);
+        n += 4;
+    }
+    out[n] = '\0';
+    return n > 0;
+}
 
-    /* ---- headers ---- */
-    if (size < 0x40 || *(uint16_t *)raw != IMAGE_DOS_SIGNATURE)
-        return fail("not an MZ executable");
-    uint32_t pe_off = *(uint32_t *)(raw + 0x3C);
+static struct module *find_module(const char *name)
+{
+    char norm[64];
+    if (!normalize(name, norm, sizeof(norm)))
+        return NULL;
+    for (struct module *m = modules; m; m = m->next)
+        if (!strcmp_s(m->name, norm))
+            return m;
+    return NULL;
+}
+
+/* The HMODULE of a module: its base, or for a built-in one the descriptor. */
+static void *module_handle(struct module *m) { return m->base ? (void *)m->base : (void *)m; }
+
+static struct module *module_by_handle(void *h)
+{
+    for (struct module *m = modules; m; m = m->next)
+        if (h && module_handle(m) == h)
+            return m;
+    return NULL;
+}
+
+static bool rva_ok(struct module *m, uint32_t rva, uint32_t len)
+{
+    return (uint64_t)rva + len <= m->size;
+}
+
+static struct section_header *sections_of(struct module *m)
+{
+    return (struct section_header *)((uint8_t *)m->opt + m->coff->opt_size);
+}
+
+/* Reads, validates and maps a PE32+ file, then applies base relocations. */
+static NTSTATUS map_image(struct module *m, const char *file)
+{
+    long size = nova_file_read(file, NULL, 0);
+    if (size < 0)
+        return STATUS_DLL_NOT_FOUND;
+    uint8_t *raw = malloc((size_t)size);
+    if (!raw)
+        return STATUS_NO_MEMORY;
+    if (nova_file_read(file, raw, (size_t)size) != size) {
+        free(raw);
+        return STATUS_DLL_NOT_FOUND;
+    }
+
+    NTSTATUS st = STATUS_INVALID_IMAGE_FORMAT;
+    const char *why = NULL;
+    uint32_t pe_off = size >= 0x40 ? *(uint32_t *)(raw + 0x3C) : 0;
+    if (size < 0x40 || *(uint16_t *)raw != IMAGE_DOS_SIGNATURE) {
+        why = "not an MZ executable";
+        goto out;
+    }
     if (pe_off > (uint32_t)size - 4 - sizeof(struct coff_header) - sizeof(struct opt_header64) ||
-        *(uint32_t *)(raw + pe_off) != IMAGE_NT_SIGNATURE)
-        return fail("no PE header");
+        *(uint32_t *)(raw + pe_off) != IMAGE_NT_SIGNATURE) {
+        why = "no PE header";
+        goto out;
+    }
     struct coff_header *coff = (void *)(raw + pe_off + 4);
     struct opt_header64 *opt = (void *)(coff + 1);
-    if (coff->machine != IMAGE_FILE_MACHINE_AMD64 || opt->magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
-        return fail("only x64 (PE32+) executables are supported");
+    if (coff->machine != IMAGE_FILE_MACHINE_AMD64 || opt->magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        why = "only x64 (PE32+) images are supported";
+        goto out;
+    }
     struct section_header *sec = (void *)((uint8_t *)opt + coff->opt_size);
     if ((uint8_t *)(sec + coff->sections) > raw + size || opt->image_size > (64u << 20) ||
-        opt->section_align != 0x1000)
-        return fail("unsupported image layout");
+        opt->section_align != 0x1000 || opt->headers_size > opt->image_size ||
+        (uint8_t *)(sec + coff->sections) - raw > (long)opt->headers_size) {
+        why = "unsupported image layout";
+        goto out;
+    }
 
-    /* ---- map and copy ---- */
     uint8_t *image = nova_map(opt->image_size);
-    if (!image)
-        return fail("out of memory");
+    if (!image) {
+        st = STATUS_NO_MEMORY;
+        why = "out of memory";
+        goto out;
+    }
     memcpy(image, raw, opt->headers_size < (uint32_t)size ? opt->headers_size : (uint32_t)size);
     for (unsigned i = 0; i < coff->sections; i++) {
         struct section_header *s = &sec[i];
         uint32_t n = s->raw_size < s->vsize || !s->vsize ? s->raw_size : s->vsize;
         if ((uint64_t)s->rva + (s->vsize > n ? s->vsize : n) > opt->image_size ||
-            (uint64_t)s->raw_ptr + n > (uint64_t)size)
-            return fail("section outside the image");
+            (uint64_t)s->raw_ptr + n > (uint64_t)size) {
+            why = "section outside the image";
+            goto out;
+        }
         memcpy(image + s->rva, raw + s->raw_ptr, n);
     }
-    printf("winrun: %s: %u sections, image %u KiB at %p (preferred %#lx)\n", file,
-           coff->sections, opt->image_size / 1024, (void *)image, opt->image_base);
+    m->base = image;
+    m->size = opt->image_size;
+    m->coff = (void *)(image + pe_off + 4);
+    m->opt = (void *)(m->coff + 1);
+    m->is_dll = (coff->characteristics & IMAGE_FILE_DLL) != 0;
+    opt = m->opt;
 
-    /* ---- base relocations ---- */
+    /* Base relocations. No table is fine (nothing to fix up) unless the
+     * linker marked the image as having had its relocations stripped. */
     int64_t delta = (int64_t)((uint64_t)image - opt->image_base);
-    struct data_dir rel = opt->dir_count > 5 ? opt->dirs[5] : (struct data_dir){ 0, 0 };
-    /* No relocation table is fine (nothing to fix up) unless the linker
-     * marked the image as having had its relocations stripped. */
-    if (delta && !rel.size && (coff->characteristics & 0x0001))
-        return fail("image has no relocations (RELOCS_STRIPPED) and cannot be moved");
+    struct data_dir rel = opt->dir_count > DIR_RELOC ? opt->dirs[DIR_RELOC] : (struct data_dir){ 0, 0 };
+    if (delta && !rel.size && (coff->characteristics & IMAGE_FILE_RELOCS_STRIPPED)) {
+        why = "image has no relocations (RELOCS_STRIPPED) and cannot be moved";
+        goto out;
+    }
+    if (rel.size && !rva_ok(m, rel.rva, rel.size)) {
+        why = "bad relocation directory";
+        goto out;
+    }
     unsigned applied = 0;
     for (uint32_t off = 0; off + 8 <= rel.size;) {
         uint32_t page = *(uint32_t *)(image + rel.rva + off);
         uint32_t block = *(uint32_t *)(image + rel.rva + off + 4);
-        if (block < 8 || off + block > rel.size)
-            return fail("bad relocation block");
+        if (block < 8 || off + block > rel.size) {
+            why = "bad relocation block";
+            goto out;
+        }
         uint16_t *e = (uint16_t *)(image + rel.rva + off + 8);
         for (uint32_t i = 0; i < (block - 8) / 2; i++) {
             unsigned type = e[i] >> 12, at = e[i] & 0xFFF;
             if (type == REL_BASED_ABSOLUTE)
                 continue;
-            if (type != REL_BASED_DIR64 || (uint64_t)page + at + 8 > opt->image_size)
-                return fail("unsupported relocation type");
+            if (type != REL_BASED_DIR64 || (uint64_t)page + at + 8 > opt->image_size) {
+                why = "unsupported relocation type";
+                goto out;
+            }
             *(uint64_t *)(image + page + at) += (uint64_t)delta;
             applied++;
         }
         off += block;
     }
+    printf("winrun: %s: %u sections, image %u KiB at %p (preferred %#lx), %u relocations\n",
+           m->name, coff->sections, opt->image_size / 1024, (void *)image, opt->image_base, applied);
+    st = STATUS_SUCCESS;
+out:
+    if (why)
+        printf("winrun: %s: %s\n", m->name, why);
+    free(raw);
+    return st;
+}
 
-    /* ---- imports ---- */
-    struct data_dir imp = opt->dir_count > 1 ? opt->dirs[1] : (struct data_dir){ 0, 0 };
-    unsigned bound = 0;
-    for (struct import_desc *d = (void *)(image + imp.rva); imp.size && d->name_rva; d++) {
-        const char *dll = (const char *)(image + d->name_rva);
-        uint64_t *lookup = (uint64_t *)(image + (d->lookup_rva ? d->lookup_rva : d->iat_rva));
-        uint64_t *iat = (uint64_t *)(image + d->iat_rva);
-        for (; *lookup; lookup++, iat++) {
-            if (*lookup >> 63) {
-                printf("winrun: import by ordinal from %s is not supported\n", dll);
-                return 3;
+static NTSTATUS load_module(const char *name, struct module **out);
+
+/* Finds an export by name, or by ordinal when name == NULL; follows
+ * forwarders ("NTDLL.RtlAllocateHeap", "X.#12") into other DLLs. */
+static NTSTATUS resolve_export(struct module *m, const char *name, uint32_t ordinal, void **addr,
+                               int depth)
+{
+    if (depth > 8)
+        return STATUS_PROCEDURE_NOT_FOUND;
+    if (m->builtin) {
+        for (size_t i = 0; name && i < m->nbuiltin; i++)
+            if (!strcmp_s(m->builtin[i].name, name)) {
+                *addr = m->builtin[i].fn;
+                return STATUS_SUCCESS;
             }
-            const char *name = (const char *)(image + (uint32_t)*lookup + 2);
-            void *fn = find_export(dll, name);
-            if (!fn) {
-                printf("winrun: unsupported import %s!%s\n", dll, name);
-                return 3;
+        return STATUS_PROCEDURE_NOT_FOUND;
+    }
+    struct data_dir dir = m->opt->dir_count > DIR_EXPORT ? m->opt->dirs[DIR_EXPORT]
+                                                        : (struct data_dir){ 0, 0 };
+    if (!dir.size || !rva_ok(m, dir.rva, sizeof(struct export_dir)))
+        return STATUS_PROCEDURE_NOT_FOUND;
+    struct export_dir *ed = (void *)(m->base + dir.rva);
+    if (!rva_ok(m, ed->funcs_rva, ed->nfuncs * 4) || !rva_ok(m, ed->names_rva, ed->nnames * 4) ||
+        !rva_ok(m, ed->ords_rva, ed->nnames * 2))
+        return STATUS_INVALID_IMAGE_FORMAT;
+    uint32_t *funcs = (void *)(m->base + ed->funcs_rva);
+    uint32_t *names = (void *)(m->base + ed->names_rva);
+    uint16_t *ords = (void *)(m->base + ed->ords_rva);
+
+    uint32_t index = UINT32_MAX;
+    if (name) {
+        for (uint32_t i = 0; i < ed->nnames; i++)
+            if (rva_ok(m, names[i], 1) && !strcmp_s((const char *)m->base + names[i], name)) {
+                index = ords[i];
+                break;
+            }
+    } else if (ordinal >= ed->ordinal_base) {
+        index = ordinal - ed->ordinal_base;
+    }
+    if (index >= ed->nfuncs || !funcs[index] || !rva_ok(m, funcs[index], 1))
+        return STATUS_PROCEDURE_NOT_FOUND;
+
+    uint32_t rva = funcs[index];
+    if (rva < dir.rva || rva >= dir.rva + dir.size) {
+        *addr = m->base + rva;
+        return STATUS_SUCCESS;
+    }
+    /* Forwarder string inside the export directory: "DLL.Function". */
+    const char *fwd = (const char *)m->base + rva;
+    const char *dot = NULL;
+    for (const char *p = fwd; *p && p < (const char *)m->base + dir.rva + dir.size; p++)
+        if (*p == '.')
+            dot = p;
+    if (!dot || dot == fwd || dot - fwd >= 60)
+        return STATUS_INVALID_IMAGE_FORMAT;
+    char dll[64];
+    memcpy(dll, fwd, (size_t)(dot - fwd));
+    dll[dot - fwd] = '\0';
+    struct module *target;
+    NTSTATUS st = load_module(dll, &target);
+    if (st)
+        return st;
+    if (dot[1] == '#') {
+        uint32_t ord = 0;
+        for (const char *p = dot + 2; *p >= '0' && *p <= '9'; p++)
+            ord = ord * 10 + (uint32_t)(*p - '0');
+        return resolve_export(target, NULL, ord, addr, depth + 1);
+    }
+    return resolve_export(target, dot + 1, 0, addr, depth + 1);
+}
+
+static NTSTATUS bind_imports(struct module *m, unsigned *bound)
+{
+    struct data_dir imp = m->opt->dir_count > DIR_IMPORT ? m->opt->dirs[DIR_IMPORT]
+                                                        : (struct data_dir){ 0, 0 };
+    *bound = 0;
+    if (!imp.size)
+        return STATUS_SUCCESS;
+    for (struct import_desc *d = (void *)(m->base + imp.rva);; d++) {
+        if (!rva_ok(m, (uint32_t)((uint8_t *)d - m->base), sizeof(*d)))
+            return STATUS_INVALID_IMAGE_FORMAT;
+        if (!d->name_rva)
+            break;
+        if (!rva_ok(m, d->name_rva, 1) || !rva_ok(m, d->iat_rva, 8))
+            return STATUS_INVALID_IMAGE_FORMAT;
+        const char *dll = (const char *)(m->base + d->name_rva);
+        struct module *dep;
+        NTSTATUS st = load_module(dll, &dep);
+        if (st) {
+            printf("winrun: %s needs %s, which could not be loaded\n", m->name, dll);
+            return st;
+        }
+        uint32_t lrva = d->lookup_rva ? d->lookup_rva : d->iat_rva;
+        for (uint32_t i = 0;; i++) {
+            if (!rva_ok(m, lrva + i * 8, 8) || !rva_ok(m, d->iat_rva + i * 8, 8))
+                return STATUS_INVALID_IMAGE_FORMAT;
+            uint64_t entry = ((uint64_t *)(m->base + lrva))[i];
+            uint64_t *iat = (uint64_t *)(m->base + d->iat_rva) + i;
+            if (!entry)
+                break;
+            void *fn = NULL;
+            if (entry >> 63) {
+                st = resolve_export(dep, NULL, (uint32_t)(entry & 0xFFFF), &fn, 0);
+                if (st) {
+                    printf("winrun: unsupported import %s!#%u\n", dll, (unsigned)(entry & 0xFFFF));
+                    return st;
+                }
+            } else {
+                if (!rva_ok(m, (uint32_t)entry + 2, 1))
+                    return STATUS_INVALID_IMAGE_FORMAT;
+                const char *name = (const char *)(m->base + (uint32_t)entry + 2);
+                st = resolve_export(dep, name, 0, &fn, 0);
+                if (st) {
+                    printf("winrun: unsupported import %s!%s\n", dll, name);
+                    return st;
+                }
             }
             *iat = (uint64_t)fn;
-            bound++;
+            (*bound)++;
         }
     }
+    return STATUS_SUCCESS;
+}
 
-    /* ---- permissions: code R-X, writable data RW, the rest read-only ---- */
-    nova_protect(image, opt->headers_size, 0);
-    for (unsigned i = 0; i < coff->sections; i++) {
+/* Section permissions: code R-X, writable data RW, the rest read-only. */
+static NTSTATUS protect_image(struct module *m)
+{
+    nova_protect(m->base, m->opt->headers_size, 0);
+    struct section_header *sec = sections_of(m);
+    for (unsigned i = 0; i < m->coff->sections; i++) {
         struct section_header *s = &sec[i];
         uint32_t len = s->vsize ? s->vsize : s->raw_size;
+        if ((s->characteristics & SCN_MEM_EXECUTE) && (s->characteristics & SCN_MEM_WRITE)) {
+            printf("winrun: %s: writable code section (W+X) refused\n", m->name);
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
         int prot = (s->characteristics & SCN_MEM_EXECUTE) ? PROT_EXEC :
                    (s->characteristics & SCN_MEM_WRITE) ? PROT_WRITE : 0;
-        if ((s->characteristics & SCN_MEM_EXECUTE) && (s->characteristics & SCN_MEM_WRITE))
-            return fail("writable code section (W+X) refused");
-        if (len && nova_protect(image + s->rva, len, prot) < 0)
-            return fail("cannot set section permissions");
+        if (len && nova_protect(m->base + s->rva, len, prot) < 0) {
+            printf("winrun: %s: cannot set section permissions\n", m->name);
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
     }
-    printf("winrun: %u relocations, %u imports bound; starting at RVA %#x\n", applied,
-           bound, opt->entry_rva);
+    return STATUS_SUCCESS;
+}
 
-    int (WINAPI *entry)(void) = (int (WINAPI *)(void))(image + opt->entry_rva);
+static void unlink_module(struct module *m)
+{
+    for (struct module **pp = &modules; *pp; pp = &(*pp)->next)
+        if (*pp == m) {
+            *pp = m->next;
+            return;
+        }
+}
+
+static void hand_ops_to_ntdll(struct module *ntdll);
+
+/* Loads a DLL and its dependencies (or finds it already loaded). DllMain
+ * is not called here: run_dll_mains() does that, dependencies first. */
+static NTSTATUS load_module(const char *name, struct module **out)
+{
+    struct module *m = find_module(name);
+    if (m) {
+        m->refs++;
+        *out = m;
+        return STATUS_SUCCESS;
+    }
+    if (load_depth > 16)
+        return STATUS_DLL_NOT_FOUND;
+    m = malloc(sizeof(*m));
+    if (!m)
+        return STATUS_NO_MEMORY;
+    memset(m, 0, sizeof(*m));
+    if (!normalize(name, m->name, sizeof(m->name)))
+        return STATUS_DLL_NOT_FOUND;
+    m->refs = 1;
+
+    if (nova_file_read(m->name, NULL, 0) < 0) {
+        if (!strcmp_s(m->name, "user32.dll")) {
+            m->builtin = user32_exports;
+            m->nbuiltin = sizeof(user32_exports) / sizeof(user32_exports[0]);
+            m->is_dll = m->attached = true;
+            m->next = modules;
+            modules = m;
+            printf("winrun: %s: built in (NovaOS window API)\n", m->name);
+            *out = m;
+            return STATUS_SUCCESS;
+        }
+        printf("winrun: cannot find %s\n", m->name);
+        return STATUS_DLL_NOT_FOUND;
+    }
+
+    NTSTATUS st = map_image(m, m->name);
+    if (!st && !m->is_dll) {
+        printf("winrun: %s is not a DLL\n", m->name);
+        st = STATUS_INVALID_IMAGE_FORMAT;
+    }
+    if (st)
+        return st;
+    /* In the list before its imports are bound, so cycles terminate. */
+    m->next = modules;
+    modules = m;
+    unsigned bound;
+    load_depth++;
+    st = bind_imports(m, &bound);
+    load_depth--;
+    if (!st)
+        st = protect_image(m);
+    if (st) {
+        unlink_module(m);                 /* its pages stay mapped until exit */
+        return st;
+    }
+    if (ninit < (int)(sizeof(init_queue) / sizeof(init_queue[0])))
+        init_queue[ninit++] = m;
+    printf("winrun: loaded %s, %u imports bound\n", m->name, bound);
+    if (!strcmp_s(m->name, "ntdll.dll"))
+        hand_ops_to_ntdll(m);
+    *out = m;
+    return STATUS_SUCCESS;
+}
+
+/* Calls DllMain(PROCESS_ATTACH) of every DLL loaded since the last call,
+ * in load-completion order (a DLL's imports complete before it does). */
+static NTSTATUS run_dll_mains(bool static_load)
+{
+    NTSTATUS result = STATUS_SUCCESS;
+    for (int i = 0; i < ninit; i++) {
+        struct module *m = init_queue[i];
+        if (m->attached)
+            continue;
+        m->attached = true;
+        if (!m->opt->entry_rva)
+            continue;
+        BOOL (WINAPI *dll_main)(void *, DWORD, void *) =
+            (BOOL (WINAPI *)(void *, DWORD, void *))(m->base + m->opt->entry_rva);
+        BOOL ok = dll_main(m->base, 1, static_load ? (void *)1 : NULL);
+        printf("winrun: DllMain(%s, PROCESS_ATTACH) -> %d\n", m->name, ok);
+        if (!ok)
+            result = STATUS_DLL_INIT_FAILED;
+    }
+    ninit = 0;
+    return result;
+}
+
+/* ------------------------------------------------------------ loader API for ntdll */
+
+struct nova_ldr_ops {
+    NTSTATUS (WINAPI *load_dll)(const char *name, void **module);
+    NTSTATUS (WINAPI *get_dll_handle)(const char *name, void **module);
+    NTSTATUS (WINAPI *get_proc)(void *module, const char *name, uint32_t ordinal, void **address);
+    NTSTATUS (WINAPI *unload_dll)(void *module);
+};
+
+static WINAPI NTSTATUS ldr_load_dll(const char *name, void **module)
+{
+    struct module *m;
+    NTSTATUS st = load_module(name, &m);
+    if (st)
+        return st;
+    st = run_dll_mains(false);
+    if (st)
+        return st;
+    *module = module_handle(m);
+    return STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS ldr_get_dll_handle(const char *name, void **module)
+{
+    struct module *m = name ? find_module(name) : exe;
+    if (!m)
+        return STATUS_DLL_NOT_FOUND;
+    *module = module_handle(m);
+    return STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS ldr_get_proc(void *module, const char *name, uint32_t ordinal, void **address)
+{
+    struct module *m = module_by_handle(module);
+    if (!m)
+        return STATUS_INVALID_HANDLE;
+    NTSTATUS st = resolve_export(m, name, ordinal, address, 0);
+    if (!st)
+        st = run_dll_mains(false);        /* a forwarder may have loaded a DLL */
+    return st;
+}
+
+/* DLLs are never unmapped yet; only the reference count drops. */
+static WINAPI NTSTATUS ldr_unload_dll(void *module)
+{
+    struct module *m = module_by_handle(module);
+    if (!m || !m->is_dll)
+        return STATUS_INVALID_HANDLE;
+    if (m->refs > 0)
+        m->refs--;
+    return STATUS_SUCCESS;
+}
+
+static const struct nova_ldr_ops ldr_ops = {
+    ldr_load_dll, ldr_get_dll_handle, ldr_get_proc, ldr_unload_dll,
+};
+
+static void hand_ops_to_ntdll(struct module *ntdll)
+{
+    void *fn;
+    if (resolve_export(ntdll, "NovaLdrSetOps", 0, &fn, 0)) {
+        printf("winrun: ntdll.dll has no NovaLdrSetOps (LoadLibrary will not work)\n");
+        return;
+    }
+    ((void (WINAPI *)(const struct nova_ldr_ops *))fn)(&ldr_ops);
+}
+
+/* ------------------------------------------------------------ main */
+
+static int fail(const char *what)
+{
+    printf("winrun: %s\n", what);
+    return 2;
+}
+
+int main(void)
+{
+    char file[256];
+    if (nova_getarg(file, sizeof(file)) <= 0)
+        return fail("usage: run winrun <program.exe>");
+    if (nova_file_read(file, NULL, 0) < 0) {
+        printf("winrun: cannot open '%s'\n", file);
+        return 2;
+    }
+
+    exe = malloc(sizeof(*exe));
+    if (!exe)
+        return fail("out of memory");
+    memset(exe, 0, sizeof(*exe));
+    if (!normalize(file, exe->name, sizeof(exe->name)))
+        return fail("bad file name");
+    exe->refs = 1;
+    if (map_image(exe, file))
+        return 2;
+    if (exe->is_dll)
+        return fail("this is a DLL, not a program");
+    exe->next = modules;
+    modules = exe;
+    if (exe->opt->dir_count > DIR_TLS && exe->opt->dirs[DIR_TLS].size)
+        printf("winrun: warning: TLS directory ignored (not supported yet)\n");
+
+    unsigned bound;
+    NTSTATUS st = bind_imports(exe, &bound);
+    if (st)
+        return 3;
+    if (protect_image(exe))
+        return 2;
+    printf("winrun: %u imports bound; starting at RVA %#x\n", bound, exe->opt->entry_rva);
+    if (run_dll_mains(true)) {
+        printf("winrun: a DLL failed to initialise\n");
+        return 3;
+    }
+
+    int (WINAPI *entry)(void) = (int (WINAPI *)(void))(exe->base + exe->opt->entry_rva);
     int rc = entry();
     printf("winrun: entry returned %d\n", rc);
     return rc;

@@ -61,7 +61,7 @@ Haqiqiy PE fayllar: `clang --target=x86_64-pc-windows-msvc` (CRT'siz) +
 
 ### Cheklovlar
 
-DLL yuklash yo'q (barcha importlar shim'dan), TLS callback'lar, SEH/unwind
+DLL yuklash yo'q edi (barcha importlar shim'dan; 8.5a da qo'shildi — `docs/phase8-system.md`), TLS callback'lar, SEH/unwind
 (`.pdata`), TEB (`gs:` segment), Unicode (`*W`) API, thread'lar, fayl
 tizimi, registry, GDI — yo'q. Shu sababli MSVC/mingw CRT bilan yig'ilgan
 oddiy dasturlar ham hali ishlamaydi (ular `GetCommandLineW`, TLS, SEH va

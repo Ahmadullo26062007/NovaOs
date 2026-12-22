@@ -6,7 +6,9 @@
 | 8.2 `mmap/munmap/mprotect`, thread'lar + `futex`, user TLS, xavfsiz kill | ✅ |
 | 8.3 Ko'p yadroli scheduling, SMAP/SMEP, xavfsiz user copy, TLB shootdown | ✅ |
 | 8.4 libc porti (mlibc), System V exec stek | ✅ |
-| 8.5 PE DLL loader + o'z `ntdll` → Wine PE DLL'lari | rejada |
+| 8.5a PE DLL loader, o'z `ntdll.dll` + `kernel32.dll` (PE DLL) | ✅ |
+| 8.5b TEB/PEB (`gs:`), `CreateThread`, TLS | rejada |
+| 8.5c SEH (`.pdata` unwind, istisnolar) → Wine PE DLL'lari | rejada |
 
 ## 8.1 Fayl tizimlari
 
@@ -268,3 +270,71 @@ stdin hali dasturga ulanmagan (`read(0)` → 0); fayllarda `fstat` → `ENOSYS`;
 faylni `mmap` qilish yo'q; `fork/exec`, signallar, joriy katalog yo'q;
 `REALTIME` soat — boot vaqti + 2026-01-01 (RTC drayveri yo'q); dinamik
 bog'lash yo'q (faqat static).
+
+## 8.5a PE DLL loader, o'z `ntdll.dll` va `kernel32.dll`
+
+Windows dasturlari endi shim jadvaliga emas, haqiqiy PE32+ DLL'larga
+bog'lanadi. `ntdll.dll`, `kernel32.dll` va test uchun `wintest.dll`
+clang (MSVC target) + `lld-link /dll` bilan quriladi va `/apps` da turadi.
+
+### Loader (`userspace/apps/winrun.c`)
+
+- Modullar ro'yxati: exe va DLL'lar; nom normallashtiriladi
+  (`C:\x\KERNEL32` → `kernel32.dll`).
+- Import'lar rekursiv yuklanadi (sikllar to'xtaydi: modul importlari
+  bog'lanishidan oldin ro'yxatga qo'shiladi), nom va **ordinal** bo'yicha.
+- Export jadvali: nom, ordinal, **forwarder**'lar (`kernel32!HeapAlloc` →
+  `NTDLL.RtlAllocateHeap`, `X.#12` shakli ham).
+- Har bir DLL uchun base relocation (DIR64), bo'limlar ruxsati (W^X).
+- `DllMain(PROCESS_ATTACH)` — bog'liqliklar birinchi, har DLL uchun bir
+  marta; `FALSE` qaytsa yuklash xato bilan tugaydi.
+- `LoadLibraryA`, `GetModuleHandleA` (NULL → exe), `GetProcAddress` (nom
+  yoki ordinal), `FreeLibrary` — `ntdll` ning `NovaLdr*` export'lari orqali
+  loader'ga yetadi (`NovaLdrSetOps`: ntdll yuklangach loader o'z
+  funksiyalarini beradi). Nomlar ataylab NovaOS'ga xos: haqiqiy
+  `LdrLoadDll` `UNICODE_STRING` oladi.
+- `user32.dll` hozircha loader ichida (built-in): `MessageBoxA` NovaOS
+  oyna API'siga (ELF tomoni) muhtoj.
+
+### `ntdll.dll` (`userspace/windll/ntdll.c`)
+
+`NtTerminateProcess`, `NtQueryInformationProcess` (BasicInformation),
+`NtDelayExecution`, `NtYieldExecution`, `NtGetTickCount`,
+`NtQueryPerformanceCounter` (1000 Hz), `NtWriteFile` (konsol),
+`NtAllocateVirtualMemory` / `NtFreeVirtualMemory` (W+X rad etiladi),
+`Rtl{Create,Destroy,Allocate,ReAllocate,Free,Size}Heap` (32 B–32 KiB
+o'lcham sinflari + katta bloklar alohida sahifalarda, spinlock, ikki marta
+bo'shatish aniqlanadi), `RtlGet/SetLastWin32Error`, `RtlNtStatusToDosError`,
+`memcpy/memset/memmove/memcmp/strlen`.
+
+### `kernel32.dll` (`userspace/windll/kernel32.c`, `kernel32.def`)
+
+`ntdll` ustida: konsol, `ExitProcess`, `GetCurrentProcessId`, vaqt,
+`Sleep`, `QueryPerformance*`, `GetProcessHeap` (heap `DllMain` da
+yaratiladi), `HeapFree`, `VirtualAlloc/Free`, `lstrlenA`, modul
+funksiyalari. `GetLastError`, `SetLastError`, `HeapAlloc`, `HeapReAlloc`,
+`HeapSize` — Windows'dagidek ntdll'ga forwarder.
+
+### Test — `tools/test-win32.sh`
+
+Eski 4 dastur endi haqiqiy DLL'lar bilan ishlaydi (`winbad.exe` —
+`CreateFileA` ni kernel32 export qilmagani uchun rad etiladi). Yangi
+`windll.exe` — 18 tekshiruv: `DllMain` bir marta, nom/ordinal/data
+importlari, DLL relocation'i, `LoadLibraryA` takroriy yuklamaydi,
+`GetProcAddress` (nom, ordinal, data, yo'q → 127), yo'q DLL → 126,
+forwarder ntdll'ga yetadi, `GetModuleHandleA(NULL)`, last error, 2000 ta
+heap bloki, `HeapReAlloc`, double free rad etiladi, `VirtualAlloc/Free`,
+`PAGE_EXECUTE_READWRITE` rad etiladi. KVM va TCG'da o'tdi.
+
+Testda topilgan xato: `RtlFreeHeap` free-list havolasini blok sarlavhasi
+ustiga yozib, keyin o'sha sarlavhadan sinf raqamini o'qirdi → `#PF`.
+Havola endi foydalanuvchi qismida saqlanadi.
+
+### Cheklovlar
+
+Last error hali butun jarayon uchun bitta (TEB yo'q — 8.5b); `MEM_RESERVE`
+xotirani darhol ajratadi; `VirtualProtect` yo'q (eski himoyani kuzatish
+kerak); DLL'lar xotiradan chiqarilmaydi (`FreeLibrary` faqat hisobni
+kamaytiradi); TLS katalogi e'tiborsiz qoldiriladi (ogohlantirish bilan);
+SEH, thread'lar, fayllar, Unicode API yo'q — shuning uchun MSVC/mingw CRT
+bilan yig'ilgan dasturlar hali ishlamaydi.

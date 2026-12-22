@@ -1,0 +1,6 @@
+LIBRARY wintest.dll
+EXPORTS
+TestAdd
+TestAttachCount DATA
+TestGreeting
+TestSecret @7 NONAME

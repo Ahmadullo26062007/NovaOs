@@ -12,6 +12,10 @@ typedef unsigned long long SIZE_T;
 #define STD_OUTPUT_HANDLE ((DWORD)-11)
 #define HEAP_ZERO_MEMORY 0x8
 #define MB_OK 0
+#define MEM_COMMIT 0x1000
+#define MEM_RESERVE 0x2000
+#define MEM_RELEASE 0x8000
+#define PAGE_READWRITE 0x04
 
 IMPORT HANDLE WINAPI GetStdHandle(DWORD);
 IMPORT BOOL WINAPI WriteConsoleA(HANDLE, const void *, DWORD, DWORD *, void *);
@@ -26,6 +30,16 @@ IMPORT BOOL WINAPI HeapFree(HANDLE, DWORD, void *);
 IMPORT int WINAPI lstrlenA(const char *);
 IMPORT int WINAPI MessageBoxA(HANDLE, const char *, const char *, unsigned);
 IMPORT HANDLE WINAPI CreateFileA(const char *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+IMPORT void *WINAPI HeapReAlloc(HANDLE, DWORD, void *, SIZE_T);
+IMPORT SIZE_T WINAPI HeapSize(HANDLE, DWORD, const void *);
+IMPORT DWORD WINAPI GetLastError(void);
+IMPORT void WINAPI SetLastError(DWORD);
+IMPORT HANDLE WINAPI LoadLibraryA(const char *);
+IMPORT HANDLE WINAPI GetModuleHandleA(const char *);
+IMPORT void *WINAPI GetProcAddress(HANDLE, const char *);
+IMPORT BOOL WINAPI FreeLibrary(HANDLE);
+IMPORT void *WINAPI VirtualAlloc(void *, SIZE_T, DWORD, DWORD);
+IMPORT BOOL WINAPI VirtualFree(void *, SIZE_T, DWORD);
 
 /* Tiny helpers (no C runtime). */
 static void out(const char *s)

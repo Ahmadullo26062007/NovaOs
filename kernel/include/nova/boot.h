@@ -48,7 +48,7 @@ struct boot_cpu {
     void    *handle;        /* bootloader-private (Limine MP info) */
 };
 
-#define BOOT_MAX_MODULES 32
+#define BOOT_MAX_MODULES 64
 
 struct boot_module {
     char        name[32];   /* file name without directory and ".elf" */

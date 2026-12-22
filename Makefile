@@ -178,11 +178,50 @@ $(WIN_DIR)/%.obj: userspace/win32/%.c userspace/win32/win32.h
 	@echo "  CC      $< (win64)"
 	$(Q)clang $(WIN_CFLAGS) -c $< -o $@
 
-$(BUILD_DIR)/apps/%.exe: $(WIN_DIR)/%.obj $(WIN_DIR)/kernel32.lib $(WIN_DIR)/user32.lib
+# Every program links against all import libraries; lld-link only records
+# the DLLs it really uses. winbad.exe also gets a library for an API that
+# kernel32.dll does not export (the test expects the loader to refuse it).
+WIN_IMPLIBS := $(WIN_DIR)/kernel32.lib $(WIN_DIR)/user32.lib $(WIN_DIR)/wintest.lib
+$(BUILD_DIR)/apps/winbad.exe: $(WIN_DIR)/winbad-imports.lib
+
+$(BUILD_DIR)/apps/%.exe: $(WIN_DIR)/%.obj $(WIN_IMPLIBS)
 	@mkdir -p $(dir $@)
 	$(Q)$(LLD_LINK) /nologo /nodefaultlib /entry:main /subsystem:console \
-	    /dynamicbase /out:$@ $< $(WIN_DIR)/kernel32.lib $(WIN_DIR)/user32.lib
+	    /dynamicbase /out:$@ $< $(filter %.lib,$^)
 	@echo "  EXE     $@"
+
+# The NovaOS Windows DLLs (Phase 8.5): real PE32+ DLLs, no C runtime.
+# lld-link writes each DLL's import library next to its objects.
+WIN_DLL_NAMES := ntdll kernel32 wintest
+WIN_DLLS := $(if $(and $(LLD_LINK),$(DLLTOOL)),$(WIN_DLL_NAMES:%=$(BUILD_DIR)/apps/%.dll))
+
+$(WIN_DIR)/dll/%.obj: userspace/windll/%.c userspace/windll/nt.h kernel/include/nova/syscall.h
+	@mkdir -p $(dir $@)
+	@echo "  CC      $< (win64 dll)"
+	$(Q)clang $(WIN_CFLAGS) -Ikernel/include -c $< -o $@
+
+$(BUILD_DIR)/apps/ntdll.dll: $(WIN_DIR)/dll/ntdll.obj
+	@mkdir -p $(dir $@)
+	$(Q)$(LLD_LINK) /nologo /dll /nodefaultlib /noentry /dynamicbase \
+	    /implib:$(WIN_DIR)/ntdll.lib /out:$@ $<
+	@echo "  DLL     $@"
+
+$(BUILD_DIR)/apps/kernel32.dll: $(WIN_DIR)/dll/kernel32.obj userspace/windll/kernel32.def $(WIN_DIR)/ntdll.lib
+	@mkdir -p $(dir $@)
+	$(Q)$(LLD_LINK) /nologo /dll /nodefaultlib /entry:DllMain /dynamicbase \
+	    /def:userspace/windll/kernel32.def /implib:$(WIN_DIR)/kernel32.lib /out:$@ \
+	    $< $(WIN_DIR)/ntdll.lib
+	@echo "  DLL     $@"
+
+$(BUILD_DIR)/apps/wintest.dll: $(WIN_DIR)/dll/wintest.obj userspace/windll/wintest.def
+	@mkdir -p $(dir $@)
+	$(Q)$(LLD_LINK) /nologo /dll /nodefaultlib /entry:DllMain /dynamicbase \
+	    /def:userspace/windll/wintest.def /implib:$(WIN_DIR)/wintest.lib /out:$@ $<
+	@echo "  DLL     $@"
+
+$(WIN_DIR)/ntdll.lib: $(BUILD_DIR)/apps/ntdll.dll ;
+$(WIN_DIR)/kernel32.lib: $(BUILD_DIR)/apps/kernel32.dll ;
+$(WIN_DIR)/wintest.lib: $(BUILD_DIR)/apps/wintest.dll ;
 
 # Programs written against the standard C library (mlibc, ported in
 # ports/mlibc): userspace/libc-apps/<name>.c -> build/apps/<name>.elf
@@ -213,10 +252,10 @@ $(BUILD_DIR)/apps/%.elf: $(OBJ_DIR)/libc-apps/%.o $(MLIBC_STAMP)
 .PHONY: mlibc
 mlibc: $(MLIBC_STAMP)
 
-MODULE_FILES := $(notdir $(USER_ELFS) $(LIBC_ELFS) $(WIN_EXES))
+MODULE_FILES := $(notdir $(USER_ELFS) $(LIBC_ELFS) $(WIN_EXES) $(WIN_DLLS))
 
 .PHONY: apps
-apps: $(USER_ELFS) $(LIBC_ELFS) $(WIN_EXES)
+apps: $(USER_ELFS) $(LIBC_ELFS) $(WIN_EXES) $(WIN_DLLS)
 
 -include $(USER_LIB_OBJS:.o=.d) $(USER_APPS:%=$(USER_OBJ_DIR)/apps/%.c.d)
 
@@ -279,13 +318,13 @@ $(LIMINE_H):
 # --- bootable image -------------------------------------------------------
 iso: $(ISO)
 
-$(ISO): $(KERNEL) $(USER_ELFS) $(LIBC_ELFS) $(WIN_EXES) boot/limine.conf $(LIMINE_TOOL)
+$(ISO): $(KERNEL) $(USER_ELFS) $(LIBC_ELFS) $(WIN_EXES) $(WIN_DLLS) boot/limine.conf $(LIMINE_TOOL)
 	@command -v $(XORRISO) >/dev/null || { echo "error: xorriso not found (sudo apt install xorriso)"; exit 1; }
 	rm -rf $(ISO_ROOT)
 	mkdir -p $(ISO_ROOT)/boot/limine $(ISO_ROOT)/EFI/BOOT
 	cp $(KERNEL) $(ISO_ROOT)/boot/novaos.elf
 	mkdir -p $(ISO_ROOT)/boot/apps
-	cp $(USER_ELFS) $(LIBC_ELFS) $(WIN_EXES) $(ISO_ROOT)/boot/apps/
+	cp $(USER_ELFS) $(LIBC_ELFS) $(WIN_EXES) $(WIN_DLLS) $(ISO_ROOT)/boot/apps/
 	awk -v mods="$(MODULE_FILES)" '/@MODULES@/ { n = split(mods, a, " "); \
 	    for (i = 1; i <= n; i++) printf "    module_path: boot():/boot/apps/%s\n", a[i]; \
 	    next } { print }' boot/limine.conf > $(ISO_ROOT)/boot/limine/limine.conf
