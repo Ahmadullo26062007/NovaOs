@@ -395,6 +395,8 @@ void shell_start(void)
 void shell_input(char c)
 {
     klog("kbd", "key '%c' (%u)", c >= ' ' ? c : '?', (unsigned)c);
+    if ((unsigned char)c >= 0x80 || c == 27)
+        return;                                  /* arrows, F-keys, Esc: not for the shell */
     if (c == '\n') {
         console_putc('\n');
         line[len] = '\0';

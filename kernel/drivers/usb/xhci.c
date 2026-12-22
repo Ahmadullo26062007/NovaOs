@@ -402,7 +402,21 @@ static void hid_keyboard(struct hid_ep *ep, const uint8_t *r)
             ep->caps = !ep->caps;
             continue;
         }
-        if (code >= sizeof(hid_normal) || ctrl)
+        if (ctrl)
+            continue;
+        static const uint8_t hid_special[] = {           /* usage 0x49..0x52 */
+            KEY_INSERT, KEY_HOME, KEY_PGUP, KEY_DELETE, KEY_END, KEY_PGDN,
+            KEY_RIGHT, KEY_LEFT, KEY_DOWN, KEY_UP,
+        };
+        if (code >= 0x49 && code <= 0x52) {
+            keyboard_push_char((char)hid_special[code - 0x49]);
+            continue;
+        }
+        if (code >= 0x3A && code <= 0x45) {             /* F1..F12 */
+            keyboard_push_char((char)(KEY_F1 + code - 0x3A));
+            continue;
+        }
+        if (code >= sizeof(hid_normal))
             continue;
         char c = shift ? hid_shift[code] : hid_normal[code];
         if (ep->caps && c >= 'a' && c <= 'z')

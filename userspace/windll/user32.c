@@ -230,7 +230,10 @@ struct wnd {
     ULONG_PTR id;
     RECT rect;                              /* client area; child: in the parent's client */
     int nova;                               /* NovaOS window (top level) */
-    uint32_t *px;                           /* top level: client-size pixel buffer */
+    uint32_t *px;                           /* top level: pixel buffer (menu bar + client) */
+    int buf_w, buf_h, menu_h;               /* top level: buffer size, menu bar height */
+    struct menu *menu;                      /* top level: menu bar */
+    void *ctl;                              /* control state (EDIT) */
     RECT invalid;                           /* in client coordinates */
     bool has_invalid, erase, visible, destroyed, pressed;
     LONG_PTR userdata;
@@ -257,12 +260,15 @@ static struct wnd *top_of(struct wnd *w)
 static RECT surface_rect(struct wnd *w)
 {
     RECT r = { 0, 0, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top };
-    for (struct wnd *p = w; p->parent; p = p->parent) {
+    struct wnd *p = w;
+    for (; p->parent; p = p->parent) {
         r.left += p->rect.left;
         r.right += p->rect.left;
         r.top += p->rect.top;
         r.bottom += p->rect.top;
     }
+    r.top += p->menu_h;                     /* the client area starts below the menu bar */
+    r.bottom += p->menu_h;
     return r;
 }
 
@@ -336,6 +342,7 @@ typedef struct {
 
 static LRESULT WINAPI button_proc(HWND, unsigned, WPARAM, LPARAM);
 static LRESULT WINAPI static_proc(HWND, unsigned, WPARAM, LPARAM);
+static LRESULT WINAPI edit_proc(HWND, unsigned, WPARAM, LPARAM);
 DLLEXPORT LRESULT WINAPI DefWindowProcA(HWND, unsigned, WPARAM, LPARAM);
 DLLEXPORT BOOL WINAPI ShowWindow(HWND, int);
 
@@ -347,6 +354,7 @@ static void builtin_classes(void)
     done = true;
     register_class("BUTTON", button_proc, (HANDLE)(ULONG_PTR)(15 + 1));   /* COLOR_BTNFACE */
     register_class("STATIC", static_proc, (HANDLE)(ULONG_PTR)(15 + 1));
+    register_class("EDIT", edit_proc, (HANDLE)(ULONG_PTR)(5 + 1));
 }
 
 DLLEXPORT HWND WINAPI CreateWindowExA(DWORD exstyle, const char *cls_name, const char *title,
@@ -386,6 +394,8 @@ DLLEXPORT HWND WINAPI CreateWindowExA(DWORD exstyle, const char *cls_name, const
         if (cw < 16) cw = 16;
         if (ch < 16) ch = 16;
         w->rect = (RECT){ 0, 0, cw, ch };
+        w->buf_w = cw;
+        w->buf_h = ch;
         w->px = RtlAllocateHeap(heap(), HEAP_ZERO_MEMORY, (SIZE_T)cw * ch * 4);
         int64_t nova = w->px ? sc(SYS_WIN_CREATE, cw, ch, (int64_t)w->text) : -1;
         if (nova < 0) {
@@ -437,11 +447,14 @@ DLLEXPORT BOOL WINAPI ShowWindow(HWND h, int cmd)
     return was;
 }
 
+static void menu_draw(struct wnd *top);
+
 static void present(struct wnd *top)
 {
+    if (top->menu)
+        menu_draw(top);                     /* bar (and an open menu) over the client */
     if (top->nova >= 0)
-        sc(SYS_WIN_PRESENT, top->nova, (int64_t)top->px,
-           (int64_t)(top->rect.right - top->rect.left) * (top->rect.bottom - top->rect.top));
+        sc(SYS_WIN_PRESENT, top->nova, (int64_t)top->px, (int64_t)top->buf_w * top->buf_h);
 }
 
 typedef struct {
@@ -464,8 +477,7 @@ static HANDLE dc_for(struct wnd *w, const RECT *clip_client)
         if (clip.right > s.right) clip.right = s.right;
         if (clip.bottom > s.bottom) clip.bottom = s.bottom;
     }
-    int tw = top->rect.right - top->rect.left, th = top->rect.bottom - top->rect.top;
-    return NovaGdiCreateSurfaceDC(top->px, tw, th, tw, s.left, s.top, &clip);
+    return NovaGdiCreateSurfaceDC(top->px, top->buf_w, top->buf_h, top->buf_w, s.left, s.top, &clip);
 }
 
 /* System colours (Windows 10 defaults) for brushes given as COLOR_x + 1. */
@@ -614,14 +626,12 @@ DLLEXPORT BOOL WINAPI AdjustWindowRectEx(RECT *r, DWORD style, BOOL menu, DWORD 
     return AdjustWindowRect(r, style, menu);
 }
 
+/* Like Windows, these go through WM_SETTEXT / WM_GETTEXT, so controls
+ * with their own text storage (EDIT) answer them. */
 DLLEXPORT BOOL WINAPI SetWindowTextA(HWND h, const char *t)
 {
     struct wnd *w = wnd_of(h);
-    if (!w)
-        return 0;
-    copy_str(w->text, t, sizeof(w->text));
-    invalidate(w, NULL, true);
-    return 1;
+    return w ? (BOOL)send(w, WM_SETTEXT, 0, (LPARAM)t) : 0;
 }
 
 DLLEXPORT int WINAPI GetWindowTextA(HWND h, char *buf, int size)
@@ -629,8 +639,13 @@ DLLEXPORT int WINAPI GetWindowTextA(HWND h, char *buf, int size)
     struct wnd *w = wnd_of(h);
     if (!w || size <= 0)
         return 0;
-    copy_str(buf, w->text, (size_t)size);
-    return (int)strlen(buf);
+    return (int)send(w, WM_GETTEXT, (WPARAM)size, (LPARAM)buf);
+}
+
+DLLEXPORT int WINAPI GetWindowTextLengthA(HWND h)
+{
+    struct wnd *w = wnd_of(h);
+    return w ? (int)send(w, WM_GETTEXTLENGTH, 0, 0) : 0;
 }
 
 DLLEXPORT HWND WINAPI GetParent(HWND h)
@@ -816,6 +831,11 @@ static struct wnd *hit_test(struct wnd *w, int x, int y)
 
 static struct wnd *capture;
 
+static bool menu_key(struct wnd *top, unsigned key);
+static struct wnd *menu_state_top(void);
+static void menu_state_clear(void);
+static bool menu_mouse(struct wnd *top, unsigned type, int x, int y);
+
 /* NovaOS events of every top-level window -> posted messages. */
 static void pump_events(void)
 {
@@ -824,7 +844,24 @@ static void pump_events(void)
             continue;
         struct nova_event ev;
         while (sc(SYS_WIN_EVENT, w->nova, (int64_t)&ev, 0) == 1) {
-            if (ev.type == EV_KEY) {
+            if (ev.type == EV_KEY && menu_key(w, ev.data))
+                continue;                   /* the open menu took the key */
+            if (ev.type == EV_KEY && ev.data >= 0x80) {
+                /* Keys without a character: WM_KEYDOWN/UP only. */
+                static const uint8_t vk_of[] = {
+                    0x26, 0x28, 0x25, 0x27, 0x24, 0x23, 0x2E, 0x21, 0x22, 0x2D,  /* up..insert */
+                };
+                unsigned code = ev.data, vk = 0;
+                if (code < 0x80 + sizeof(vk_of))
+                    vk = vk_of[code - 0x80];
+                else if (code >= 0x90 && code < 0x9C)
+                    vk = 0x70 + code - 0x90;                                    /* VK_F1.. */
+                struct wnd *t = focus_wnd && wnd_of(focus_wnd) && top_of(focus_wnd) == w ? focus_wnd : w;
+                if (vk) {
+                    post(t, WM_KEYDOWN, vk, 1);
+                    post(t, WM_KEYUP, vk, (LPARAM)0xC0000001u);
+                }
+            } else if (ev.type == EV_KEY) {
                 struct wnd *t = focus_wnd && wnd_of(focus_wnd) && top_of(focus_wnd) == w ? focus_wnd : w;
                 unsigned c = ev.data, vk;
                 if (c == '\n' || c == '\r') c = '\r', vk = VK_RETURN;
@@ -839,7 +876,11 @@ static void pump_events(void)
             } else if (ev.type == EV_CLOSE) {
                 post(w, WM_CLOSE, 0, 0);
             } else if (ev.type >= EV_MOUSE_MOVE && ev.type <= EV_MOUSE_UP) {
-                struct wnd *t = capture ? capture : hit_test(w, ev.x, ev.y);
+                if (menu_mouse(w, ev.type, ev.x, ev.y))
+                    continue;               /* menu bar / open menu */
+                if (ev.y < w->menu_h && !capture)
+                    continue;
+                struct wnd *t = capture ? capture : hit_test(w, ev.x, ev.y - w->menu_h);
                 RECT s = surface_rect(t);
                 LPARAM lp = (LPARAM)((uint16_t)(ev.x - s.left) | ((uint32_t)(uint16_t)(ev.y - s.top) << 16));
                 unsigned msg = ev.type == EV_MOUSE_MOVE ? WM_MOUSEMOVE :
@@ -970,6 +1011,8 @@ static void destroy(struct wnd *w)
         focus_wnd = NULL;
     if (capture == w)
         capture = NULL;
+    if (menu_state_top() == w)
+        menu_state_clear();
     if (w->nova >= 0)
         sc(SYS_WIN_DESTROY, w->nova, 0, 0);
     w->nova = -1;
@@ -1010,10 +1053,14 @@ DLLEXPORT LRESULT WINAPI DefWindowProcA(HWND h, unsigned msg, WPARAM wp, LPARAM 
         return 0;
     }
     case WM_SETTEXT:
-        SetWindowTextA(h, (const char *)lp);
+        copy_str(w->text, (const char *)lp, sizeof(w->text));
+        invalidate(w, NULL, true);
         return 1;
     case WM_GETTEXT:
-        return GetWindowTextA(h, (char *)lp, (int)wp);
+        if (!wp)
+            return 0;
+        copy_str((char *)lp, w->text, (size_t)wp);
+        return (LRESULT)strlen((char *)lp);
     case WM_GETTEXTLENGTH:
         return (LRESULT)strlen(w->text);
     default:
@@ -1180,6 +1227,725 @@ static LRESULT WINAPI static_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     return DefWindowProcA(h, msg, wp, lp);
+}
+
+/* ------------------------------------------------------------ EDIT
+ *
+ * Single-line or ES_MULTILINE (lines end in "\r\n"). A caret, no
+ * selection: EM_SETSEL moves the caret to the end position, EM_GETSEL
+ * reports the caret as an empty selection. */
+
+#define ES_MULTILINE  0x0004
+#define EN_CHANGE     0x0300
+#define EM_GETSEL     0x00B0
+#define EM_SETSEL     0x00B1
+#define EM_REPLACESEL 0x00C2
+#define EM_LIMITTEXT  0x00C5
+#define EDIT_MAX      4096
+#define VK_END_  0x23
+#define VK_HOME_ 0x24
+#define VK_LEFT_ 0x25
+#define VK_UP_   0x26
+#define VK_RIGHT_ 0x27
+#define VK_DOWN_ 0x28
+#define VK_DELETE_ 0x2E
+
+struct edit {
+    char buf[EDIT_MAX];
+    int len, caret, limit, scroll_x, scroll_line;
+};
+
+static struct edit *edit_of(struct wnd *w) { return w ? (struct edit *)w->ctl : NULL; }
+static bool multiline(struct wnd *w) { return (w->style & ES_MULTILINE) != 0; }
+
+static void edit_changed(struct wnd *w)
+{
+    invalidate(w, NULL, true);
+    if (w->parent)
+        send(w->parent, WM_COMMAND, (WPARAM)((w->id & 0xFFFF) | (EN_CHANGE << 16)), (LPARAM)w);
+}
+
+static int line_start(struct edit *e, int pos)
+{
+    while (pos > 0 && e->buf[pos - 1] != '\n')
+        pos--;
+    return pos;
+}
+
+static int line_end(struct edit *e, int pos)
+{
+    while (pos < e->len && e->buf[pos] != '\r' && e->buf[pos] != '\n')
+        pos++;
+    return pos;
+}
+
+static int line_index(struct edit *e, int pos)
+{
+    int n = 0;
+    for (int i = 0; i < pos; i++)
+        n += e->buf[i] == '\n';
+    return n;
+}
+
+static void edit_insert(struct wnd *w, const char *t, int n)
+{
+    struct edit *e = edit_of(w);
+    if (e->len + n > e->limit)
+        n = e->limit - e->len;
+    if (n <= 0)
+        return;
+    for (int i = e->len - 1; i >= e->caret; i--)
+        e->buf[i + n] = e->buf[i];
+    memcpy(e->buf + e->caret, t, (size_t)n);
+    e->len += n;
+    e->caret += n;
+    e->buf[e->len] = 0;
+}
+
+static void edit_delete(struct edit *e, int at, int n)
+{
+    if (at < 0 || n <= 0 || at + n > e->len)
+        return;
+    for (int i = at; i + n <= e->len; i++)
+        e->buf[i] = e->buf[i + n];
+    e->len -= n;
+    if (e->caret > at)
+        e->caret = e->caret - n < at ? at : e->caret - n;
+}
+
+static void edit_set(struct wnd *w, const char *t)
+{
+    struct edit *e = edit_of(w);
+    int n = t ? (int)strlen(t) : 0;
+    if (n > e->limit)
+        n = e->limit;
+    memcpy(e->buf, t ? t : "", (size_t)n);
+    e->buf[n] = 0;
+    e->len = n;
+    e->caret = 0;
+    e->scroll_x = e->scroll_line = 0;
+}
+
+static void edit_paint(struct wnd *w)
+{
+    struct edit *e = edit_of(w);
+    PAINTSTRUCT ps;
+    HANDLE dc = BeginPaint(w, &ps);
+    RECT r;
+    GetClientRect(w, &r);
+    FillRect(dc, &r, (HANDLE)(ULONG_PTR)(5 + 1));
+    HANDLE border = CreateSolidBrush(focus_wnd == w ? 0xD77800 : 0x7A7A7A);
+    FrameRect(dc, &r, border);
+    DeleteObject(border);
+    SetBkMode(dc, 1);
+    SetTextColor(dc, 0x000000);
+    int cols = (int)(r.right - 6) / 8, rows = (int)(r.bottom - 4) / 16;
+    if (cols < 1) cols = 1;
+    if (rows < 1) rows = 1;
+    int cx, cy;
+    if (!multiline(w)) {
+        if (e->caret < e->scroll_x)
+            e->scroll_x = e->caret;
+        if (e->caret > e->scroll_x + cols)
+            e->scroll_x = e->caret - cols;
+        int y = (int)(r.bottom - 16) / 2;
+        int n = e->len - e->scroll_x;
+        TextOutA(dc, 3, y, e->buf + e->scroll_x, n < cols ? n : cols);
+        cx = 3 + (e->caret - e->scroll_x) * 8;
+        cy = y;
+    } else {
+        int cl = line_index(e, e->caret);
+        if (cl < e->scroll_line)
+            e->scroll_line = cl;
+        if (cl >= e->scroll_line + rows)
+            e->scroll_line = cl - rows + 1;
+        int pos = 0;
+        for (int l = 0; l < e->scroll_line; l++) {     /* skip the scrolled-off lines */
+            int end = line_end(e, pos);
+            if (end >= e->len) {
+                pos = e->len;
+                break;
+            }
+            pos = end + (e->buf[end] == '\r' ? 2 : 1);
+        }
+        for (int row = 0; row < rows && pos <= e->len; row++) {
+            int end = line_end(e, pos);
+            int n = end - pos;
+            TextOutA(dc, 3, 2 + row * 16, e->buf + pos, n < cols ? n : cols);
+            if (end >= e->len)
+                break;
+            pos = end + (e->buf[end] == '\r' ? 2 : 1);
+        }
+        cx = 3 + (e->caret - line_start(e, e->caret)) * 8;
+        cy = 2 + (cl - e->scroll_line) * 16;
+    }
+    if (focus_wnd == w)
+        PatBlt(dc, cx, cy, 1, 16, 0x00000042u);   /* the caret (BLACKNESS) */
+    EndPaint(w, &ps);
+}
+
+static void edit_key(struct wnd *w, unsigned vk)
+{
+    struct edit *e = edit_of(w);
+    int c = e->caret;
+    switch (vk) {
+    case VK_LEFT_:
+        if (c > 0)
+            c -= (c >= 2 && e->buf[c - 1] == '\n' && e->buf[c - 2] == '\r') ? 2 : 1;
+        break;
+    case VK_RIGHT_:
+        if (c < e->len)
+            c += (e->buf[c] == '\r' && c + 1 < e->len && e->buf[c + 1] == '\n') ? 2 : 1;
+        break;
+    case VK_HOME_:
+        c = multiline(w) ? line_start(e, c) : 0;
+        break;
+    case VK_END_:
+        c = multiline(w) ? line_end(e, c) : e->len;
+        break;
+    case VK_UP_:
+    case VK_DOWN_: {
+        if (!multiline(w))
+            return;
+        int col = c - line_start(e, c), start;
+        if (vk == VK_UP_) {
+            if (line_start(e, c) == 0)
+                return;
+            start = line_start(e, line_start(e, c) - 1);
+        } else {
+            int end = line_end(e, c);
+            if (end >= e->len)
+                return;
+            start = end + (e->buf[end] == '\r' ? 2 : 1);
+        }
+        int lend = line_end(e, start);
+        c = start + col < lend ? start + col : lend;
+        break;
+    }
+    case VK_DELETE_:
+        if (c < e->len) {
+            edit_delete(e, c, (e->buf[c] == '\r' && c + 1 < e->len && e->buf[c + 1] == '\n') ? 2 : 1);
+            edit_changed(w);
+        }
+        return;
+    default:
+        return;
+    }
+    e->caret = c;
+    invalidate(w, NULL, true);
+}
+
+static LRESULT WINAPI edit_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    struct wnd *w = wnd_of(h);
+    struct edit *e = edit_of(w);
+    if (!w)
+        return 0;
+    switch (msg) {
+    case WM_CREATE:
+        w->ctl = e = RtlAllocateHeap(heap(), HEAP_ZERO_MEMORY, sizeof(struct edit));
+        if (!e)
+            return -1;
+        e->limit = EDIT_MAX - 1;
+        edit_set(w, w->text);
+        return 0;
+    case WM_DESTROY:
+        RtlFreeHeap(heap(), 0, e);
+        w->ctl = NULL;
+        return 0;
+    case WM_PAINT:
+        edit_paint(w);
+        return 0;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        invalidate(w, NULL, true);
+        return 0;
+    case WM_LBUTTONDOWN: {
+        SetFocus(h);
+        int x = (int16_t)(lp & 0xFFFF), y = (int16_t)((lp >> 16) & 0xFFFF);
+        int pos = 0;
+        if (multiline(w)) {
+            int line = e->scroll_line + (y - 2) / 16;
+            for (int l = 0; l < line && pos < e->len; l++) {
+                int end = line_end(e, pos);
+                if (end >= e->len) { pos = end; break; }
+                pos = end + (e->buf[end] == '\r' ? 2 : 1);
+            }
+            pos = line_start(e, pos);
+        } else {
+            pos = e->scroll_x;
+        }
+        int col = (x - 3 + 4) / 8, lend = line_end(e, pos);
+        e->caret = pos + (col < 0 ? 0 : col) < lend ? pos + (col < 0 ? 0 : col) : lend;
+        invalidate(w, NULL, true);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        edit_key(w, (unsigned)wp);
+        return 0;
+    case WM_CHAR:
+        if (wp == '\b') {
+            if (e->caret > 0) {
+                int n = (e->caret >= 2 && e->buf[e->caret - 1] == '\n' && e->buf[e->caret - 2] == '\r') ? 2 : 1;
+                edit_delete(e, e->caret - n, n);
+                edit_changed(w);
+            }
+        } else if (wp == '\r') {
+            if (multiline(w)) {
+                edit_insert(w, "\r\n", 2);
+                edit_changed(w);
+            }
+        } else if (wp >= 0x20 && wp < 0x7F) {
+            char ch = (char)wp;
+            edit_insert(w, &ch, 1);
+            edit_changed(w);
+        }
+        return 0;
+    case WM_SETTEXT:
+        edit_set(w, (const char *)lp);
+        edit_changed(w);
+        return 1;
+    case WM_GETTEXT:
+        if (!wp)
+            return 0;
+        copy_str((char *)lp, e->buf, (size_t)wp);
+        return (LRESULT)strlen((char *)lp);
+    case WM_GETTEXTLENGTH:
+        return e->len;
+    case EM_GETSEL:
+        if (wp)
+            *(DWORD *)wp = (DWORD)e->caret;
+        if (lp)
+            *(DWORD *)lp = (DWORD)e->caret;
+        return (LRESULT)((e->caret & 0xFFFF) | ((e->caret & 0xFFFF) << 16));
+    case EM_SETSEL: {
+        int end = (int)(LONG)lp;
+        e->caret = end < 0 || end > e->len ? e->len : end;
+        invalidate(w, NULL, true);
+        return 0;
+    }
+    case EM_REPLACESEL:
+        if (lp) {
+            edit_insert(w, (const char *)lp, (int)strlen((const char *)lp));
+            edit_changed(w);
+        }
+        return 0;
+    case EM_LIMITTEXT:
+        e->limit = wp && wp < EDIT_MAX - 1 ? (int)wp : EDIT_MAX - 1;
+        return 0;
+    default:
+        return DefWindowProcA(h, msg, wp, lp);
+    }
+}
+
+/* ------------------------------------------------------------ menus
+ *
+ * The menu bar is a 20-pixel strip at the top of the window buffer; the
+ * client area starts below it. F10 opens the first menu, arrows move,
+ * Enter chooses, Esc closes; the mouse works on the bar and the open
+ * menu. A choice is posted as WM_COMMAND(id). No Alt accelerators. */
+
+#define MF_GRAYED    0x0001
+#define MF_DISABLED  0x0002
+#define MF_CHECKED   0x0008
+#define MF_POPUP     0x0010
+#define MF_SEPARATOR 0x0800
+#define MF_BYPOSITION 0x0400
+#define WM_INITMENU      0x0116
+#define WM_INITMENUPOPUP 0x0117
+#define MENU_MAGIC 0x4D454E55u              /* "MENU" */
+#define MENU_BAR_H 20
+
+struct mitem {
+    unsigned flags;
+    ULONG_PTR id;
+    char text[64];
+    struct menu *sub;
+};
+
+struct menu {
+    uint32_t magic;
+    int n;
+    struct mitem items[32];
+};
+
+static struct menu *menu_of(HANDLE h)
+{
+    struct menu *m = h;
+    return m && m->magic == MENU_MAGIC ? m : NULL;
+}
+
+static HANDLE menu_new(void)
+{
+    struct menu *m = RtlAllocateHeap(heap(), HEAP_ZERO_MEMORY, sizeof(*m));
+    if (m)
+        m->magic = MENU_MAGIC;
+    return m;
+}
+
+DLLEXPORT HANDLE WINAPI CreateMenu(void) { return menu_new(); }
+DLLEXPORT HANDLE WINAPI CreatePopupMenu(void) { return menu_new(); }
+
+DLLEXPORT BOOL WINAPI AppendMenuA(HANDLE hm, unsigned flags, ULONG_PTR id, const char *text)
+{
+    struct menu *m = menu_of(hm);
+    if (!m || m->n >= 32)
+        return 0;
+    struct mitem *it = &m->items[m->n];
+    memset(it, 0, sizeof(*it));
+    it->flags = flags;
+    if (flags & MF_POPUP) {
+        it->sub = menu_of((HANDLE)id);
+        if (!it->sub)
+            return 0;
+    } else {
+        it->id = id;
+    }
+    if (!(flags & MF_SEPARATOR))
+        copy_str(it->text, text, sizeof(it->text));
+    m->n++;
+    return 1;
+}
+
+DLLEXPORT BOOL WINAPI AppendMenuW(HANDLE hm, unsigned flags, ULONG_PTR id, const WCHAR *text)
+{
+    char a[64];
+    w_to_a(text, a, sizeof(a));
+    return AppendMenuA(hm, flags, id, (flags & MF_SEPARATOR) ? NULL : a);
+}
+
+DLLEXPORT HANDLE WINAPI GetSubMenu(HANDLE hm, int pos)
+{
+    struct menu *m = menu_of(hm);
+    return m && pos >= 0 && pos < m->n ? m->items[pos].sub : NULL;
+}
+
+static struct mitem *find_item(struct menu *m, unsigned what, unsigned flags)
+{
+    if (!m)
+        return NULL;
+    if (flags & MF_BYPOSITION)
+        return what < (unsigned)m->n ? &m->items[what] : NULL;
+    for (int i = 0; i < m->n; i++) {
+        if (!m->items[i].sub && m->items[i].id == what && !(m->items[i].flags & MF_SEPARATOR))
+            return &m->items[i];
+        struct mitem *r = find_item(m->items[i].sub, what, flags);
+        if (r)
+            return r;
+    }
+    return NULL;
+}
+
+DLLEXPORT BOOL WINAPI EnableMenuItem(HANDLE hm, unsigned what, unsigned flags)
+{
+    struct mitem *it = find_item(menu_of(hm), what, flags);
+    if (!it)
+        return -1;
+    BOOL old = it->flags & (MF_GRAYED | MF_DISABLED);
+    it->flags = (it->flags & ~(MF_GRAYED | MF_DISABLED)) | (flags & (MF_GRAYED | MF_DISABLED));
+    return old;
+}
+
+DLLEXPORT DWORD WINAPI CheckMenuItem(HANDLE hm, unsigned what, unsigned flags)
+{
+    struct mitem *it = find_item(menu_of(hm), what, flags);
+    if (!it)
+        return (DWORD)-1;
+    DWORD old = it->flags & MF_CHECKED;
+    it->flags = (it->flags & ~MF_CHECKED) | (flags & MF_CHECKED);
+    return old;
+}
+
+DLLEXPORT BOOL WINAPI DestroyMenu(HANDLE hm)
+{
+    struct menu *m = menu_of(hm);
+    if (!m)
+        return 0;
+    for (int i = 0; i < m->n; i++)
+        if (m->items[i].sub)
+            DestroyMenu(m->items[i].sub);
+    m->magic = 0;
+    RtlFreeHeap(heap(), 0, m);
+    return 1;
+}
+
+static struct {
+    struct wnd *top;
+    int bar, item;
+    bool open;
+} ms;
+
+static struct wnd *menu_state_top(void) { return ms.open ? ms.top : NULL; }
+static void menu_state_clear(void) { ms.open = false; ms.top = NULL; }
+
+static int label_len(const char *t)
+{
+    int n = 0;
+    for (; *t; t++)
+        n += *t != '&';
+    return n;
+}
+
+static void label_out(HANDLE dc, int x, int y, const char *t)
+{
+    char buf[64];
+    int n = 0;
+    for (; *t && n < 63; t++)
+        if (*t != '&')
+            buf[n++] = *t;
+    TextOutA(dc, x, y, buf, n);
+}
+
+static int bar_x(struct menu *m, int index)
+{
+    int x = 4;
+    for (int i = 0; i < index && i < m->n; i++)
+        x += label_len(m->items[i].text) * 8 + 16;
+    return x;
+}
+
+static int popup_width(struct menu *m)
+{
+    int w = 0;
+    for (int i = 0; i < m->n; i++)
+        w = label_len(m->items[i].text) > w ? label_len(m->items[i].text) : w;
+    return w * 8 + 48;
+}
+
+static int item_y(struct menu *m, int index)
+{
+    int y = 2;
+    for (int i = 0; i < index; i++)
+        y += (m->items[i].flags & MF_SEPARATOR) ? 8 : 20;
+    return y;
+}
+
+static void menu_draw(struct wnd *top)
+{
+    struct menu *m = top->menu;
+    HANDLE dc = NovaGdiCreateSurfaceDC(top->px, top->buf_w, top->buf_h, top->buf_w, 0, 0, NULL);
+    if (!dc)
+        return;
+    RECT bar = { 0, 0, top->buf_w, MENU_BAR_H };
+    FillRect(dc, &bar, (HANDLE)(ULONG_PTR)(15 + 1));
+    SetBkMode(dc, 1);
+    bool open = ms.open && ms.top == top;
+    for (int i = 0; i < m->n; i++) {
+        int x = bar_x(m, i), wdt = label_len(m->items[i].text) * 8 + 16;
+        if (open && i == ms.bar) {
+            HANDLE hl = CreateSolidBrush(0xFFE8CC);          /* light blue (BGR) */
+            RECT r = { x, 0, x + wdt, MENU_BAR_H };
+            FillRect(dc, &r, hl);
+            DeleteObject(hl);
+        }
+        SetTextColor(dc, (m->items[i].flags & MF_GRAYED) ? 0x6D6D6D : 0x000000);
+        label_out(dc, x + 8, 2, m->items[i].text);
+    }
+    struct menu *sub = open && ms.bar < m->n ? m->items[ms.bar].sub : NULL;
+    if (sub) {
+        int x = bar_x(m, ms.bar), y = MENU_BAR_H, wdt = popup_width(sub), hgt = item_y(sub, sub->n) + 2;
+        RECT r = { x, y, x + wdt, y + hgt };
+        FillRect(dc, &r, (HANDLE)(ULONG_PTR)(15 + 1));
+        HANDLE border = CreateSolidBrush(0xA0A0A0);
+        FrameRect(dc, &r, border);
+        DeleteObject(border);
+        for (int i = 0; i < sub->n; i++) {
+            struct mitem *it = &sub->items[i];
+            int iy = y + item_y(sub, i);
+            if (it->flags & MF_SEPARATOR) {
+                RECT line = { x + 4, iy + 3, x + wdt - 4, iy + 4 };
+                FillRect(dc, &line, border = CreateSolidBrush(0xC0C0C0));
+                DeleteObject(border);
+                continue;
+            }
+            if (i == ms.item) {
+                HANDLE hl = CreateSolidBrush(0xF7C991);
+                RECT hr = { x + 2, iy, x + wdt - 2, iy + 20 };
+                FillRect(dc, &hr, hl);
+                DeleteObject(hl);
+            }
+            SetTextColor(dc, (it->flags & MF_GRAYED) ? 0x6D6D6D : 0x000000);
+            if (it->flags & MF_CHECKED)
+                TextOutA(dc, x + 8, iy + 2, "*", 1);
+            label_out(dc, x + 24, iy + 2, it->text);
+        }
+    }
+    DeleteDC(dc);
+}
+
+static bool selectable(struct mitem *it) { return !(it->flags & (MF_SEPARATOR | MF_GRAYED | MF_DISABLED)); }
+
+static int first_item(struct menu *sub)
+{
+    for (int i = 0; sub && i < sub->n; i++)
+        if (selectable(&sub->items[i]))
+            return i;
+    return -1;
+}
+
+static void menu_open(struct wnd *top, int bar)
+{
+    struct menu *m = top->menu;
+    if (!ms.open)
+        send(top, WM_INITMENU, (WPARAM)m, 0);
+    ms.top = top;
+    ms.bar = bar;
+    ms.open = true;
+    struct menu *sub = m->items[bar].sub;
+    ms.item = first_item(sub);
+    if (sub)
+        send(top, WM_INITMENUPOPUP, (WPARAM)sub, (LPARAM)bar);
+    present(top);
+}
+
+static void menu_close(void)
+{
+    struct wnd *top = ms.top;
+    ms.open = false;
+    if (top && wnd_of(top)) {
+        invalidate(top, NULL, true);        /* repaint what the menu covered */
+        present(top);
+    }
+}
+
+static void menu_choose(struct wnd *top, struct mitem *it)
+{
+    if (!it || !selectable(it) || it->sub)
+        return;
+    menu_close();
+    post(top, WM_COMMAND, (WPARAM)(it->id & 0xFFFF), 0);
+}
+
+#define K_UP 0x80
+#define K_DOWN 0x81
+#define K_LEFT 0x82
+#define K_RIGHT 0x83
+#define K_F10 0x99
+
+static bool menu_key(struct wnd *top, unsigned key)
+{
+    struct menu *m = top->menu;
+    if (!ms.open || ms.top != top) {
+        if (key == K_F10 && m && m->n) {
+            menu_open(top, 0);
+            return true;
+        }
+        return false;
+    }
+    struct menu *sub = m->items[ms.bar].sub;
+    switch (key) {
+    case 27:
+    case K_F10:
+        menu_close();
+        break;
+    case K_LEFT:
+    case K_RIGHT:
+        menu_open(top, (ms.bar + (key == K_RIGHT ? 1 : m->n - 1)) % m->n);
+        break;
+    case K_UP:
+    case K_DOWN:
+        if (sub && ms.item >= 0) {
+            int i = ms.item;
+            for (int k = 0; k < sub->n; k++) {
+                i = (i + (key == K_DOWN ? 1 : sub->n - 1)) % sub->n;
+                if (selectable(&sub->items[i]))
+                    break;
+            }
+            ms.item = i;
+            present(top);
+        }
+        break;
+    case '\n':
+    case '\r':
+        if (sub)
+            menu_choose(top, ms.item >= 0 ? &sub->items[ms.item] : NULL);
+        else
+            menu_choose(top, &m->items[ms.bar]);   /* a command directly on the bar */
+        break;
+    default:
+        break;                              /* swallowed while the menu is open */
+    }
+    return true;
+}
+
+static bool menu_mouse(struct wnd *top, unsigned type, int x, int y)
+{
+    struct menu *m = top->menu;
+    if (!m)
+        return false;
+    int bar = -1;
+    if (y >= 0 && y < MENU_BAR_H)
+        for (int i = 0; i < m->n; i++)
+            if (x >= bar_x(m, i) && x < bar_x(m, i) + label_len(m->items[i].text) * 8 + 16)
+                bar = i;
+    if (!ms.open || ms.top != top) {
+        if (type == EV_MOUSE_DOWN && bar >= 0) {
+            if (m->items[bar].sub)
+                menu_open(top, bar);
+            else
+                menu_choose(top, &m->items[bar]);
+            return true;
+        }
+        return y < MENU_BAR_H;
+    }
+    struct menu *sub = m->items[ms.bar].sub;
+    int px = bar_x(m, ms.bar), item = -1;
+    if (sub && x >= px && x < px + popup_width(sub) && y >= MENU_BAR_H)
+        for (int i = 0; i < sub->n; i++) {
+            int iy = MENU_BAR_H + item_y(sub, i);
+            if (y >= iy && y < iy + ((sub->items[i].flags & MF_SEPARATOR) ? 8 : 20))
+                item = i;
+        }
+    if (type == EV_MOUSE_MOVE) {
+        if (item >= 0 && selectable(&sub->items[item]) && item != ms.item) {
+            ms.item = item;
+            present(top);
+        }
+        return true;
+    }
+    if (type != EV_MOUSE_DOWN)
+        return true;
+    if (item >= 0)
+        menu_choose(top, &sub->items[item]);
+    else if (bar >= 0 && bar != ms.bar)
+        menu_open(top, bar);
+    else
+        menu_close();
+    return true;
+}
+
+DLLEXPORT BOOL WINAPI SetMenu(HWND h, HANDLE hm)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w || w->parent || (hm && !menu_of(hm)))
+        return 0;
+    if (ms.open && ms.top == w)
+        menu_close();
+    w->menu = menu_of(hm);
+    int mh = w->menu ? MENU_BAR_H : 0;
+    if (mh != w->menu_h) {                  /* the client area shrinks or grows */
+        w->menu_h = mh;
+        w->rect.bottom = w->buf_h - mh;
+        send(w, WM_SIZE, 0, (LPARAM)(w->rect.right | ((LPARAM)w->rect.bottom << 16)));
+        invalidate(w, NULL, true);
+    }
+    present(w);
+    return 1;
+}
+
+DLLEXPORT HANDLE WINAPI GetMenu(HWND h)
+{
+    struct wnd *w = wnd_of(h);
+    return w ? w->menu : NULL;
+}
+
+DLLEXPORT BOOL WINAPI DrawMenuBar(HWND h)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w || !w->menu)
+        return 0;
+    present(w);
+    return 1;
 }
 
 /* ------------------------------------------------------------ MessageBox */

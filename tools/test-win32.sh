@@ -23,6 +23,17 @@ M+=";sendkey b;sleep 0.3;sendkey spc;wait wingui: button clicked"
 M+=";sleep 0.5;screendump $OUT/wingui.ppm;sleep 0.5"
 M+=";sendkey m;wait MessageBoxA(\"wingui\");sleep 0.5;sendkey ret;wait message box returned"
 M+=";sendkey q;wait wingui: message loop ended"
+# 9.3: EDIT controls and menus, by key presses (arrows, Home/End, Delete, F10).
+M+=";$(type_cmd 'run winedit.exe');wait winedit: ready;sleep 0.3"
+M+=";sendkey n;sendkey o;sendkey v;sendkey a;sendkey spc;sendkey 9;sendkey left;sendkey left"
+M+=";sendkey x;sendkey home;sendkey minus;sendkey end;sendkey backspace;sendkey left;sendkey delete"
+M+=";wait winedit: edit1 ="
+M+=";sendkey a;sendkey b;sendkey ret;sendkey c;sendkey d;sendkey up;sendkey left;sendkey x"
+M+=";sendkey down;sendkey end;sendkey e;wait winedit: edit2 ="
+M+=";sendkey f10;wait winedit: popup 0;sleep 0.3;screendump $OUT/winedit.ppm;sendkey ret;wait menu: Hello"
+M+=";sendkey f10;sendkey right;sendkey down;sendkey ret;wait menu: Check"
+M+=";sendkey f10;sendkey left;sendkey ret;wait menu: About"
+M+=";sendkey f10;sendkey esc;sleep 0.3;sendkey f10;sendkey down;sendkey ret;wait winedit: done"
 [ -f build/apps/msvcrt.dll ] && M+=";$(type_cmd 'run wincrt.exe');wait wincrt: done"
 [ -f build/apps/ucrtbase.dll ] && M+=";$(type_cmd 'run winucrt.exe');wait winucrt: atexit"
 
@@ -106,6 +117,29 @@ print(f"  screenshot: green {green}, pink {pink}, blue {blue} pixels")
 sys.exit(0 if green > 12000 and pink > 12000 and blue > 300 else 1)
 PY
 then echo "  ok: wingui's GDI drawing is on the screen"; else echo "  MISSING: wingui drawing on screen"; fail=1; fi
+check "winedit: ready"
+check "winedit: edit1 = -novax"
+check "winedit: edit2 = axb\\r\\ncde"
+check "winedit: popup 0"
+check "winedit: menu: Hello"
+check "winedit: popup 1"
+check "winedit: menu: Check"
+check "winedit: popup 2"
+check "winedit: menu: About"
+check "winedit: menu: Exit"
+check "winedit: done"
+grep -q "must not happen" "$LOG" && { echo "  FAIL: a grayed menu item was chosen"; fail=1; }
+if [ -f "$OUT/winedit.ppm" ] && python3 - "$OUT/winedit.ppm" <<'PY'
+import sys
+d = open(sys.argv[1], 'rb').read()
+parts = d.split(b'\n', 3)
+w, h = map(int, parts[1].split())
+px = parts[3]
+hl = sum(1 for i in range(0, w * h * 3, 3) if px[i:i + 3] == bytes((0x91, 0xC9, 0xF7)))
+print(f"  screenshot: {hl} pixels of the highlighted menu item")
+sys.exit(0 if hl > 1000 else 1)
+PY
+then echo "  ok: the open menu is on the screen"; else echo "  MISSING: open menu on screen"; fail=1; fi
 grep -q "winseh: FAILED" "$LOG" && { grep "winseh: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -q "winthread: FAILED" "$LOG" && { grep "winthread: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -q "windll: FAILED" "$LOG" && { grep "windll: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }

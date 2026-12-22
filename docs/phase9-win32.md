@@ -4,6 +4,8 @@
 |---|---|
 | 9.1 Wine'ning `ucrtbase.dll` i (UCRT) + API set nomlari | ✅ |
 | 9.2 GUI: o'z `user32.dll` / `gdi32.dll` (NovaOS oyna API'si ustida) | ✅ |
+| 9.3 Maxsus tugmalar, `EDIT` control, menyular | ✅ |
+| 9.4 Resurslar: `LoadString`, dialoglar (`DialogBox`) | rejada |
 
 ## Nega Wine'ning `user32`/`gdi32` i emas
 
@@ -86,8 +88,53 @@ o'rtasiga tushardi — bitta `write` ga o'tkazildi.
 
 Bitta GUI thread; oyna joyini kompozitor tanlaydi (`CreateWindow` ning
 x, y si e'tiborsiz, `GetWindowRect` joyni bilmaydi); `TranslateMessage`
-hech narsa qilmaydi (NovaOS belgini o'zi beradi); maxsus tugmalar (strelkalar,
-F1…) yo'q; menyular, resurslardan dialoglar, scroll bar, edit control,
-clipboard, region/path, boshqa shriftlar va ROP'lar yo'q; sichqoncha
+hech narsa qilmaydi (NovaOS belgini o'zi beradi); resurslardan dialoglar,
+scroll bar, clipboard, region/path, boshqa shriftlar va ROP'lar yo'q; sichqoncha
 yo'li testda faqat kod darajasida (QEMU'ning nisbiy sichqonchasi bilan
 aniq nuqtaga bosish ishonchsiz).
+
+## 9.3 Maxsus tugmalar, `EDIT`, menyular
+
+### Kernel: klaviatura
+
+PS/2 drayveri endi `E0` prefiksli kulrang tugmalarni (strelkalar,
+Home/End, Delete, PgUp/PgDn, Insert, keypad Enter) va F1–F12 ni, USB HID
+drayveri esa mos usage kodlarini ham uzatadi. Ular umumiy belgi
+navbatiga ≥ 0x80 kodlar bilan kiradi (`KEY_UP` … `KEY_F1+n`,
+`nova/keyboard.h`), Esc (27) ham endi tashlanmaydi. Shell ularni
+e'tiborsiz qoldiradi; foydalanuvchi oynalari ularni `EV_KEY` da oladi.
+
+### user32
+
+- Maxsus tugmalar → `VK_UP/DOWN/LEFT/RIGHT/HOME/END/DELETE/PRIOR/NEXT/
+  INSERT/F1…F12`, faqat `WM_KEYDOWN/WM_KEYUP` (Windows'dagidek `WM_CHAR`
+  siz).
+- `EDIT` control: bir qatorli (gorizontal scroll) va `ES_MULTILINE`
+  (`\r\n` qatorlar, vertikal scroll, Up/Down ustunni saqlaydi); caret,
+  Backspace/Delete, strelkalar, Home/End, sichqoncha bilan caret,
+  `EN_CHANGE`, `WM_SETTEXT/GETTEXT`, `EM_GETSEL/SETSEL/REPLACESEL/
+  LIMITTEXT`. `SetWindowText`/`GetWindowText` endi xabar orqali
+  (Windows'dagidek), shuning uchun EDIT o'z buferini beradi. Tanlash
+  (selection) yo'q.
+- Menyular: `CreateMenu`, `CreatePopupMenu`, `AppendMenuA/W` (string,
+  popup, separator, grayed, checked), `SetMenu`, `GetMenu`, `GetSubMenu`,
+  `EnableMenuItem`, `CheckMenuItem`, `DrawMenuBar`, `DestroyMenu`. Menyu
+  qatori oyna buferining yuqorisidagi 20 px — client maydon undan
+  pastda boshlanadi. F10 ochadi, strelkalar yuradi (separator va grayed
+  o'tkazib yuboriladi), Enter tanlaydi, Esc yopadi; sichqoncha bilan ham.
+  `WM_INITMENU`, `WM_INITMENUPOPUP`, tanlov → `WM_COMMAND(id)`.
+
+### Test — `winedit.exe`
+
+Haqiqiy tugma bosishlar bilan: bir qatorli EDIT'da `nova 9`, ← ←, `x`,
+Home, `-`, End, Backspace, ←, Delete → `-novax`; ko'p qatorlida `ab`,
+Enter, `cd`, ↑, ←, `x`, ↓, End, `e` → `axb\r\ncde`; F10 → File/Hello;
+F10 → → ↓ (grayed o'tkaziladi) → Check; F10 ← → About; F10 Esc, F10 ↓
+Enter → Exit. Ochiq menyuning ekran rasmi tekshiriladi (ajratilgan
+element rangi ~1600 piksel). Birinchi urinishda o'tdi; KVM va TCG.
+
+### Cheklovlar
+
+Alt bilan tezkor tugmalar (`&File` → Alt+F) va accelerator jadvallari
+yo'q (klaviatura drayveri Alt/Ctrl kombinatsiyalarini hali uzatmaydi);
+EDIT'da tanlash, clipboard, undo yo'q.

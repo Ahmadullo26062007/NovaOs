@@ -93,7 +93,23 @@ static void keyboard_irq(void)
         extended = false;
         if (code == SC_LCTRL)        /* right Ctrl */
             ctrl = !release;
-        return;                      /* arrows etc.: not handled yet */
+        if (release)
+            return;
+        switch (code) {              /* the grey keys of set 1 (E0 xx) */
+        case 0x48: keyboard_push_char((char)KEY_UP); break;
+        case 0x50: keyboard_push_char((char)KEY_DOWN); break;
+        case 0x4B: keyboard_push_char((char)KEY_LEFT); break;
+        case 0x4D: keyboard_push_char((char)KEY_RIGHT); break;
+        case 0x47: keyboard_push_char((char)KEY_HOME); break;
+        case 0x4F: keyboard_push_char((char)KEY_END); break;
+        case 0x53: keyboard_push_char((char)KEY_DELETE); break;
+        case 0x49: keyboard_push_char((char)KEY_PGUP); break;
+        case 0x51: keyboard_push_char((char)KEY_PGDN); break;
+        case 0x52: keyboard_push_char((char)KEY_INSERT); break;
+        case 0x1C: keyboard_push_char('\n'); break;   /* keypad Enter */
+        default: break;
+        }
+        return;
     }
 
     switch (code) {
@@ -103,7 +119,17 @@ static void keyboard_irq(void)
     case SC_CAPS:   if (!release) caps = !caps; return;
     default: break;
     }
-    if (release || code >= sizeof(normal))
+    if (release)
+        return;
+    if (code >= 0x3B && code <= 0x44) {          /* F1..F10 */
+        keyboard_push_char((char)(KEY_F1 + code - 0x3B));
+        return;
+    }
+    if (code == 0x57 || code == 0x58) {          /* F11, F12 */
+        keyboard_push_char((char)(KEY_F1 + 10 + code - 0x57));
+        return;
+    }
+    if (code >= sizeof(normal))
         return;
 
     bool shift = shift_l || shift_r;
@@ -112,7 +138,7 @@ static void keyboard_irq(void)
         c = (char)(c - 'a' + 'A');
     else if (c >= 'A' && c <= 'Z' && caps)
         c = (char)(c - 'A' + 'a');
-    if (!c || c == 27)
+    if (!c)
         return;
     if (ctrl)
         return;                      /* Ctrl shortcuts: later phases */
