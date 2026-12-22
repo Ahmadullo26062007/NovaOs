@@ -207,6 +207,28 @@ $(BUILD_DIR)/apps/%.exe: $(WIN_DIR)/%.obj $(WIN_IMPLIBS)
 	    /dynamicbase /out:$@ $< $(filter %.lib %.res,$^)
 	@echo "  EXE     $@"
 
+# Programs built with the mingw-w64 GCC toolchain (Phase 9.5), unchanged:
+# mingw's own CRT start-up code, msvcrt.dll, libgcc/libstdc++ (static).
+# Nothing NovaOS-specific is used; they are optional (no mingw, no tests).
+MINGW_CC  ?= $(shell command -v x86_64-w64-mingw32-gcc 2>/dev/null)
+MINGW_CXX ?= $(shell command -v x86_64-w64-mingw32-g++ 2>/dev/null)
+MINGW_C_EXES   := $(if $(MINGW_CC),$(patsubst userspace/mingw/%.c,$(BUILD_DIR)/apps/%.exe,$(wildcard userspace/mingw/*.c)))
+MINGW_CXX_EXES := $(if $(MINGW_CXX),$(patsubst userspace/mingw/%.cpp,$(BUILD_DIR)/apps/%.exe,$(wildcard userspace/mingw/*.cpp)))
+MINGW_CFLAGS := -O2 -Wall -Wextra -Werror -s
+$(BUILD_DIR)/apps/mggui.exe: MINGW_LDFLAGS := -mwindows
+
+$(MINGW_C_EXES): $(BUILD_DIR)/apps/%.exe: userspace/mingw/%.c
+	@mkdir -p $(dir $@)
+	$(Q)$(MINGW_CC) $(MINGW_CFLAGS) $< -o $@ $(MINGW_LDFLAGS)
+	@echo "  EXE     $@ (mingw)"
+
+$(MINGW_CXX_EXES): $(BUILD_DIR)/apps/%.exe: userspace/mingw/%.cpp
+	@mkdir -p $(dir $@)
+	$(Q)$(MINGW_CXX) $(MINGW_CFLAGS) -static $< -o $@ $(MINGW_LDFLAGS)
+	@echo "  EXE     $@ (mingw, C++)"
+
+WIN_EXES += $(if $(WIN_EXES),$(MINGW_C_EXES) $(MINGW_CXX_EXES))
+
 # The NovaOS Windows DLLs (Phase 8.5): real PE32+ DLLs, no C runtime.
 # lld-link writes each DLL's import library next to its objects.
 WIN_DLL_NAMES := ntdll kernel32 gdi32 user32 wintest
@@ -230,7 +252,8 @@ $(BUILD_DIR)/apps/ntdll.dll: $(NTDLL_OBJS)
 	@echo "  DLL     $@"
 
 KERNEL32_OBJS := $(WIN_DIR)/dll/kernel32.obj $(WIN_DIR)/dll/kernel32_env.obj \
-    $(WIN_DIR)/dll/kernel32_file.obj $(WIN_DIR)/dll/kernel32_res.obj
+    $(WIN_DIR)/dll/kernel32_file.obj $(WIN_DIR)/dll/kernel32_res.obj \
+    $(WIN_DIR)/dll/kernel32_misc.obj
 $(BUILD_DIR)/apps/kernel32.dll: $(KERNEL32_OBJS) userspace/windll/kernel32.def $(WIN_DIR)/ntdll.lib
 	@mkdir -p $(dir $@)
 	$(Q)$(LLD_LINK) /nologo /dll /nodefaultlib /entry:DllMain /dynamicbase \

@@ -41,6 +41,16 @@ M+=";sleep 0.4;screendump $OUT/windlg.ppm;sendkey ret;wait opening dialog 2;wait
 M+=";sleep 0.3;sendkey esc;wait windlg: done"
 [ -f build/apps/msvcrt.dll ] && M+=";$(type_cmd 'run wincrt.exe');wait wincrt: done"
 [ -f build/apps/ucrtbase.dll ] && M+=";$(type_cmd 'run winucrt.exe');wait winucrt: atexit"
+# 9.5: programs built with the mingw-w64 GCC toolchain (only if it was there).
+MINGW=0
+[ -f build/apps/mgcrt.exe ] && [ -f build/apps/msvcrt.dll ] && MINGW=1
+if [ $MINGW = 1 ]; then
+    M+=";$(type_cmd 'run mgcrt.exe alpha 42');wait mgcrt: all;wait 'winrun' exited"
+    M+=";$(type_cmd 'run mgcpp.exe');wait mgcpp: all;wait 'winrun' exited"
+    M+=";$(type_cmd 'run mggui.exe');wait mggui: ready;sleep 0.3;sendkey spc;wait clicks: 1"
+    M+=";sendkey spc;wait clicks: 2;sleep 0.3;screendump $OUT/mggui.ppm"
+    M+=";sendkey f10;sleep 0.3;sendkey ret;wait mggui: message loop ended"
+fi
 
 QEMU_EXTRA="-smp 4" MON_CMDS="$M" SETTLE=0.5 tools/qemu-test.sh uefi "$ISO" "$OUT" "desktop started"
 
@@ -154,6 +164,40 @@ for want in "LoadStringA(1)" "LoadStringA(17), second block" "missing string -> 
 done
 grep -q "windlg: FAILED" "$LOG" && { grep "windlg: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 check "[wm    ] created 'NovaOS dialog' at"
+if [ $MINGW = 1 ]; then
+    check "mgcrt: built by mingw-w64 GCC"
+    check "mgcrt: ok: argc = 3, argv[1] = alpha, argv[2] = 42"
+    check "mgcrt: ok: pseudo relocations (_sys_nerr)"
+    check "mgcrt: ok: condition variables: consumed sum = 20100"
+    check "mgcrt: ok: 3 threads: event + semaphore + recursive mutex"
+    check "mgcrt: all 27 checks passed"
+    grep -q "mgcrt: FAILED" "$LOG" && { grep "mgcrt: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
+    check "mgcpp: built by mingw-w64 g++"
+    check "mgcpp: ok: caught ParseError(\"not a number: forty\"), 6 destructors ran"
+    check "mgcpp: all 9 checks passed"
+    grep -q "mgcpp: FAILED" "$LOG" && { grep "mgcpp: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
+    check "mggui: ready (1)"
+    check "mggui: button -> edit says \"clicks: 2\""
+    check "mggui: File > Exit (2 clicks)"
+    check "mggui: message loop ended, exit code 2"
+    check "'winrun' exited with code 2"
+    if [ -f "$OUT/mggui.ppm" ] && python3 - "$OUT/mggui.ppm" <<'PY'
+import sys
+d = open(sys.argv[1], 'rb').read()
+parts = d.split(b'\n', 3)
+w, h = map(int, parts[1].split())
+px = parts[3]
+def count(rgb):
+    c = bytes(rgb)
+    return sum(1 for i in range(0, w * h * 3, 3) if px[i:i + 3] == c)
+teal, yellow = count((16, 128, 128)), count((250, 200, 30))
+print(f"  screenshot: teal {teal}, yellow {yellow} pixels")
+sys.exit(0 if teal > 25000 and yellow > 500 else 1)
+PY
+    then echo "  ok: mggui's drawing is on the screen"; else echo "  MISSING: mggui drawing on screen"; fail=1; fi
+else
+    echo "  skip: mingw programs (x86_64-w64-mingw32-gcc or Wine's msvcrt.dll not installed)"
+fi
 grep -q "winseh: FAILED" "$LOG" && { grep "winseh: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -q "winthread: FAILED" "$LOG" && { grep "winthread: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -q "windll: FAILED" "$LOG" && { grep "windll: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }

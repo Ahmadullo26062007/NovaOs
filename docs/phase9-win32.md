@@ -175,3 +175,88 @@ Dialog shrifti e'tiborsiz (har doim 8x16); `DWLP_MSGRESULT` yo'q; dialog
 menyulari, ikonlar/kursorlar/bitmap resurslari (`LoadIcon/LoadBitmap`
 haqiqiy rasm bilan) yo'q; ListBox/ComboBox/ScrollBar elementlari yo'q;
 Shift+Tab yo'q (klaviatura drayveri Shift+Tab ni alohida bermaydi).
+
+## 9.5 mingw-w64 bilan yig'ilgan dasturlar
+
+Endi NovaOS'da Windows uchun boshqa toolchain — Debian'ning `mingw-w64` GCC 13 si —
+bilan yig'ilgan dasturlar ham ishlaydi. Ularni yig'ish uchun oddiy buyruq ishlatiladi
+(`x86_64-w64-mingw32-gcc`/`g++`) va NovaOS'ga xos hech narsa qo'shilmaydi.
+Bu dasturlar quyidagilarni ishlatadi:
+
+- mingw'ning o'z start-up kodi (`mainCRTStartup`/`WinMainCRTStartup`, TLS callback'lar, pseudo-relocation);
+- Wine'ning `msvcrt.dll` i;
+- C++ uchun `-static` bilan ichiga qo'shilgan `libstdc++` va `libgcc`.
+
+Makefile: `userspace/mingw/*.c|*.cpp` → `build/apps/<nom>.exe`. Agar mingw o'rnatilmagan
+bo'lsa, bu dasturlar yig'ilmaydi va test ularni `skip` qiladi.
+
+### Yangi qismlar
+
+**Kernel**
+- `SYS_VMQUERY` (34): manzildan boshlab bir xil holatdagi sahifalar ketma-ketligini qaytaradi
+  (`struct nova_vmregion`). Ma'lumot `vmm_space_query()` orqali page table'dan o'qiladi.
+- Shell: `run x.exe a b` — argumentlar endi `winrun` ga uzatiladi. Ular dasturning
+  buyruq qatoriga tushadi (`GetCommandLine`, `argv`).
+
+**ntdll**
+- `NtQueryVirtualMemory`: `MEM_IMAGE`/`MEM_PRIVATE`/`MEM_FREE`, `AllocationBase`.
+- `NtProtectVirtualMemory`: eski himoyani qaytaradi. W^X sababli `PAGE_EXECUTE_READWRITE`
+  `PAGE_READWRITE` ga aylanadi.
+- SRW lock'lar (`RtlAcquireSRWLock*` va boshqalar) va condition variable'lar
+  (`RtlSleepConditionVariableCS/SRW`, `RtlWake(All)ConditionVariable`) — futex ustida.
+- Event, mutex va semaphore obyektlari: `NtCreateEvent/Mutant/Semaphore`, `NtSet/ResetEvent`,
+  `NtReleaseMutant/Semaphore`.
+- `NtWaitForMultipleObjects` (all/any).
+- `NtQueryInformationThread` yangi thread'ning id'sini darhol qaytaradi. Oldin u TEB hali
+  to'ldirilmagan bo'lsa 0 qaytarishi mumkin edi.
+
+**kernel32**
+- Xotira: `VirtualQuery`, `VirtualProtect`, `Local*`/`Global*`.
+- Thread'lar va kutish: `GetThreadId`, `SleepConditionVariableCS/SRW`, `WaitForMultipleObjects(Ex)`,
+  `WaitForSingleObjectEx`.
+- Sinxronizatsiya obyektlari: `CreateEvent(Ex)A/W`, `Set/ResetEvent`, `CreateMutexA/W`, `ReleaseMutex`,
+  `CreateSemaphore(Ex)A/W`, `ReleaseSemaphore`.
+- Matn: `IsDBCSLeadByte(Ex)`, `FormatMessageA/W` (tizim xabarlari jadvali, `%1`, `%2!d!`,
+  `%n`, `ALLOCATE_BUFFER`, `ARGUMENT_ARRAY`).
+- Forward eksportlar ntdll'ga: SRW lock'lar va condition variable'lar.
+
+**user32**
+- `CreateWindowEx` top-level oyna uchun `hMenu` ni menyu qatori sifatida o'rnatadi.
+
+### Testlar (`tools/test-win32.sh`)
+
+| Dastur | Nimani tekshiradi | Natija |
+|---|---|---|
+| `mgcrt.exe alpha 42` (C) | `argv`; pseudo-relocation (`_sys_nerr`); `printf`/matematika; `FormatMessage`; o'z `.exe` faylini `fopen`; `VirtualQuery`/`VirtualProtect`; `LocalAlloc`; `_beginthreadex` va critical section; producer/consumer (condition variable'lar); SRW lock (yozuvchi va o'quvchilar); event, semaphore va rekursiv mutex 3 thread bilan; `WaitForMultipleObjects` (all/any) | 27/27 |
+| `mgcpp.exe` (C++, `-static`) | exception'lar: 6 kadr orqali, destructor'lar bilan; `std::out_of_range`, ichma-ich throw, `catch (...)`, `unique_ptr`. GCC'ning SEH unwinder'i NovaOS'ning `RtlUnwindEx`/`RtlVirtualUnwind` ustida ishlaydi. Shuningdek `std::map`, `std::sort`, `ostringstream` | 9/9 |
+| `mggui.exe` (`-mwindows`, `WinMain`) | `RegisterClassEx`, menyuli oyna, BUTTON va EDIT, timer, GDI (`FillRect`, `Ellipse`, `TextOut`). Klaviatura: bo'shliq tugmani 2 marta bosadi, F10 + Enter → File > Exit, chiqish kodi 2. Ekran rasmida rang piksellari sanaladi | o'tdi |
+
+Hammasi KVM'da (4 marta) va TCG'da o'tdi.
+
+### Topilgan va tuzatilgan xatolar
+
+- **`CreateEvent`/`CreateMutex`/`CreateSemaphore` doim NULL qaytarardi.** Sabab:
+  `created(NtCreateEvent(&h, ...), h)` chaqiruvida argumentlar tartibi aniqlanmagan,
+  shuning uchun `h` Nt chaqiruvidan oldin o'qilgan. Tuzatish: `h` ko'rsatkich orqali uzatiladi.
+- **`FormatMessage` doim xato berardi.** Sabab: bufer `RtlReAllocateHeap(NULL)` bilan
+  ochilardi, Windows'da ham bu xato. Tuzatish: birinchi marta `RtlAllocateHeap` ishlatiladi.
+- **`GetThreadId` ba'zida 0 qaytarardi.** Sabab: poyga — yangi thread o'z TEB'idagi id'ni
+  hali yozmagan bo'lardi.
+- **Log qatorlari kernel log'i bilan aralashib ketardi.** Sabab: mingw'ning `printf` i belgilarni
+  birma-bir `fputc` qiladi, buferlanmagan konsolda esa bu har bir belgi uchun alohida
+  `write` degani. Bu xato emas, Windows'da ham shunday. Tuzatish: test dasturlari
+  `setvbuf(_IOFBF)` + `fflush` ishlatadi.
+
+### Cheklovlar
+
+- **Obyekt nomlari:** e'tiborga olinadi, lekin bo'lishilmaydi. Har bir `Create*` yangi obyekt
+  yaratadi va `ERROR_ALREADY_EXISTS` hech qachon qaytmaydi.
+- **Thread'ni kutish:** bir nechta obyektga kutishda ular orasida thread bo'lsa, holat
+  5 ms'da bir tekshiriladi.
+- **Mutex:** abandoned holati yo'q.
+- **Absolute timeout:** yo'q (RTC yo'q).
+- **SRW lock:** adolatsiz — o'quvchilar yozuvchini kuttirib qo'yishi mumkin.
+- **`FormatMessage`:** `FROM_HMODULE` (message table) yo'q.
+- **`PAGE_EXECUTE_READWRITE`:** `RW` beradi, sahifa execute huquqini yo'qotadi.
+- **`std::thread`:** yo'q — Debian'ning `-win32` thread modelida u yo'q. Posix varianti
+  winpthreads bilan sinalmagan.

@@ -488,3 +488,21 @@ bool vmm_space_mapped(struct address_space *as, uint64_t virt)
 {
     return user_leaf(as, virt) != NULL;
 }
+
+/* Permissions of one user page: -1 if it holds no frame, else VMM_NONE,
+ * or VMM_WRITE / VMM_EXEC / 0 (read-only) as set by vmm_space_map/protect. */
+int vmm_space_query(struct address_space *as, uint64_t virt)
+{
+    uint64_t f = spin_lock_irqsave(&vmm_lock);
+    uint64_t *pte = user_leaf(as, ALIGN_DOWN(virt, PAGE_SIZE));
+    int r = -1;
+    if (pte) {
+        uint64_t e = *pte;
+        if (!(e & PTE_P))
+            r = VMM_NONE;
+        else
+            r = ((e & PTE_W) ? VMM_WRITE : 0) | ((nx_enabled && !(e & PTE_NX)) ? VMM_EXEC : 0);
+    }
+    spin_unlock_irqrestore(&vmm_lock, f);
+    return r;
+}

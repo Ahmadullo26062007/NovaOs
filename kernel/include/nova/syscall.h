@@ -44,7 +44,18 @@
 #define SYS_SET_GS      32  /* set_gs(base): user GS base of this thread  */
 #define SYS_SET_EXC_HANDLER 33  /* set_exc_handler(entry): user CPU faults go
                                     to entry(struct nova_exception *) (rdi)   */
-#define SYS_COUNT    34
+#define SYS_VMQUERY     34  /* vmquery(addr, struct nova_vmregion *): pages
+                                    from addr with the same state           */
+#define SYS_COUNT    35
+
+/* SYS_VMQUERY result: the run of pages starting at the page of addr that
+ * share one state (scanned up to NOVA_VMQUERY_MAX bytes). */
+struct nova_vmregion {
+    uint64_t base, size;
+    uint32_t mapped;        /* 0: no memory there */
+    uint32_t prot;          /* MPROT_* bits; 0 = no access */
+};
+#define NOVA_VMQUERY_MAX (64ull << 20)
 
 /* Pushed on the user stack when a CPU exception in user mode is delivered
  * to the process's handler (instead of killing the process). */

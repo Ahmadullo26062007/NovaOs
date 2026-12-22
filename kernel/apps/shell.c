@@ -322,7 +322,7 @@ static void run_command(const char *cmd)
             if (prog[0] == '/' ? vfs_stat(prog, &st) != 0 : !program_find(prog))
                 pid = -2;
             else
-                pid = process_spawn_arg("winrun", prog);
+                pid = process_spawn_arg("winrun", cmd + 4);   /* "x.exe args" */
         } else {
             pid = process_spawn_arg(prog, arg);
         }

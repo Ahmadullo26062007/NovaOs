@@ -428,6 +428,27 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
             ? 0 : -E_INVAL;
         break;
     }
+    case SYS_VMQUERY: {
+        uint64_t base = f->rdi & ~0xFFFull;
+        struct nova_vmregion out = { .base = base };
+        if (base >= VMM_USER_TOP || !vmm_space_check(p->as, f->rsi, sizeof(out), true)) {
+            r = -E_FAULT;
+            break;
+        }
+        int first = vmm_space_query(p->as, base);
+        uint64_t end = base;
+        do
+            end += 0x1000;
+        while (end < VMM_USER_TOP && end - base < NOVA_VMQUERY_MAX &&
+               vmm_space_query(p->as, end) == first);
+        out.size = end - base;
+        out.mapped = first >= 0;
+        if (first >= 0 && !(first & VMM_NONE))
+            out.prot = MPROT_READ | ((first & VMM_WRITE) ? MPROT_WRITE : 0) |
+                       ((first & VMM_EXEC) ? MPROT_EXEC : 0);
+        r = copy_to_user(f->rsi, &out, sizeof(out)) ? -E_FAULT : 0;
+        break;
+    }
     case SYS_THREAD_CREATE:
         r = process_thread_create(p, f->rdi, f->rsi, f->rdx);
         break;

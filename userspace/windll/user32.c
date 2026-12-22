@@ -364,6 +364,9 @@ static void builtin_classes(void)
     register_class("#32770", dialog_proc, (HANDLE)(ULONG_PTR)(15 + 1));   /* dialogs */
 }
 
+static bool menu_attach(struct wnd *w, HANDLE hm);
+#define MENU_BAR_H 20
+
 DLLEXPORT HWND WINAPI CreateWindowExA(DWORD exstyle, const char *cls_name, const char *title,
                                       DWORD style, int x, int y, int width, int height,
                                       HWND parent_h, HANDLE menu, HANDLE inst, void *param)
@@ -413,6 +416,12 @@ DLLEXPORT HWND WINAPI CreateWindowExA(DWORD exstyle, const char *cls_name, const
         }
         w->nova = (int)nova;
         focus_wnd = w;                      /* the compositor focuses new windows */
+        /* A top-level window's hMenu is its menu bar (taken from the
+         * window's height, like the caption, so the client area shrinks). */
+        if (menu && menu_attach(w, menu)) {
+            w->menu_h = MENU_BAR_H;
+            w->rect.bottom = ch > MENU_BAR_H + 16 ? ch - MENU_BAR_H : 16;
+        }
     }
     w->next_all = all_windows;
     all_windows = w;
@@ -1623,7 +1632,6 @@ static LRESULT WINAPI edit_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
 #define WM_INITMENU      0x0116
 #define WM_INITMENUPOPUP 0x0117
 #define MENU_MAGIC 0x4D454E55u              /* "MENU" */
-#define MENU_BAR_H 20
 
 struct mitem {
     unsigned flags;
@@ -1642,6 +1650,12 @@ static struct menu *menu_of(HANDLE h)
 {
     struct menu *m = h;
     return m && m->magic == MENU_MAGIC ? m : NULL;
+}
+
+static bool menu_attach(struct wnd *w, HANDLE hm)
+{
+    w->menu = menu_of(hm);
+    return w->menu != NULL;
 }
 
 static HANDLE menu_new(void)

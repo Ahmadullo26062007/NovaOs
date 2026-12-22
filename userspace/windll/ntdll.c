@@ -105,7 +105,10 @@ DLLEXPORT ULONG NTAPI RtlNtStatusToDosError(NTSTATUS s)
     case STATUS_INVALID_PARAMETER:
     case STATUS_INVALID_PAGE_PROTECTION: return ERROR_INVALID_PARAMETER;
     case STATUS_CONFLICTING_ADDRESSES:
-    case STATUS_MEMORY_NOT_ALLOCATED:   return ERROR_INVALID_ADDRESS;
+    case STATUS_MEMORY_NOT_ALLOCATED:
+    case STATUS_INVALID_ADDRESS:        return ERROR_INVALID_ADDRESS;
+    case 0xC0000046:                    return 288;    /* MUTANT_NOT_OWNED: ERROR_NOT_OWNER */
+    case 0xC0000047:                    return 298;    /* SEMAPHORE_LIMIT: ERROR_TOO_MANY_POSTS */
     case STATUS_DLL_NOT_FOUND:          return ERROR_MOD_NOT_FOUND;
     case STATUS_PROCEDURE_NOT_FOUND:    return ERROR_PROC_NOT_FOUND;
     case STATUS_INVALID_IMAGE_FORMAT:   return ERROR_BAD_EXE_FORMAT;
@@ -353,6 +356,102 @@ DLLEXPORT NTSTATUS NTAPI NtFreeVirtualMemory(HANDLE process, PVOID *base, PSIZE_
     return STATUS_SUCCESS;
 }
 
+DLLEXPORT PVOID NTAPI RtlPcToFileHeader(PVOID pc, PVOID *base);
+
+/* MEMORY_BASIC_INFORMATION from the kernel's page tables (SYS_VMQUERY).
+ * NovaOS has no reserved-but-uncommitted state: pages are either backed
+ * (MEM_COMMIT) or not there (MEM_FREE). */
+static ULONG nt_prot(uint32_t prot)
+{
+    if (!(prot & PROT_R))
+        return PAGE_NOACCESS;
+    if (prot & PROT_X)
+        return PAGE_EXECUTE_READ;
+    return (prot & PROT_W) ? PAGE_READWRITE : PAGE_READONLY;
+}
+
+DLLEXPORT NTSTATUS NTAPI NtQueryVirtualMemory(HANDLE process, PVOID addr, ULONG cls,
+                                              PVOID info, SIZE_T len, PSIZE_T ret)
+{
+    if (process != NtCurrentProcess())
+        return STATUS_INVALID_HANDLE;
+    if (cls != 0)                                     /* MemoryBasicInformation */
+        return STATUS_INVALID_PARAMETER;
+    if (len < sizeof(MEMORY_BASIC_INFORMATION))
+        return STATUS_INFO_LENGTH_MISMATCH;
+    struct nova_vmregion r;
+    if (sc(SYS_VMQUERY, (int64_t)addr, (int64_t)&r, 0, 0) < 0)
+        return STATUS_INVALID_PARAMETER;
+    MEMORY_BASIC_INFORMATION *m = info;
+    m->BaseAddress = (PVOID)r.base;
+    m->RegionSize = r.size;
+    m->PartitionId = 0;
+    if (!r.mapped) {
+        m->AllocationBase = NULL;
+        m->AllocationProtect = 0;
+        m->State = MEM_FREE;
+        m->Protect = PAGE_NOACCESS;
+        m->Type = 0;
+    } else {
+        ULONG_PTR alloc = r.base;
+        m->Type = MEM_IMAGE;
+        lock(&vm_lock);
+        for (int i = 0; i < MAX_VM; i++)
+            if (vm_table[i].base && r.base >= vm_table[i].base &&
+                r.base < vm_table[i].base + vm_table[i].size) {
+                alloc = vm_table[i].base;
+                m->Type = MEM_PRIVATE;
+                if (r.base + r.size > alloc + vm_table[i].size)
+                    m->RegionSize = alloc + vm_table[i].size - r.base;
+                break;
+            }
+        unlock(&vm_lock);
+        if (m->Type == MEM_IMAGE) {
+            PVOID mod;
+            if (RtlPcToFileHeader((PVOID)r.base, &mod))
+                alloc = (ULONG_PTR)mod;
+            else
+                m->Type = MEM_PRIVATE;
+        }
+        m->AllocationBase = (PVOID)alloc;
+        m->AllocationProtect = PAGE_EXECUTE_READ;
+        m->State = MEM_COMMIT;
+        m->Protect = nt_prot(r.prot);
+    }
+    if (ret)
+        *ret = sizeof(*m);
+    return STATUS_SUCCESS;
+}
+
+/* W^X: NovaOS never maps a page writable and executable at once, so
+ * PAGE_EXECUTE_READWRITE / WRITECOPY become PAGE_READWRITE (the pages lose
+ * execute until protected back). This is what mingw's pseudo-relocation
+ * code asks for while it patches .rdata / .data. */
+DLLEXPORT NTSTATUS NTAPI NtProtectVirtualMemory(HANDLE process, PVOID *base, PSIZE_T size,
+                                                ULONG protect, ULONG *old)
+{
+    if (process != NtCurrentProcess())
+        return STATUS_INVALID_HANDLE;
+    if (protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY ||
+        protect == PAGE_WRITECOPY)
+        protect = PAGE_READWRITE;
+    int64_t prot;
+    if (!win_prot(protect, &prot))
+        return STATUS_INVALID_PAGE_PROTECTION;
+    ULONG_PTR addr = (ULONG_PTR)*base & ~(PAGE - 1);
+    SIZE_T len = (((ULONG_PTR)*base + *size + PAGE - 1) & ~(PAGE - 1)) - addr;
+    struct nova_vmregion r;
+    if (sc(SYS_VMQUERY, (int64_t)addr, (int64_t)&r, 0, 0) < 0 || !r.mapped)
+        return STATUS_INVALID_ADDRESS;
+    if (sc(SYS_MPROTECT, (int64_t)addr, (int64_t)len, prot, 0) < 0)
+        return STATUS_INVALID_ADDRESS;
+    if (old)
+        *old = nt_prot(r.prot);
+    *base = (PVOID)addr;
+    *size = len;
+    return STATUS_SUCCESS;
+}
+
 static void *vm_alloc(SIZE_T bytes)
 {
     PVOID base = NULL;
@@ -556,14 +655,15 @@ DLLEXPORT PVOID NTAPI RtlDestroyHeap(HANDLE handle)
 
 /* ------------------------------------------------------------ handles
  *
- * Kernel objects of this process (so far: threads). Handle values are
+ * Kernel objects of this process: threads, files, events, mutexes and
+ * semaphores. Handle values are
  * multiples of 4 from 0x2000 up, like on Windows they are small numbers;
  * the console handles 0x1000-0x1002 and the pseudo handles -1/-2 are
  * separate. */
 
 #define MAX_HANDLES 256
 #define HANDLE_BASE 0x2000u
-enum { H_FREE, H_THREAD, H_FILE };
+enum { H_FREE, H_THREAD, H_FILE, H_EVENT, H_MUTEX, H_SEMAPHORE };
 static struct { int type; void *obj; } handles[MAX_HANDLES];
 static volatile int handle_lock;
 
@@ -597,6 +697,21 @@ static void *handle_get(HANDLE h, int type)
     lock(&handle_lock);
     if (i >= 0 && handles[i].type == type)
         obj = handles[i].obj;
+    unlock(&handle_lock);
+    return obj;
+}
+
+/* Object and type of a handle (H_FREE if it is not valid). */
+static void *handle_lookup(HANDLE h, int *type)
+{
+    int i = handle_index(h);
+    void *obj = NULL;
+    *type = H_FREE;
+    lock(&handle_lock);
+    if (i >= 0 && handles[i].type != H_FREE) {
+        *type = handles[i].type;
+        obj = handles[i].obj;
+    }
     unlock(&handle_lock);
     return obj;
 }
@@ -971,13 +1086,70 @@ DLLEXPORT NTSTATUS NTAPI RtlCreateUserThread(HANDLE process, PVOID sd, BOOLEAN s
     return STATUS_SUCCESS;
 }
 
-/* timeout: NULL = infinite, negative = relative (100 ns units). */
-DLLEXPORT NTSTATUS NTAPI NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, LARGE_INTEGER *timeout)
+/* ------------------------------------------------------------ waits
+ *
+ * Events, mutexes and semaphores live in this process (names are accepted
+ * but not shared: every Create makes a new object). Every state change
+ * bumps sync_seq and wakes its futex; a waiter re-checks its objects under
+ * sync_lock, so WaitForMultipleObjects(bWaitAll) takes all of them at once.
+ * Thread handles are signalled by the kernel through their own `done`
+ * word: a wait on one thread sleeps on that word, a wait on several
+ * objects that include a thread re-checks every 5 ms. */
+
+struct nova_event { int manual, signaled; };
+struct nova_mutex { HANDLE owner; LONG count; };
+struct nova_semaphore { LONG count, max; };
+
+static volatile uint32_t sync_seq;
+static volatile int sync_lock;
+
+static void sync_changed(void)
 {
-    (void)alertable;
-    struct nova_thread *t = handle_get(h, H_THREAD);
-    if (!t)
-        return STATUS_INVALID_HANDLE;
+    __atomic_add_fetch(&sync_seq, 1, __ATOMIC_SEQ_CST);
+    sc(SYS_FUTEX, (int64_t)&sync_seq, FUTEX_WAKE, 0x7FFFFFFF, 0);
+}
+
+static HANDLE current_tid(void);
+
+/* Under sync_lock. */
+static bool obj_ready(int type, void *o)
+{
+    switch (type) {
+    case H_THREAD:    return __atomic_load_n(&((struct nova_thread *)o)->done, __ATOMIC_ACQUIRE);
+    case H_EVENT:     return ((struct nova_event *)o)->signaled;
+    case H_MUTEX:     return !((struct nova_mutex *)o)->owner ||
+                             ((struct nova_mutex *)o)->owner == current_tid();
+    case H_SEMAPHORE: return ((struct nova_semaphore *)o)->count > 0;
+    default:          return false;
+    }
+}
+
+static void obj_take(int type, void *o)
+{
+    if (type == H_EVENT && !((struct nova_event *)o)->manual)
+        ((struct nova_event *)o)->signaled = 0;
+    else if (type == H_MUTEX) {
+        ((struct nova_mutex *)o)->owner = current_tid();
+        ((struct nova_mutex *)o)->count++;
+    } else if (type == H_SEMAPHORE)
+        ((struct nova_semaphore *)o)->count--;
+}
+
+#define MAXIMUM_WAIT_OBJECTS 64
+
+static NTSTATUS wait_objects(ULONG n, const HANDLE *hs, bool all, const LARGE_INTEGER *timeout)
+{
+    if (n == 0 || n > MAXIMUM_WAIT_OBJECTS)
+        return STATUS_INVALID_PARAMETER;
+    int types[MAXIMUM_WAIT_OBJECTS];
+    void *objs[MAXIMUM_WAIT_OBJECTS];
+    bool has_thread = false;
+    for (ULONG i = 0; i < n; i++) {
+        objs[i] = handle_lookup(hs[i], &types[i]);
+        if (types[i] == H_FREE || types[i] == H_FILE)
+            return STATUS_INVALID_HANDLE;
+        has_thread |= types[i] == H_THREAD;
+    }
     int64_t ms = -1;
     if (timeout) {
         if (timeout->QuadPart > 0)
@@ -985,15 +1157,165 @@ DLLEXPORT NTSTATUS NTAPI NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, LARG
         ms = (-timeout->QuadPart + 9999) / 10000;
     }
     int64_t start = sc(SYS_UPTIME, 0, 0, 0, 0);
-    while (!__atomic_load_n(&t->done, __ATOMIC_ACQUIRE)) {
+    for (;;) {
+        uint32_t seq = __atomic_load_n(&sync_seq, __ATOMIC_SEQ_CST);
+        long got = -1;
+        lock(&sync_lock);
+        if (all) {
+            bool ok = true;
+            for (ULONG i = 0; i < n && ok; i++)
+                ok = obj_ready(types[i], objs[i]);
+            if (ok) {
+                for (ULONG i = 0; i < n; i++)
+                    obj_take(types[i], objs[i]);
+                got = 0;
+            }
+        } else {
+            for (ULONG i = 0; i < n && got < 0; i++)
+                if (obj_ready(types[i], objs[i])) {
+                    obj_take(types[i], objs[i]);
+                    got = (long)i;
+                }
+        }
+        unlock(&sync_lock);
+        if (got >= 0)
+            return (NTSTATUS)(STATUS_SUCCESS + got);   /* STATUS_WAIT_0 + i */
         int64_t left = 0;                            /* 0 = no timeout */
         if (ms >= 0) {
             left = ms - (sc(SYS_UPTIME, 0, 0, 0, 0) - start);
             if (left <= 0)
                 return STATUS_TIMEOUT;
         }
-        sc(SYS_FUTEX, (int64_t)&t->done, FUTEX_WAIT, 0, left);
+        if (n == 1 && has_thread) {
+            sc(SYS_FUTEX, (int64_t)&((struct nova_thread *)objs[0])->done, FUTEX_WAIT, 0, left);
+        } else {
+            if (has_thread && (left == 0 || left > 5))
+                left = 5;
+            sc(SYS_FUTEX, (int64_t)&sync_seq, FUTEX_WAIT, seq, left);
+        }
     }
+}
+
+DLLEXPORT NTSTATUS NTAPI NtWaitForSingleObject(HANDLE h, BOOLEAN alertable, LARGE_INTEGER *timeout)
+{
+    (void)alertable;
+    return wait_objects(1, &h, true, timeout);
+}
+
+DLLEXPORT NTSTATUS NTAPI NtWaitForMultipleObjects(ULONG n, const HANDLE *hs, ULONG wait_any,
+                                                  BOOLEAN alertable, LARGE_INTEGER *timeout)
+{
+    (void)alertable;
+    return wait_objects(n, hs, !wait_any, timeout);
+}
+
+static NTSTATUS new_object(HANDLE *out, int type, void *o)
+{
+    if (!o)
+        return STATUS_NO_MEMORY;
+    *out = handle_new(type, o);
+    if (!*out) {
+        RtlFreeHeap(peb->ProcessHeap, 0, o);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* type: 0 = NotificationEvent (manual reset), 1 = SynchronizationEvent. */
+DLLEXPORT NTSTATUS NTAPI NtCreateEvent(HANDLE *out, ULONG access, PVOID oa, ULONG type,
+                                       BOOLEAN initial)
+{
+    (void)access; (void)oa;
+    struct nova_event *e = RtlAllocateHeap(peb->ProcessHeap, 0, sizeof(*e));
+    if (e) {
+        e->manual = type == 0;
+        e->signaled = initial != 0;
+    }
+    return new_object(out, H_EVENT, e);
+}
+
+static NTSTATUS event_set(HANDLE h, LONG *prev, int value)
+{
+    struct nova_event *e = handle_get(h, H_EVENT);
+    if (!e)
+        return STATUS_INVALID_HANDLE;
+    lock(&sync_lock);
+    if (prev)
+        *prev = e->signaled;
+    e->signaled = value;
+    unlock(&sync_lock);
+    if (value)
+        sync_changed();
+    return STATUS_SUCCESS;
+}
+
+DLLEXPORT NTSTATUS NTAPI NtSetEvent(HANDLE h, LONG *prev) { return event_set(h, prev, 1); }
+DLLEXPORT NTSTATUS NTAPI NtResetEvent(HANDLE h, LONG *prev) { return event_set(h, prev, 0); }
+
+DLLEXPORT NTSTATUS NTAPI NtCreateMutant(HANDLE *out, ULONG access, PVOID oa, BOOLEAN owned)
+{
+    (void)access; (void)oa;
+    struct nova_mutex *m = RtlAllocateHeap(peb->ProcessHeap, 0, sizeof(*m));
+    if (m) {
+        m->owner = owned ? current_tid() : NULL;
+        m->count = owned ? 1 : 0;
+    }
+    return new_object(out, H_MUTEX, m);
+}
+
+#define STATUS_MUTANT_NOT_OWNED         ((NTSTATUS)0xC0000046)
+#define STATUS_SEMAPHORE_LIMIT_EXCEEDED ((NTSTATUS)0xC0000047)
+
+DLLEXPORT NTSTATUS NTAPI NtReleaseMutant(HANDLE h, LONG *prev)
+{
+    struct nova_mutex *m = handle_get(h, H_MUTEX);
+    if (!m)
+        return STATUS_INVALID_HANDLE;
+    lock(&sync_lock);
+    if (m->owner != current_tid()) {
+        unlock(&sync_lock);
+        return STATUS_MUTANT_NOT_OWNED;
+    }
+    if (prev)
+        *prev = 1 - m->count;                        /* Windows: <= 0 while owned */
+    if (--m->count == 0)
+        m->owner = NULL;
+    bool freed = m->count == 0;
+    unlock(&sync_lock);
+    if (freed)
+        sync_changed();
+    return STATUS_SUCCESS;
+}
+
+DLLEXPORT NTSTATUS NTAPI NtCreateSemaphore(HANDLE *out, ULONG access, PVOID oa, LONG initial,
+                                           LONG max)
+{
+    (void)access; (void)oa;
+    if (max <= 0 || initial < 0 || initial > max)
+        return STATUS_INVALID_PARAMETER;
+    struct nova_semaphore *sm = RtlAllocateHeap(peb->ProcessHeap, 0, sizeof(*sm));
+    if (sm) {
+        sm->count = initial;
+        sm->max = max;
+    }
+    return new_object(out, H_SEMAPHORE, sm);
+}
+
+DLLEXPORT NTSTATUS NTAPI NtReleaseSemaphore(HANDLE h, ULONG count, ULONG *prev)
+{
+    struct nova_semaphore *sm = handle_get(h, H_SEMAPHORE);
+    if (!sm)
+        return STATUS_INVALID_HANDLE;
+    lock(&sync_lock);
+    if (count == 0 || (int64_t)sm->count + count > sm->max) {
+        unlock(&sync_lock);
+        return count ? STATUS_SEMAPHORE_LIMIT_EXCEEDED : STATUS_INVALID_PARAMETER;
+    }
+    if (prev)
+        *prev = (ULONG)sm->count;
+    sm->count += (LONG)count;
+    unlock(&sync_lock);
+    sync_changed();
     return STATUS_SUCCESS;
 }
 
@@ -1013,6 +1335,8 @@ DLLEXPORT NTSTATUS NTAPI NtClose(HANDLE h)
         ((struct nova_thread *)obj)->closed = 1;
         reap_threads();
     }
+    if (type == H_EVENT || type == H_MUTEX || type == H_SEMAPHORE)
+        RtlFreeHeap(peb->ProcessHeap, 0, obj);
     return STATUS_SUCCESS;
 }
 
@@ -1026,6 +1350,7 @@ DLLEXPORT NTSTATUS NTAPI NtQueryInformationThread(HANDLE h, ULONG cls, PVOID inf
     THREAD_BASIC_INFORMATION *tbi = info;
     memset(tbi, 0, sizeof(*tbi));
     TEB *teb;
+    ULONG tid = 0;
     if (h == NtCurrentThread()) {
         teb = nova_teb();
         tbi->ExitStatus = STATUS_PENDING;
@@ -1034,11 +1359,14 @@ DLLEXPORT NTSTATUS NTAPI NtQueryInformationThread(HANDLE h, ULONG cls, PVOID inf
         if (!t)
             return STATUS_INVALID_HANDLE;
         teb = t->teb;
+        tid = t->tid;
         tbi->ExitStatus = __atomic_load_n(&t->done, __ATOMIC_ACQUIRE) ? t->exit_status
                                                                       : STATUS_PENDING;
     }
     tbi->TebBaseAddress = teb;
     tbi->ClientId = teb->ClientId;
+    if (tid)                                         /* the new thread may not have */
+        tbi->ClientId.UniqueThread = (HANDLE)(ULONG_PTR)tid;   /* set its TEB's yet */
     tbi->AffinityMask = 1;
     tbi->Priority = tbi->BasePriority = 8;
     if (ret_len)
@@ -1250,6 +1578,148 @@ DLLEXPORT NTSTATUS NTAPI RtlLeaveCriticalSection(RTL_CRITICAL_SECTION *cs)
     if (__atomic_exchange_n(&cs->LockCount, -1, __ATOMIC_RELEASE) == 1)
         sc(SYS_FUTEX, (int64_t)&cs->LockCount, FUTEX_WAKE, 1, 0);
     return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------ SRW locks,
+ * condition variables (Vista+; mingw's libstdc++ and winpthreads use them).
+ *
+ * Both are one pointer-sized word, zero = initial state, as on Windows.
+ * SRW lock: the low 32 bits are the futex word (0 free, SRW_WRITER held
+ * exclusively, else the number of readers), the high 32 bits count
+ * sleeping threads. Readers may starve a writer (no fairness).
+ * Condition variable: the low 32 bits are a wake sequence number. */
+
+#define SRW_WRITER 0x80000000u
+
+typedef struct { volatile uint32_t state, waiters; } nova_srw;
+typedef struct { volatile uint32_t seq, pad; } nova_cv;
+
+/* Futex wait with an NT timeout (NULL = forever, negative = relative 100ns
+ * units; absolute times are treated as relative). -110 on timeout. */
+static int64_t futex_wait_nt(volatile uint32_t *w, uint32_t v, const LARGE_INTEGER *timeout)
+{
+    int64_t ms = 0;
+    if (timeout) {
+        int64_t t = timeout->QuadPart < 0 ? -timeout->QuadPart : timeout->QuadPart;
+        ms = (t + 9999) / 10000;
+        if (ms == 0)
+            return -110;
+    }
+    return sc(SYS_FUTEX, (int64_t)w, FUTEX_WAIT, v, ms);
+}
+
+DLLEXPORT void NTAPI RtlInitializeSRWLock(PVOID l) { *(volatile uint64_t *)l = 0; }
+
+DLLEXPORT BOOLEAN NTAPI RtlTryAcquireSRWLockExclusive(PVOID l)
+{
+    uint32_t z = 0;
+    return __atomic_compare_exchange_n(&((nova_srw *)l)->state, &z, SRW_WRITER, false,
+                                       __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+DLLEXPORT BOOLEAN NTAPI RtlTryAcquireSRWLockShared(PVOID l)
+{
+    nova_srw *s = l;
+    uint32_t v = __atomic_load_n(&s->state, __ATOMIC_SEQ_CST);
+    while (!(v & SRW_WRITER))
+        if (__atomic_compare_exchange_n(&s->state, &v, v + 1, false, __ATOMIC_SEQ_CST,
+                                        __ATOMIC_SEQ_CST))
+            return 1;
+    return 0;
+}
+
+DLLEXPORT void NTAPI RtlAcquireSRWLockExclusive(PVOID l)
+{
+    nova_srw *s = l;
+    while (!RtlTryAcquireSRWLockExclusive(l)) {
+        __atomic_add_fetch(&s->waiters, 1, __ATOMIC_SEQ_CST);
+        uint32_t v = __atomic_load_n(&s->state, __ATOMIC_SEQ_CST);
+        if (v)
+            sc(SYS_FUTEX, (int64_t)&s->state, FUTEX_WAIT, v, 0);
+        __atomic_sub_fetch(&s->waiters, 1, __ATOMIC_SEQ_CST);
+    }
+}
+
+DLLEXPORT void NTAPI RtlAcquireSRWLockShared(PVOID l)
+{
+    nova_srw *s = l;
+    while (!RtlTryAcquireSRWLockShared(l)) {
+        __atomic_add_fetch(&s->waiters, 1, __ATOMIC_SEQ_CST);
+        uint32_t v = __atomic_load_n(&s->state, __ATOMIC_SEQ_CST);
+        if (v & SRW_WRITER)
+            sc(SYS_FUTEX, (int64_t)&s->state, FUTEX_WAIT, v, 0);
+        __atomic_sub_fetch(&s->waiters, 1, __ATOMIC_SEQ_CST);
+    }
+}
+
+static void srw_wake(nova_srw *s)
+{
+    if (__atomic_load_n(&s->waiters, __ATOMIC_SEQ_CST))
+        sc(SYS_FUTEX, (int64_t)&s->state, FUTEX_WAKE, 0x7FFFFFFF, 0);
+}
+
+DLLEXPORT void NTAPI RtlReleaseSRWLockExclusive(PVOID l)
+{
+    __atomic_store_n(&((nova_srw *)l)->state, 0, __ATOMIC_SEQ_CST);
+    srw_wake(l);
+}
+
+DLLEXPORT void NTAPI RtlReleaseSRWLockShared(PVOID l)
+{
+    if (__atomic_sub_fetch(&((nova_srw *)l)->state, 1, __ATOMIC_SEQ_CST) == 0)
+        srw_wake(l);
+}
+
+DLLEXPORT void NTAPI RtlInitializeConditionVariable(PVOID cv) { *(volatile uint64_t *)cv = 0; }
+
+DLLEXPORT void NTAPI RtlWakeConditionVariable(PVOID cv)
+{
+    nova_cv *c = cv;
+    __atomic_add_fetch(&c->seq, 1, __ATOMIC_SEQ_CST);
+    sc(SYS_FUTEX, (int64_t)&c->seq, FUTEX_WAKE, 1, 0);
+}
+
+DLLEXPORT void NTAPI RtlWakeAllConditionVariable(PVOID cv)
+{
+    nova_cv *c = cv;
+    __atomic_add_fetch(&c->seq, 1, __ATOMIC_SEQ_CST);
+    sc(SYS_FUTEX, (int64_t)&c->seq, FUTEX_WAKE, 0x7FFFFFFF, 0);
+}
+
+/* The lock is released and taken again around the wait (a recursively
+ * held critical section is fully released, as on Windows). */
+DLLEXPORT NTSTATUS NTAPI RtlSleepConditionVariableCS(PVOID cv, RTL_CRITICAL_SECTION *cs,
+                                                     const LARGE_INTEGER *timeout)
+{
+    nova_cv *c = cv;
+    uint32_t seq = __atomic_load_n(&c->seq, __ATOMIC_SEQ_CST);
+    LONG depth = cs->RecursionCount;
+    cs->RecursionCount = 1;
+    RtlLeaveCriticalSection(cs);
+    int64_t r = futex_wait_nt(&c->seq, seq, timeout);
+    RtlEnterCriticalSection(cs);
+    cs->RecursionCount = depth;
+    return r == -110 ? STATUS_TIMEOUT : STATUS_SUCCESS;
+}
+
+#define CONDITION_VARIABLE_LOCKMODE_SHARED 1
+
+DLLEXPORT NTSTATUS NTAPI RtlSleepConditionVariableSRW(PVOID cv, PVOID srw,
+                                                      const LARGE_INTEGER *timeout, ULONG flags)
+{
+    nova_cv *c = cv;
+    uint32_t seq = __atomic_load_n(&c->seq, __ATOMIC_SEQ_CST);
+    bool shared = flags & CONDITION_VARIABLE_LOCKMODE_SHARED;
+    if (shared)
+        RtlReleaseSRWLockShared(srw);
+    else
+        RtlReleaseSRWLockExclusive(srw);
+    int64_t r = futex_wait_nt(&c->seq, seq, timeout);
+    if (shared)
+        RtlAcquireSRWLockShared(srw);
+    else
+        RtlAcquireSRWLockExclusive(srw);
+    return r == -110 ? STATUS_TIMEOUT : STATUS_SUCCESS;
 }
 
 /* ------------------------------------------------------------ bitmaps */

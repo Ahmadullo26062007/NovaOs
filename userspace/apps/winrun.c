@@ -687,6 +687,7 @@ static const struct nova_ldr_ops ldr_ops = {
     ldr_load_dll, ldr_get_dll_handle, ldr_get_proc, ldr_unload_dll, ldr_get_module_name,
 };
 static char exe_path[96];
+static char exe_args[160], exe_cmdline[260];
 
 /* ntdll exports used by the loader. */
 static NTSTATUS (WINAPI *ntdll_register)(void *base, void *dll_main, const void *tls_dir);
@@ -702,9 +703,13 @@ static void init_ntdll(struct module *ntdll)
         return;
     }
     snprintf(exe_path, sizeof(exe_path), "C:\\apps\\%s", exe ? exe->name : "?");
+    if (exe_args[0])
+        snprintf(exe_cmdline, sizeof(exe_cmdline), "%s %s", exe_path, exe_args);
+    else
+        snprintf(exe_cmdline, sizeof(exe_cmdline), "%s", exe_path);
     NTSTATUS st = ((NTSTATUS (WINAPI *)(const struct nova_ldr_ops *, void *, const char *,
                                         const char *))init)(
-        &ldr_ops, exe ? exe->base : NULL, exe_path, exe_path);
+        &ldr_ops, exe ? exe->base : NULL, exe_path, exe_cmdline);
     if (st) {
         printf("winrun: NovaProcessInit failed (%#x)\n", (unsigned)st);
         return;
@@ -772,7 +777,17 @@ int main(void)
 {
     char file[256];
     if (nova_getarg(file, sizeof(file)) <= 0)
-        return fail("usage: run winrun <program.exe>");
+        return fail("usage: run winrun <program.exe> [arguments]");
+    /* "prog.exe a b": the arguments go to the program's command line. */
+    char *sp = file;
+    while (*sp && *sp != ' ')
+        sp++;
+    if (*sp) {
+        *sp++ = 0;
+        while (*sp == ' ')
+            sp++;
+        snprintf(exe_args, sizeof(exe_args), "%s", sp);
+    }
     if (nova_file_read(file, NULL, 0) < 0) {
         printf("winrun: cannot open '%s'\n", file);
         return 2;

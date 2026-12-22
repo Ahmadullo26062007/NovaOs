@@ -6,6 +6,7 @@
 | Limine protocol header (`limine.h`) | `limine-protocol` trunk | 0BSD | `third_party/limine-protocol/` (`make deps`) |
 | mlibc (C kutubxonasi) | master `eb300eb` | MIT | `third_party/mlibc/` (`tools/build-mlibc.sh` yuklaydi) |
 | Wine PE DLL'lari: `msvcrt.dll`, `ucrtbase.dll` | host'dagi Wine 9.0 | LGPL-2.1-or-later | build paytida `/usr/lib/x86_64-linux-gnu/wine/x86_64-windows` dan ISO'ga nusxalanadi, repozitoriyada yo'q |
+| mingw-w64 runtime, libgcc, libstdc++ (test `.exe` larga statik qo'shiladi) | host'dagi Debian `mingw-w64` (GCC 13) | mingw-w64: ZPL/public domain; libgcc/libstdc++: GPL-3.0 + GCC Runtime Library Exception | faqat build natijasida (`build/apps/mg*.exe`), repozitoriyada yo'q |
 | Terminus Font 8x16 | console-setup tarkibidagi `Uni2-Terminus16.psf.gz` | SIL Open Font License 1.1 | `kernel/graphics/font_terminus16.c` (generatsiya qilingan) |
 
 Manbalar: <https://github.com/limine-bootloader/limine>,

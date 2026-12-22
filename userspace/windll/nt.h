@@ -45,6 +45,7 @@ typedef struct {
 #define STATUS_SUCCESS               ((NTSTATUS)0x00000000)
 #define STATUS_NOT_IMPLEMENTED       ((NTSTATUS)0xC0000002)
 #define STATUS_INFO_LENGTH_MISMATCH  ((NTSTATUS)0xC0000004)
+#define STATUS_INVALID_ADDRESS       ((NTSTATUS)0xC0000141)
 #define STATUS_INVALID_HANDLE        ((NTSTATUS)0xC0000008)
 #define STATUS_INVALID_PARAMETER     ((NTSTATUS)0xC000000D)
 #define STATUS_NO_MEMORY             ((NTSTATUS)0xC0000017)
@@ -75,6 +76,19 @@ typedef struct {
 #define PAGE_EXECUTE           0x10
 #define PAGE_EXECUTE_READ      0x20
 #define PAGE_EXECUTE_READWRITE 0x40
+#define PAGE_WRITECOPY         0x08
+#define PAGE_EXECUTE_WRITECOPY 0x80
+#define MEM_FREE     0x00010000
+#define MEM_PRIVATE  0x00020000
+#define MEM_IMAGE    0x01000000
+
+typedef struct {
+    PVOID BaseAddress, AllocationBase;
+    DWORD AllocationProtect;
+    WORD PartitionId;
+    SIZE_T RegionSize;
+    DWORD State, Protect, Type;
+} MEMORY_BASIC_INFORMATION;
 
 #define HEAP_NO_SERIALIZE  0x00000001
 #define HEAP_GROWABLE      0x00000002

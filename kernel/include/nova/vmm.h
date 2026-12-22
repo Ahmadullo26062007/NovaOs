@@ -67,5 +67,8 @@ bool vmm_space_mapped(struct address_space *as, uint64_t virt);
 /* New permissions (VMM_WRITE / VMM_EXEC, never both; VMM_NONE = no access). */
 bool vmm_space_protect(struct address_space *as, uint64_t virt, size_t len,
                        uint32_t flags);
+/* Permissions of one user page: -1 = no frame, else VMM_NONE or
+ * VMM_WRITE / VMM_EXEC / 0 (read-only). */
+int vmm_space_query(struct address_space *as, uint64_t virt);
 
 #endif
