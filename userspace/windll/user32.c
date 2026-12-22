@@ -1,0 +1,1299 @@
+/* user32.dll for NovaOS (Phase 9.2) — a real PE32+ DLL.
+ *
+ * Top-level windows are NovaOS windows (a pixel buffer the compositor
+ * shows); child windows are rectangles drawn into their top-level
+ * window's buffer. The message loop turns NovaOS window events into
+ * WM_KEYDOWN / WM_CHAR / WM_KEYUP, mouse messages and WM_CLOSE, and
+ * generates WM_PAINT and WM_TIMER like Windows does. Controls: BUTTON
+ * (push button) and STATIC. MessageBoxA/W is a window built from these.
+ *
+ * Simplifications (docs/phase9-win32.md): one GUI thread; the compositor
+ * places windows (x, y of CreateWindow are ignored); no menus, no
+ * dialogs from resources, no scroll bars, no clipboard; TranslateMessage
+ * does nothing because NovaOS already delivers characters. */
+#include "nt.h"
+#include <nova/syscall.h>
+
+DLLIMPORT PVOID NTAPI RtlAllocateHeap(HANDLE, ULONG, SIZE_T);
+DLLIMPORT BOOLEAN NTAPI RtlFreeHeap(HANDLE, ULONG, PVOID);
+DLLIMPORT void NTAPI RtlSetLastWin32Error(ULONG);
+DLLIMPORT NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PVOID, PVOID, IO_STATUS_BLOCK *, const void *,
+                                     ULONG, LARGE_INTEGER *, PULONG);
+DLLIMPORT void *memset(void *, int, size_t);
+DLLIMPORT void *memcpy(void *, const void *, size_t);
+DLLIMPORT size_t strlen(const char *);
+
+typedef struct { LONG left, top, right, bottom; } RECT;
+typedef struct { LONG x, y; } POINT;
+typedef struct { LONG cx, cy; } SIZE;
+typedef uint16_t WCHAR;
+typedef ULONG_PTR WPARAM;
+typedef LONG_PTR LPARAM, LRESULT;
+typedef struct wnd *HWND;
+typedef LRESULT (WINAPI *WNDPROC)(HWND, unsigned, WPARAM, LPARAM);
+typedef void (WINAPI *TIMERPROC)(HWND, unsigned, ULONG_PTR, DWORD);
+
+/* gdi32 */
+DLLIMPORT HANDLE WINAPI NovaGdiCreateSurfaceDC(uint32_t *, int, int, int, int, int, const RECT *);
+DLLIMPORT BOOL WINAPI DeleteDC(HANDLE);
+DLLIMPORT HANDLE WINAPI SelectObject(HANDLE, HANDLE);
+DLLIMPORT HANDLE WINAPI CreateSolidBrush(uint32_t);
+DLLIMPORT HANDLE WINAPI GetStockObject(int);
+DLLIMPORT BOOL WINAPI PatBlt(HANDLE, int, int, int, int, DWORD);
+DLLIMPORT BOOL WINAPI TextOutA(HANDLE, int, int, const char *, int);
+DLLIMPORT uint32_t WINAPI SetTextColor(HANDLE, uint32_t);
+DLLIMPORT int WINAPI SetBkMode(HANDLE, int);
+DLLIMPORT BOOL WINAPI GetTextExtentPoint32A(HANDLE, const char *, int, SIZE *);
+DLLIMPORT HANDLE WINAPI CreatePen(int, int, uint32_t);
+DLLIMPORT BOOL WINAPI DeleteObject(HANDLE);
+DLLIMPORT BOOL WINAPI MoveToEx(HANDLE, int, int, POINT *);
+DLLIMPORT BOOL WINAPI LineTo(HANDLE, int, int);
+
+#define PATCOPY 0x00F00021u
+
+static HANDLE heap(void) { return nova_teb()->ProcessEnvironmentBlock->ProcessHeap; }
+
+static int64_t sc(int64_t nr, int64_t a1, int64_t a2, int64_t a3)
+{
+    int64_t ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(nr), "D"(a1), "S"(a2), "d"(a3)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
+
+static void log_line(const char *a, const char *b, const char *c)
+{
+    IO_STATUS_BLOCK io;
+    const char *parts[3] = { a, b, c };
+    for (int i = 0; i < 3; i++)
+        if (parts[i])
+            NtWriteFile(NOVA_HANDLE_STDOUT, NULL, NULL, NULL, &io, parts[i], (ULONG)strlen(parts[i]),
+                        NULL, NULL);
+}
+
+static void copy_str(char *dst, const char *src, size_t size)
+{
+    size_t n = src ? strlen(src) : 0;
+    if (n >= size)
+        n = size - 1;
+    if (n)
+        memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
+static void w_to_a(const WCHAR *w, char *a, size_t size)
+{
+    size_t i = 0;
+    for (; w && w[i] && i + 1 < size; i++)
+        a[i] = w[i] < 0x80 ? (char)w[i] : '?';
+    a[i] = 0;
+}
+
+/* ------------------------------------------------------------ messages, styles */
+
+#define WM_CREATE      0x0001
+#define WM_DESTROY     0x0002
+#define WM_SIZE        0x0005
+#define WM_SETFOCUS    0x0007
+#define WM_KILLFOCUS   0x0008
+#define WM_SETTEXT     0x000C
+#define WM_GETTEXT     0x000D
+#define WM_GETTEXTLENGTH 0x000E
+#define WM_PAINT       0x000F
+#define WM_CLOSE       0x0010
+#define WM_QUIT        0x0012
+#define WM_ERASEBKGND  0x0014
+#define WM_SHOWWINDOW  0x0018
+#define WM_NCCREATE    0x0081
+#define WM_NCDESTROY   0x0082
+#define WM_KEYDOWN     0x0100
+#define WM_KEYUP       0x0101
+#define WM_CHAR        0x0102
+#define WM_COMMAND     0x0111
+#define WM_TIMER       0x0113
+#define WM_MOUSEMOVE   0x0200
+#define WM_LBUTTONDOWN 0x0201
+#define WM_LBUTTONUP   0x0202
+#define BM_CLICK       0x00F5
+#define BN_CLICKED     0
+
+#define WS_CHILD     0x40000000u
+#define WS_VISIBLE   0x10000000u
+#define WS_DISABLED  0x08000000u
+#define CW_USEDEFAULT ((int)0x80000000)
+
+/* Windows 10 frame metrics: what CreateWindow's size includes besides the
+ * client area. The NovaOS compositor draws its own frame of that size. */
+#define FRAME_X 8
+#define FRAME_TOP 31
+#define FRAME_BOTTOM 8
+
+/* ------------------------------------------------------------ classes */
+
+typedef struct {
+    unsigned style;
+    WNDPROC proc;
+    int cls_extra, wnd_extra;
+    HANDLE instance, icon, cursor, background;
+    const char *menu, *name;
+} WNDCLASSA;
+
+typedef struct {
+    unsigned size, style;
+    WNDPROC proc;
+    int cls_extra, wnd_extra;
+    HANDLE instance, icon, cursor, background;
+    const char *menu, *name;
+    HANDLE icon_small;
+} WNDCLASSEXA;
+
+struct wclass {
+    char name[64];
+    WNDPROC proc;
+    HANDLE background;                      /* brush or (COLOR_x + 1) */
+    struct wclass *next;
+};
+
+static struct wclass *classes;
+static uint16_t next_atom = 0xC000;
+
+static int name_eq(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++) {
+        char x = *a >= 'A' && *a <= 'Z' ? *a + 32 : *a, y = *b >= 'A' && *b <= 'Z' ? *b + 32 : *b;
+        if (x != y)
+            return 0;
+    }
+    return !*a && !*b;
+}
+
+static struct wclass *find_class(const char *name)
+{
+    for (struct wclass *c = classes; c; c = c->next)
+        if (name_eq(c->name, name))
+            return c;
+    return NULL;
+}
+
+static uint16_t register_class(const char *name, WNDPROC proc, HANDLE background)
+{
+    if (!name || ((ULONG_PTR)name >> 16) == 0 || find_class(name)) {
+        RtlSetLastWin32Error(1410);         /* ERROR_CLASS_ALREADY_EXISTS (or bad name) */
+        return 0;
+    }
+    struct wclass *c = RtlAllocateHeap(heap(), HEAP_ZERO_MEMORY, sizeof(*c));
+    if (!c)
+        return 0;
+    copy_str(c->name, name, sizeof(c->name));
+    c->proc = proc;
+    c->background = background;
+    c->next = classes;
+    classes = c;
+    return next_atom++;
+}
+
+DLLEXPORT uint16_t WINAPI RegisterClassA(const WNDCLASSA *wc)
+{
+    return register_class(wc->name, wc->proc, wc->background);
+}
+
+DLLEXPORT uint16_t WINAPI RegisterClassExA(const WNDCLASSEXA *wc)
+{
+    return register_class(wc->name, wc->proc, wc->background);
+}
+
+DLLEXPORT uint16_t WINAPI RegisterClassW(const WNDCLASSA *wc)
+{
+    char name[64];
+    w_to_a((const WCHAR *)wc->name, name, sizeof(name));
+    return register_class(name, wc->proc, wc->background);
+}
+
+DLLEXPORT uint16_t WINAPI RegisterClassExW(const WNDCLASSEXA *wc)
+{
+    char name[64];
+    w_to_a((const WCHAR *)wc->name, name, sizeof(name));
+    return register_class(name, wc->proc, wc->background);
+}
+
+/* ------------------------------------------------------------ windows */
+
+#define WND_MAGIC 0x574E4430u               /* "WND0" */
+
+struct wnd {
+    uint32_t magic;
+    struct wclass *cls;
+    WNDPROC proc;
+    char text[256];
+    DWORD style, exstyle;
+    struct wnd *parent, *children, *sibling;
+    ULONG_PTR id;
+    RECT rect;                              /* client area; child: in the parent's client */
+    int nova;                               /* NovaOS window (top level) */
+    uint32_t *px;                           /* top level: client-size pixel buffer */
+    RECT invalid;                           /* in client coordinates */
+    bool has_invalid, erase, visible, destroyed, pressed;
+    LONG_PTR userdata;
+    struct wnd *next_all;
+};
+
+static struct wnd *all_windows, *focus_wnd;
+
+static struct wnd *wnd_of(HWND h)
+{
+    return h && h->magic == WND_MAGIC && !h->destroyed ? h : NULL;
+}
+
+DLLEXPORT BOOL WINAPI IsWindow(HWND h) { return wnd_of(h) != NULL; }
+
+static struct wnd *top_of(struct wnd *w)
+{
+    while (w->parent)
+        w = w->parent;
+    return w;
+}
+
+/* Client rectangle of w in its top-level window's buffer. */
+static RECT surface_rect(struct wnd *w)
+{
+    RECT r = { 0, 0, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top };
+    for (struct wnd *p = w; p->parent; p = p->parent) {
+        r.left += p->rect.left;
+        r.right += p->rect.left;
+        r.top += p->rect.top;
+        r.bottom += p->rect.top;
+    }
+    return r;
+}
+
+static LRESULT send(struct wnd *w, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    return w && w->proc ? w->proc(w, msg, wp, lp) : 0;
+}
+
+DLLEXPORT LRESULT WINAPI SendMessageA(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    struct wnd *w = wnd_of(h);
+    return w ? send(w, msg, wp, lp) : 0;
+}
+
+DLLEXPORT LRESULT WINAPI SendMessageW(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    return SendMessageA(h, msg, wp, lp);
+}
+
+DLLEXPORT LRESULT WINAPI CallWindowProcA(WNDPROC proc, HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    return proc ? proc(h, msg, wp, lp) : 0;
+}
+
+static void invalidate(struct wnd *w, const RECT *r, bool erase)
+{
+    RECT full = { 0, 0, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top };
+    RECT n = r ? *r : full;
+    if (w->has_invalid) {
+        if (n.left > w->invalid.left) n.left = w->invalid.left;
+        if (n.top > w->invalid.top) n.top = w->invalid.top;
+        if (n.right < w->invalid.right) n.right = w->invalid.right;
+        if (n.bottom < w->invalid.bottom) n.bottom = w->invalid.bottom;
+    }
+    w->invalid = n;
+    w->has_invalid = true;
+    w->erase |= erase;
+    for (struct wnd *c = w->children; c; c = c->sibling)
+        if (c->visible)
+            invalidate(c, NULL, true);      /* children are drawn over the parent */
+}
+
+DLLEXPORT BOOL WINAPI InvalidateRect(HWND h, const RECT *r, BOOL erase)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return 0;
+    invalidate(w, r, erase);
+    return 1;
+}
+
+DLLEXPORT BOOL WINAPI ValidateRect(HWND h, const RECT *r)
+{
+    (void)r;
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return 0;
+    w->has_invalid = false;
+    return 1;
+}
+
+typedef struct {
+    void *params;
+    HANDLE instance, menu;
+    HWND parent;
+    int cy, cx, y, x;
+    LONG style;
+    const char *name, *cls;
+    DWORD exstyle;
+} CREATESTRUCTA;
+
+static LRESULT WINAPI button_proc(HWND, unsigned, WPARAM, LPARAM);
+static LRESULT WINAPI static_proc(HWND, unsigned, WPARAM, LPARAM);
+DLLEXPORT LRESULT WINAPI DefWindowProcA(HWND, unsigned, WPARAM, LPARAM);
+DLLEXPORT BOOL WINAPI ShowWindow(HWND, int);
+
+static void builtin_classes(void)
+{
+    static bool done;
+    if (done)
+        return;
+    done = true;
+    register_class("BUTTON", button_proc, (HANDLE)(ULONG_PTR)(15 + 1));   /* COLOR_BTNFACE */
+    register_class("STATIC", static_proc, (HANDLE)(ULONG_PTR)(15 + 1));
+}
+
+DLLEXPORT HWND WINAPI CreateWindowExA(DWORD exstyle, const char *cls_name, const char *title,
+                                      DWORD style, int x, int y, int width, int height,
+                                      HWND parent_h, HANDLE menu, HANDLE inst, void *param)
+{
+    builtin_classes();
+    struct wclass *cls = ((ULONG_PTR)cls_name >> 16) ? find_class(cls_name) : NULL;
+    struct wnd *parent = parent_h ? wnd_of(parent_h) : NULL;
+    if (!cls || (parent_h && !parent) || ((style & WS_CHILD) && !parent)) {
+        RtlSetLastWin32Error(cls ? 1400 : 1407);   /* INVALID_WINDOW_HANDLE / CANNOT_FIND_WND_CLASS */
+        return NULL;
+    }
+    struct wnd *w = RtlAllocateHeap(heap(), HEAP_ZERO_MEMORY, sizeof(*w));
+    if (!w)
+        return NULL;
+    w->magic = WND_MAGIC;
+    w->cls = cls;
+    w->proc = cls->proc;
+    w->style = style;
+    w->exstyle = exstyle;
+    w->nova = -1;
+    copy_str(w->text, title, sizeof(w->text));
+    if (width == CW_USEDEFAULT)
+        width = 640, height = 480;
+    if (x == CW_USEDEFAULT)
+        x = y = 0;
+
+    if (parent && (style & WS_CHILD)) {
+        w->parent = parent;
+        w->id = (ULONG_PTR)menu;
+        w->rect = (RECT){ x, y, x + width, y + height };
+        w->sibling = parent->children;
+        parent->children = w;
+    } else {
+        int cw = width - 2 * FRAME_X, ch = height - FRAME_TOP - FRAME_BOTTOM;
+        if (cw < 16) cw = 16;
+        if (ch < 16) ch = 16;
+        w->rect = (RECT){ 0, 0, cw, ch };
+        w->px = RtlAllocateHeap(heap(), HEAP_ZERO_MEMORY, (SIZE_T)cw * ch * 4);
+        int64_t nova = w->px ? sc(SYS_WIN_CREATE, cw, ch, (int64_t)w->text) : -1;
+        if (nova < 0) {
+            RtlFreeHeap(heap(), 0, w->px);
+            RtlFreeHeap(heap(), 0, w);
+            RtlSetLastWin32Error(8);
+            return NULL;
+        }
+        w->nova = (int)nova;
+        focus_wnd = w;                      /* the compositor focuses new windows */
+    }
+    w->next_all = all_windows;
+    all_windows = w;
+
+    CREATESTRUCTA cs = { param, inst, menu, parent_h, height, width, y, x, (LONG)style,
+                         title, cls_name, exstyle };
+    if (!send(w, WM_NCCREATE, 0, (LPARAM)&cs) || send(w, WM_CREATE, 0, (LPARAM)&cs) == -1) {
+        w->destroyed = true;
+        return NULL;
+    }
+    send(w, WM_SIZE, 0, (LPARAM)((w->rect.right - w->rect.left) |
+                                 ((LPARAM)(w->rect.bottom - w->rect.top) << 16)));
+    if (style & WS_VISIBLE)
+        ShowWindow(w, 1);
+    return w;
+}
+
+DLLEXPORT HWND WINAPI CreateWindowExW(DWORD exstyle, const WCHAR *cls, const WCHAR *title,
+                                      DWORD style, int x, int y, int w, int h, HWND parent,
+                                      HANDLE menu, HANDLE inst, void *param)
+{
+    char c[64], t[256];
+    w_to_a(cls, c, sizeof(c));
+    w_to_a(title, t, sizeof(t));
+    return CreateWindowExA(exstyle, c, t, style, x, y, w, h, parent, menu, inst, param);
+}
+
+DLLEXPORT BOOL WINAPI ShowWindow(HWND h, int cmd)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return 0;
+    bool was = w->visible;
+    w->visible = cmd != 0;
+    if (w->visible && !was) {
+        send(w, WM_SHOWWINDOW, 1, 0);
+        invalidate(w, NULL, true);
+    }
+    return was;
+}
+
+static void present(struct wnd *top)
+{
+    if (top->nova >= 0)
+        sc(SYS_WIN_PRESENT, top->nova, (int64_t)top->px,
+           (int64_t)(top->rect.right - top->rect.left) * (top->rect.bottom - top->rect.top));
+}
+
+typedef struct {
+    HANDLE hdc;
+    BOOL erase;
+    RECT paint;
+    BOOL restore, inc_update;
+    BYTE reserved[32];
+} PAINTSTRUCT;
+
+static HANDLE dc_for(struct wnd *w, const RECT *clip_client)
+{
+    struct wnd *top = top_of(w);
+    RECT s = surface_rect(w), clip = s;
+    if (clip_client) {
+        clip.left = s.left + clip_client->left;
+        clip.top = s.top + clip_client->top;
+        clip.right = s.left + clip_client->right;
+        clip.bottom = s.top + clip_client->bottom;
+        if (clip.right > s.right) clip.right = s.right;
+        if (clip.bottom > s.bottom) clip.bottom = s.bottom;
+    }
+    int tw = top->rect.right - top->rect.left, th = top->rect.bottom - top->rect.top;
+    return NovaGdiCreateSurfaceDC(top->px, tw, th, tw, s.left, s.top, &clip);
+}
+
+/* System colours (Windows 10 defaults) for brushes given as COLOR_x + 1. */
+DLLEXPORT uint32_t WINAPI GetSysColor(int i)
+{
+    switch (i) {
+    case 5:  return 0xFFFFFF;               /* COLOR_WINDOW */
+    case 8:  return 0x000000;               /* COLOR_WINDOWTEXT */
+    case 15: return 0xF0F0F0;               /* COLOR_BTNFACE */
+    case 16: return 0xA0A0A0;               /* COLOR_BTNSHADOW */
+    case 18: return 0x000000;               /* COLOR_BTNTEXT */
+    case 13: return 0xD77800;               /* COLOR_HIGHLIGHT (BGR) */
+    default: return 0xC0C0C0;
+    }
+}
+
+static HANDLE sys_brushes[32];
+DLLEXPORT HANDLE WINAPI GetSysColorBrush(int i)
+{
+    if (i < 0 || i >= 32)
+        return NULL;
+    if (!sys_brushes[i])
+        sys_brushes[i] = CreateSolidBrush(GetSysColor(i));
+    return sys_brushes[i];
+}
+
+static HANDLE brush_of(HANDLE b)
+{
+    ULONG_PTR v = (ULONG_PTR)b;
+    return v && v <= 32 ? GetSysColorBrush((int)v - 1) : b;
+}
+
+DLLEXPORT int WINAPI FillRect(HANDLE hdc, const RECT *r, HANDLE brush)
+{
+    HANDLE old = SelectObject(hdc, brush_of(brush));
+    PatBlt(hdc, r->left, r->top, r->right - r->left, r->bottom - r->top, PATCOPY);
+    SelectObject(hdc, old);
+    return 1;
+}
+
+DLLEXPORT int WINAPI FrameRect(HANDLE hdc, const RECT *r, HANDLE brush)
+{
+    HANDLE old = SelectObject(hdc, brush_of(brush));
+    PatBlt(hdc, r->left, r->top, r->right - r->left, 1, PATCOPY);
+    PatBlt(hdc, r->left, r->bottom - 1, r->right - r->left, 1, PATCOPY);
+    PatBlt(hdc, r->left, r->top, 1, r->bottom - r->top, PATCOPY);
+    PatBlt(hdc, r->right - 1, r->top, 1, r->bottom - r->top, PATCOPY);
+    SelectObject(hdc, old);
+    return 1;
+}
+
+DLLEXPORT HANDLE WINAPI BeginPaint(HWND h, PAINTSTRUCT *ps)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return NULL;
+    memset(ps, 0, sizeof(*ps));
+    RECT full = { 0, 0, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top };
+    ps->paint = w->has_invalid ? w->invalid : full;
+    ps->hdc = dc_for(w, &ps->paint);
+    if (w->erase && ps->hdc)
+        ps->erase = !send(w, WM_ERASEBKGND, (WPARAM)ps->hdc, 0);
+    w->has_invalid = false;
+    w->erase = false;
+    return ps->hdc;
+}
+
+DLLEXPORT BOOL WINAPI EndPaint(HWND h, const PAINTSTRUCT *ps)
+{
+    struct wnd *w = wnd_of(h);
+    if (ps->hdc)
+        DeleteDC(ps->hdc);
+    if (w) {
+        bool children_pending = false;
+        for (struct wnd *c = w->children; c; c = c->sibling)
+            children_pending |= c->visible && c->has_invalid;
+        if (!children_pending)
+            present(top_of(w));             /* children present after their own paint */
+    }
+    return 1;
+}
+
+DLLEXPORT HANDLE WINAPI GetDC(HWND h)
+{
+    struct wnd *w = wnd_of(h);
+    return w ? dc_for(w, NULL) : NULL;
+}
+
+DLLEXPORT int WINAPI ReleaseDC(HWND h, HANDLE hdc)
+{
+    struct wnd *w = wnd_of(h);
+    DeleteDC(hdc);
+    if (w)
+        present(top_of(w));
+    return 1;
+}
+
+DLLEXPORT BOOL WINAPI UpdateWindow(HWND h)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return 0;
+    if (w->has_invalid && w->visible)
+        send(w, WM_PAINT, 0, 0);
+    for (struct wnd *c = w->children; c; c = c->sibling)
+        UpdateWindow(c);
+    return 1;
+}
+
+DLLEXPORT BOOL WINAPI GetClientRect(HWND h, RECT *r)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return 0;
+    *r = (RECT){ 0, 0, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top };
+    return 1;
+}
+
+DLLEXPORT BOOL WINAPI GetWindowRect(HWND h, RECT *r)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return 0;
+    RECT s = surface_rect(w);
+    if (w->parent) {
+        *r = s;
+    } else {                                /* the compositor's position is not known */
+        *r = (RECT){ 0, 0, s.right + 2 * FRAME_X, s.bottom + FRAME_TOP + FRAME_BOTTOM };
+    }
+    return 1;
+}
+
+DLLEXPORT BOOL WINAPI AdjustWindowRect(RECT *r, DWORD style, BOOL menu)
+{
+    (void)style; (void)menu;
+    r->left -= FRAME_X;
+    r->right += FRAME_X;
+    r->top -= FRAME_TOP;
+    r->bottom += FRAME_BOTTOM;
+    return 1;
+}
+
+DLLEXPORT BOOL WINAPI AdjustWindowRectEx(RECT *r, DWORD style, BOOL menu, DWORD ex)
+{
+    (void)ex;
+    return AdjustWindowRect(r, style, menu);
+}
+
+DLLEXPORT BOOL WINAPI SetWindowTextA(HWND h, const char *t)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return 0;
+    copy_str(w->text, t, sizeof(w->text));
+    invalidate(w, NULL, true);
+    return 1;
+}
+
+DLLEXPORT int WINAPI GetWindowTextA(HWND h, char *buf, int size)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w || size <= 0)
+        return 0;
+    copy_str(buf, w->text, (size_t)size);
+    return (int)strlen(buf);
+}
+
+DLLEXPORT HWND WINAPI GetParent(HWND h)
+{
+    struct wnd *w = wnd_of(h);
+    return w ? w->parent : NULL;
+}
+
+DLLEXPORT HWND WINAPI GetDlgItem(HWND h, int id)
+{
+    struct wnd *w = wnd_of(h);
+    for (struct wnd *c = w ? w->children : NULL; c; c = c->sibling)
+        if (c->id == (ULONG_PTR)id && !c->destroyed)
+            return c;
+    return NULL;
+}
+
+DLLEXPORT HWND WINAPI SetFocus(HWND h)
+{
+    struct wnd *w = wnd_of(h), *old = focus_wnd;
+    if (h && !w)
+        return NULL;
+    if (old != w) {
+        if (old && wnd_of(old))
+            send(old, WM_KILLFOCUS, (WPARAM)w, 0);
+        focus_wnd = w;
+        if (w)
+            send(w, WM_SETFOCUS, (WPARAM)old, 0);
+    }
+    return old;
+}
+
+DLLEXPORT HWND WINAPI GetFocus(void) { return focus_wnd; }
+
+#define GWLP_WNDPROC   (-4)
+#define GWLP_ID        (-12)
+#define GWL_STYLE      (-16)
+#define GWL_EXSTYLE    (-20)
+#define GWLP_USERDATA  (-21)
+
+DLLEXPORT LONG_PTR WINAPI GetWindowLongPtrA(HWND h, int i)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return 0;
+    switch (i) {
+    case GWLP_WNDPROC:  return (LONG_PTR)w->proc;
+    case GWLP_ID:       return (LONG_PTR)w->id;
+    case GWL_STYLE:     return (LONG_PTR)w->style;
+    case GWL_EXSTYLE:   return (LONG_PTR)w->exstyle;
+    case GWLP_USERDATA: return w->userdata;
+    default:            return 0;
+    }
+}
+
+DLLEXPORT LONG_PTR WINAPI SetWindowLongPtrA(HWND h, int i, LONG_PTR v)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return 0;
+    LONG_PTR old = GetWindowLongPtrA(h, i);
+    switch (i) {
+    case GWLP_WNDPROC:  w->proc = (WNDPROC)v; break;
+    case GWLP_ID:       w->id = (ULONG_PTR)v; break;
+    case GWL_STYLE:     w->style = (DWORD)v; break;
+    case GWL_EXSTYLE:   w->exstyle = (DWORD)v; break;
+    case GWLP_USERDATA: w->userdata = v; break;
+    default:            return 0;
+    }
+    return old;
+}
+
+DLLEXPORT LONG_PTR WINAPI GetWindowLongPtrW(HWND h, int i) { return GetWindowLongPtrA(h, i); }
+DLLEXPORT LONG_PTR WINAPI SetWindowLongPtrW(HWND h, int i, LONG_PTR v) { return SetWindowLongPtrA(h, i, v); }
+
+/* ------------------------------------------------------------ message queue */
+
+typedef struct {
+    HWND hwnd;
+    unsigned message;
+    WPARAM wParam;
+    LPARAM lParam;
+    DWORD time;
+    POINT pt;
+    DWORD private_;
+} MSG;
+
+#define QUEUE 256
+static MSG queue[QUEUE];
+static unsigned q_head, q_tail;
+
+static bool post(struct wnd *w, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    if (q_tail - q_head >= QUEUE)
+        return false;
+    MSG *m = &queue[q_tail++ % QUEUE];
+    memset(m, 0, sizeof(*m));
+    m->hwnd = w;
+    m->message = msg;
+    m->wParam = wp;
+    m->lParam = lp;
+    m->time = (DWORD)sc(SYS_UPTIME, 0, 0, 0);
+    return true;
+}
+
+DLLEXPORT BOOL WINAPI PostMessageA(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    if (h && !wnd_of(h))
+        return 0;
+    return post(h, msg, wp, lp);
+}
+
+DLLEXPORT BOOL WINAPI PostMessageW(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    return PostMessageA(h, msg, wp, lp);
+}
+
+DLLEXPORT void WINAPI PostQuitMessage(int code) { post(NULL, WM_QUIT, (WPARAM)code, 0); }
+
+struct timer {
+    struct wnd *w;
+    ULONG_PTR id;
+    unsigned interval;
+    uint64_t due;
+    TIMERPROC proc;
+    bool used;
+};
+static struct timer timers[32];
+
+DLLEXPORT ULONG_PTR WINAPI SetTimer(HWND h, ULONG_PTR id, unsigned ms, TIMERPROC proc)
+{
+    struct wnd *w = h ? wnd_of(h) : NULL;
+    if (h && !w)
+        return 0;
+    if (ms < 10)
+        ms = 10;                            /* USER_TIMER_MINIMUM */
+    uint64_t now = (uint64_t)sc(SYS_UPTIME, 0, 0, 0);
+    for (int i = 0; i < 32; i++)
+        if (timers[i].used && timers[i].w == w && timers[i].id == id && w) {
+            timers[i].interval = ms;
+            timers[i].due = now + ms;
+            return id;
+        }
+    for (int i = 0; i < 32; i++)
+        if (!timers[i].used) {
+            timers[i] = (struct timer){ w, w ? id : (ULONG_PTR)(i + 1), ms, now + ms, proc, true };
+            return timers[i].id;
+        }
+    return 0;
+}
+
+DLLEXPORT BOOL WINAPI KillTimer(HWND h, ULONG_PTR id)
+{
+    for (int i = 0; i < 32; i++)
+        if (timers[i].used && timers[i].w == (struct wnd *)h && timers[i].id == id) {
+            timers[i].used = false;
+            return 1;
+        }
+    return 0;
+}
+
+struct nova_event { uint32_t type; int32_t x, y; uint32_t data; };
+#define EV_KEY        1
+#define EV_MOUSE_MOVE 2
+#define EV_MOUSE_DOWN 3
+#define EV_MOUSE_UP   4
+#define EV_CLOSE      5
+
+#define VK_BACK   0x08
+#define VK_TAB    0x09
+#define VK_RETURN 0x0D
+#define VK_ESCAPE 0x1B
+#define VK_SPACE  0x20
+
+static struct wnd *hit_test(struct wnd *w, int x, int y)
+{
+    for (struct wnd *c = w->children; c; c = c->sibling)
+        if (c->visible && !c->destroyed && x >= c->rect.left && x < c->rect.right &&
+            y >= c->rect.top && y < c->rect.bottom)
+            return hit_test(c, x - c->rect.left, y - c->rect.top);
+    return w;
+}
+
+static struct wnd *capture;
+
+/* NovaOS events of every top-level window -> posted messages. */
+static void pump_events(void)
+{
+    for (struct wnd *w = all_windows; w; w = w->next_all) {
+        if (w->destroyed || w->nova < 0)
+            continue;
+        struct nova_event ev;
+        while (sc(SYS_WIN_EVENT, w->nova, (int64_t)&ev, 0) == 1) {
+            if (ev.type == EV_KEY) {
+                struct wnd *t = focus_wnd && wnd_of(focus_wnd) && top_of(focus_wnd) == w ? focus_wnd : w;
+                unsigned c = ev.data, vk;
+                if (c == '\n' || c == '\r') c = '\r', vk = VK_RETURN;
+                else if (c == '\b' || c == 127) c = '\b', vk = VK_BACK;
+                else if (c == 27) vk = VK_ESCAPE;
+                else if (c == '\t') vk = VK_TAB;
+                else if (c >= 'a' && c <= 'z') vk = c - 32;
+                else vk = c;
+                post(t, WM_KEYDOWN, vk, 1);
+                post(t, WM_CHAR, c, 1);
+                post(t, WM_KEYUP, vk, (LPARAM)0xC0000001u);
+            } else if (ev.type == EV_CLOSE) {
+                post(w, WM_CLOSE, 0, 0);
+            } else if (ev.type >= EV_MOUSE_MOVE && ev.type <= EV_MOUSE_UP) {
+                struct wnd *t = capture ? capture : hit_test(w, ev.x, ev.y);
+                RECT s = surface_rect(t);
+                LPARAM lp = (LPARAM)((uint16_t)(ev.x - s.left) | ((uint32_t)(uint16_t)(ev.y - s.top) << 16));
+                unsigned msg = ev.type == EV_MOUSE_MOVE ? WM_MOUSEMOVE :
+                               ev.type == EV_MOUSE_DOWN ? WM_LBUTTONDOWN : WM_LBUTTONUP;
+                post(t, msg, (ev.data & 1) ? 1 : 0, lp);
+            }
+        }
+    }
+}
+
+static struct wnd *find_invalid(struct wnd *w)
+{
+    if (!w->visible || w->destroyed)
+        return NULL;
+    if (w->has_invalid)
+        return w;                           /* parents before their children */
+    for (struct wnd *c = w->children; c; c = c->sibling) {
+        struct wnd *r = find_invalid(c);
+        if (r)
+            return r;
+    }
+    return NULL;
+}
+
+/* One message for the caller, if any: posted, timer, paint (in the
+ * order Windows uses). remove = false peeks. */
+static bool next_message(MSG *m, HWND filter, bool remove)
+{
+    pump_events();
+    for (unsigned i = q_head; i != q_tail; i++) {
+        MSG *q = &queue[i % QUEUE];
+        if (filter && q->hwnd != filter && q->message != WM_QUIT)
+            continue;
+        *m = *q;
+        if (remove) {                       /* close the gap */
+            for (unsigned j = i; j + 1 != q_tail; j++)
+                queue[j % QUEUE] = queue[(j + 1) % QUEUE];
+            q_tail--;
+        }
+        return true;
+    }
+    uint64_t now = (uint64_t)sc(SYS_UPTIME, 0, 0, 0);
+    for (int i = 0; i < 32; i++) {
+        struct timer *t = &timers[i];
+        if (t->used && now >= t->due && (!filter || t->w == filter) && (!t->w || wnd_of(t->w))) {
+            memset(m, 0, sizeof(*m));
+            m->hwnd = t->w;
+            m->message = WM_TIMER;
+            m->wParam = t->id;
+            m->lParam = (LPARAM)t->proc;
+            m->time = (DWORD)now;
+            if (remove)
+                t->due = now + t->interval;
+            return true;
+        }
+    }
+    for (struct wnd *w = all_windows; w; w = w->next_all) {
+        if (w->parent || (filter && top_of(filter) != w))
+            continue;
+        struct wnd *p = find_invalid(w);
+        if (p) {
+            memset(m, 0, sizeof(*m));
+            m->hwnd = p;
+            m->message = WM_PAINT;
+            return true;                    /* stays until BeginPaint validates it */
+        }
+    }
+    return false;
+}
+
+DLLEXPORT BOOL WINAPI GetMessageA(MSG *m, HWND filter, unsigned min, unsigned max)
+{
+    (void)min; (void)max;
+    while (!next_message(m, filter, true))
+        sc(SYS_SLEEP, 5, 0, 0);
+    return m->message != WM_QUIT;
+}
+
+DLLEXPORT BOOL WINAPI GetMessageW(MSG *m, HWND f, unsigned a, unsigned b) { return GetMessageA(m, f, a, b); }
+
+#define PM_REMOVE 1
+DLLEXPORT BOOL WINAPI PeekMessageA(MSG *m, HWND filter, unsigned min, unsigned max, unsigned flags)
+{
+    (void)min; (void)max;
+    return next_message(m, filter, flags & PM_REMOVE);
+}
+
+DLLEXPORT BOOL WINAPI PeekMessageW(MSG *m, HWND f, unsigned a, unsigned b, unsigned fl)
+{
+    return PeekMessageA(m, f, a, b, fl);
+}
+
+DLLEXPORT BOOL WINAPI TranslateMessage(const MSG *m) { (void)m; return 0; }   /* see header */
+
+DLLEXPORT LRESULT WINAPI DispatchMessageA(const MSG *m)
+{
+    if (m->message == WM_TIMER && m->lParam) {
+        ((TIMERPROC)m->lParam)(m->hwnd, WM_TIMER, m->wParam, (DWORD)sc(SYS_UPTIME, 0, 0, 0));
+        return 0;
+    }
+    struct wnd *w = wnd_of(m->hwnd);
+    if (!w)
+        return 0;
+    LRESULT r = send(w, m->message, m->wParam, m->lParam);
+    if (m->message == WM_PAINT && w->has_invalid) {
+        PAINTSTRUCT ps;                     /* the window did not paint: validate it */
+        BeginPaint(w, &ps);
+        EndPaint(w, &ps);
+    }
+    return r;
+}
+
+DLLEXPORT LRESULT WINAPI DispatchMessageW(const MSG *m) { return DispatchMessageA(m); }
+
+/* ------------------------------------------------------------ destroy, default procedure */
+
+static void destroy(struct wnd *w)
+{
+    for (struct wnd *c = w->children; c; c = c->sibling)
+        if (!c->destroyed)
+            destroy(c);
+    send(w, WM_DESTROY, 0, 0);
+    send(w, WM_NCDESTROY, 0, 0);
+    for (int i = 0; i < 32; i++)
+        if (timers[i].used && timers[i].w == w)
+            timers[i].used = false;
+    if (focus_wnd == w)
+        focus_wnd = NULL;
+    if (capture == w)
+        capture = NULL;
+    if (w->nova >= 0)
+        sc(SYS_WIN_DESTROY, w->nova, 0, 0);
+    w->nova = -1;
+    w->destroyed = true;                    /* the structure stays (handles may linger) */
+}
+
+DLLEXPORT BOOL WINAPI DestroyWindow(HWND h)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return 0;
+    destroy(w);
+    return 1;
+}
+
+DLLEXPORT LRESULT WINAPI DefWindowProcA(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return 0;
+    switch (msg) {
+    case WM_NCCREATE:
+        return 1;
+    case WM_CLOSE:
+        DestroyWindow(h);
+        return 0;
+    case WM_ERASEBKGND: {
+        RECT r;
+        GetClientRect(h, &r);
+        HANDLE b = w->cls->background ? w->cls->background : GetSysColorBrush(5);
+        FillRect((HANDLE)wp, &r, b);
+        return 1;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        BeginPaint(h, &ps);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_SETTEXT:
+        SetWindowTextA(h, (const char *)lp);
+        return 1;
+    case WM_GETTEXT:
+        return GetWindowTextA(h, (char *)lp, (int)wp);
+    case WM_GETTEXTLENGTH:
+        return (LRESULT)strlen(w->text);
+    default:
+        return 0;
+    }
+}
+
+DLLEXPORT LRESULT WINAPI DefWindowProcW(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    return DefWindowProcA(h, msg, wp, lp);
+}
+
+/* ------------------------------------------------------------ DrawText */
+
+#define DT_CENTER     0x01
+#define DT_RIGHT      0x02
+#define DT_VCENTER    0x04
+#define DT_BOTTOM     0x08
+#define DT_SINGLELINE 0x20
+#define DT_CALCRECT   0x400
+
+DLLEXPORT int WINAPI DrawTextA(HANDLE hdc, const char *s, int n, RECT *r, unsigned fmt)
+{
+    if (n < 0)
+        n = (int)strlen(s);
+    SIZE line;
+    GetTextExtentPoint32A(hdc, "M", 1, &line);
+    int ch = line.cy, cw = line.cx;
+    /* Split into lines (single line: ignore \n). */
+    int lines = 1;
+    if (!(fmt & DT_SINGLELINE))
+        for (int i = 0; i < n; i++)
+            lines += s[i] == '\n';
+    int total = lines * ch;
+    if (fmt & DT_CALCRECT) {
+        int widest = 0, cur = 0;
+        for (int i = 0; i <= n; i++) {
+            if (i == n || (s[i] == '\n' && !(fmt & DT_SINGLELINE))) {
+                widest = cur > widest ? cur : widest;
+                cur = 0;
+            } else {
+                cur++;
+            }
+        }
+        r->right = r->left + widest * cw;
+        r->bottom = r->top + total;
+        return total;
+    }
+    int y = r->top;
+    if (fmt & DT_VCENTER)
+        y = (r->top + r->bottom - total) / 2;
+    else if (fmt & DT_BOTTOM)
+        y = r->bottom - total;
+    for (int start = 0; start <= n;) {
+        int end = start;
+        while (end < n && !(s[end] == '\n' && !(fmt & DT_SINGLELINE)))
+            end++;
+        int len = end - start;
+        if (len && s[start + len - 1] == '\r')
+            len--;
+        int x = r->left;
+        if (fmt & DT_CENTER)
+            x = (r->left + r->right - len * cw) / 2;
+        else if (fmt & DT_RIGHT)
+            x = r->right - len * cw;
+        TextOutA(hdc, x, y, s + start, len);
+        y += ch;
+        start = end + 1;
+    }
+    return total;
+}
+
+DLLEXPORT int WINAPI DrawTextW(HANDLE hdc, const WCHAR *s, int n, RECT *r, unsigned fmt)
+{
+    char a[512];
+    WCHAR tmp[512];
+    if (n < 0) {
+        n = 0;
+        while (s[n] && n < 511)
+            n++;
+    }
+    if (n > 511)
+        n = 511;
+    memcpy(tmp, s, (size_t)n * 2);
+    tmp[n] = 0;
+    w_to_a(tmp, a, sizeof(a));
+    return DrawTextA(hdc, a, n, r, fmt);
+}
+
+/* ------------------------------------------------------------ controls */
+
+static void notify_click(struct wnd *b)
+{
+    if (b->parent)
+        send(b->parent, WM_COMMAND, (WPARAM)((b->id & 0xFFFF) | (BN_CLICKED << 16)), (LPARAM)b);
+}
+
+static LRESULT WINAPI button_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    struct wnd *b = wnd_of(h);
+    if (!b)
+        return 0;
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HANDLE dc = BeginPaint(h, &ps);
+        RECT r;
+        GetClientRect(h, &r);
+        FillRect(dc, &r, (HANDLE)(ULONG_PTR)(b->pressed ? 16 + 1 : 15 + 1));
+        HANDLE border = CreateSolidBrush(focus_wnd == b ? 0xD77800 : 0xADADAD);
+        FrameRect(dc, &r, border);
+        DeleteObject(border);
+        SetBkMode(dc, 1);
+        SetTextColor(dc, 0x000000);
+        DrawTextA(dc, b->text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_LBUTTONDOWN:
+        b->pressed = true;
+        capture = b;
+        SetFocus(h);
+        invalidate(b, NULL, true);
+        return 0;
+    case WM_LBUTTONUP: {
+        bool was = b->pressed;
+        b->pressed = false;
+        capture = NULL;
+        invalidate(b, NULL, true);
+        int x = (int16_t)(lp & 0xFFFF), y = (int16_t)((lp >> 16) & 0xFFFF);
+        if (was && x >= 0 && y >= 0 && x < b->rect.right - b->rect.left &&
+            y < b->rect.bottom - b->rect.top)
+            notify_click(b);
+        return 0;
+    }
+    case WM_CHAR:
+        if (wp == ' ' || wp == '\r')
+            notify_click(b);                /* keyboard activation */
+        return 0;
+    case BM_CLICK:
+        notify_click(b);
+        return 0;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        invalidate(b, NULL, true);
+        return 0;
+    default:
+        return DefWindowProcA(h, msg, wp, lp);
+    }
+}
+
+static LRESULT WINAPI static_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    struct wnd *s = wnd_of(h);
+    if (s && msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HANDLE dc = BeginPaint(h, &ps);
+        RECT r;
+        GetClientRect(h, &r);
+        SetBkMode(dc, 1);
+        SetTextColor(dc, 0x000000);
+        DrawTextA(dc, s->text, -1, &r, (s->style & 1) ? DT_CENTER : 0);   /* SS_CENTER */
+        EndPaint(h, &ps);
+        return 0;
+    }
+    return DefWindowProcA(h, msg, wp, lp);
+}
+
+/* ------------------------------------------------------------ MessageBox */
+
+#define IDOK 1
+#define MB_TEXT_ID 100
+
+struct msgbox { bool done; };
+
+static LRESULT WINAPI msgbox_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
+{
+    struct wnd *w = wnd_of(h);
+    struct msgbox *st = w ? (struct msgbox *)w->userdata : NULL;
+    switch (msg) {
+    case WM_COMMAND:
+        if ((wp & 0xFFFF) == IDOK && st)
+            st->done = true;
+        return 0;
+    case WM_CHAR:
+        if ((wp == '\r' || wp == ' ' || wp == 27) && st)
+            st->done = true;
+        return 0;
+    case WM_CLOSE:
+        if (st)
+            st->done = true;
+        return 0;
+    default:
+        return DefWindowProcA(h, msg, wp, lp);
+    }
+}
+
+DLLEXPORT int WINAPI MessageBoxA(HWND owner, const char *text, const char *caption, unsigned type)
+{
+    (void)owner; (void)type;
+    if (!caption)
+        caption = "Error";
+    if (!text)
+        text = "";
+    log_line("user32: MessageBoxA(\"", caption, "\")\n");
+    builtin_classes();
+    if (!find_class("NovaMessageBox"))
+        register_class("NovaMessageBox", msgbox_proc, (HANDLE)(ULONG_PTR)(5 + 1));
+    struct msgbox st = { false };
+    /* Client area 420x150: text above, OK button bottom right. */
+    HWND w = CreateWindowExA(0, "NovaMessageBox", caption, 0, 0, 0, 420 + 2 * FRAME_X,
+                             150 + FRAME_TOP + FRAME_BOTTOM, NULL, NULL, NULL, NULL);
+    if (!w) {
+        log_line("user32: MessageBoxA -> IDOK (no window: text mode)\n", NULL, NULL);
+        return IDOK;
+    }
+    w->userdata = (LONG_PTR)&st;
+    CreateWindowExA(0, "STATIC", text, WS_CHILD | WS_VISIBLE, 20, 20, 380, 80, w,
+                    (HANDLE)(ULONG_PTR)MB_TEXT_ID, NULL, NULL);
+    HWND ok = CreateWindowExA(0, "BUTTON", "OK", WS_CHILD | WS_VISIBLE, 310, 108, 90, 28, w,
+                              (HANDLE)(ULONG_PTR)IDOK, NULL, NULL);
+    ShowWindow(w, 1);
+    SetFocus(ok);
+    MSG m;
+    while (!st.done && GetMessageA(&m, NULL, 0, 0)) {
+        if (wnd_of(m.hwnd) && top_of(m.hwnd) != w && m.message != WM_PAINT && m.message != WM_TIMER)
+            continue;                       /* modal: input to other windows is dropped */
+        DispatchMessageA(&m);
+    }
+    if (m.message == WM_QUIT && !st.done)
+        PostQuitMessage((int)m.wParam);     /* keep the quit for the caller's loop */
+    DestroyWindow(w);
+    log_line("user32: MessageBoxA -> IDOK\n", NULL, NULL);
+    return IDOK;
+}
+
+DLLEXPORT int WINAPI MessageBoxW(HWND owner, const WCHAR *text, const WCHAR *caption, unsigned type)
+{
+    char t[512], c[128];
+    w_to_a(text, t, sizeof(t));
+    w_to_a(caption, c, sizeof(c));
+    return MessageBoxA(owner, t, caption ? c : NULL, type);
+}
+
+/* ------------------------------------------------------------ misc */
+
+DLLEXPORT int WINAPI GetSystemMetrics(int i)
+{
+    switch (i) {
+    case 0:  return 1280;                   /* SM_CXSCREEN: the NovaOS desktop (no query yet) */
+    case 1:  return 800;                    /* SM_CYSCREEN */
+    case 4:  return FRAME_TOP - 8;          /* SM_CYCAPTION */
+    case 32: return FRAME_X;                /* SM_CXFRAME */
+    case 33: return FRAME_BOTTOM;           /* SM_CYFRAME */
+    default: return 0;
+    }
+}
+
+DLLEXPORT HANDLE WINAPI LoadCursorA(HANDLE inst, const char *name) { (void)inst; (void)name; return (HANDLE)(ULONG_PTR)0x10001; }
+DLLEXPORT HANDLE WINAPI LoadCursorW(HANDLE inst, const WCHAR *name) { (void)inst; (void)name; return (HANDLE)(ULONG_PTR)0x10001; }
+DLLEXPORT HANDLE WINAPI LoadIconA(HANDLE inst, const char *name) { (void)inst; (void)name; return (HANDLE)(ULONG_PTR)0x10002; }
+DLLEXPORT HANDLE WINAPI LoadIconW(HANDLE inst, const WCHAR *name) { (void)inst; (void)name; return (HANDLE)(ULONG_PTR)0x10002; }
+DLLEXPORT HANDLE WINAPI SetCursor(HANDLE c) { return c; }
+DLLEXPORT HWND WINAPI SetCapture(HWND h) { HWND old = capture; capture = wnd_of(h); return old; }
+DLLEXPORT BOOL WINAPI ReleaseCapture(void) { capture = NULL; return 1; }
+DLLEXPORT BOOL WINAPI MessageBeep(unsigned t) { (void)t; return 1; }
+DLLEXPORT HWND WINAPI GetDesktopWindow(void) { return NULL; }
+DLLEXPORT BOOL WINAPI IsWindowVisible(HWND h) { struct wnd *w = wnd_of(h); return w && w->visible; }
+DLLEXPORT BOOL WINAPI EnableWindow(HWND h, BOOL e)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return 0;
+    BOOL was_disabled = (w->style & WS_DISABLED) != 0;
+    w->style = e ? w->style & ~WS_DISABLED : w->style | WS_DISABLED;
+    return was_disabled;
+}
+
+BOOL WINAPI DllMain(HANDLE self, DWORD reason, PVOID reserved)
+{
+    (void)self; (void)reason; (void)reserved;
+    return 1;
+}

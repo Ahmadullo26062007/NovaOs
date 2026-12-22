@@ -10,8 +10,7 @@
  * dependency order and finally the entry point (Microsoft x64 ABI).
  *
  * LoadLibraryA / GetModuleHandleA / GetProcAddress reach this loader
- * through ntdll (NovaLdrSetOps). user32.dll is still built in here: it needs
- * the NovaOS window API, which is ELF-side.
+ * through ntdll. user32.dll and gdi32.dll are PE DLLs too (Phase 9.2).
  *
  * 8.5b: ntdll is loaded first and builds the PEB/TEB (gs:); every image
  * is registered with ntdll (implicit TLS, DLL_THREAD_ATTACH/DETACH) and
@@ -35,69 +34,6 @@ typedef int32_t  NTSTATUS;
 #define STATUS_INVALID_IMAGE_FORMAT ((NTSTATUS)0xC000007B)
 #define STATUS_DLL_NOT_FOUND        ((NTSTATUS)0xC0000135)
 #define STATUS_DLL_INIT_FAILED      ((NTSTATUS)0xC0000142)
-
-/* ------------------------------------------------------------ shim: user32 */
-
-#define IDOK 1
-
-static WINAPI int w_MessageBoxA(HANDLE owner, const char *text, const char *caption,
-                                unsigned type)
-{
-    (void)owner; (void)type;
-    if (!caption)
-        caption = "Message";
-    if (!text)
-        text = "";
-    printf("winrun: MessageBoxA(\"%s\")\n", caption);
-
-    nova_window win;
-    const int W = 420, H = 170;
-    if (nova_window_open(&win, W, H, caption) < 0)
-        return IDOK;                   /* text mode: behave like "OK" */
-    nova_clear(&win, NOVA_RGB(240, 240, 240));
-    nova_fill_rect(&win, 0, H - 52, W, 52, NOVA_RGB(225, 225, 225));
-
-    /* Word-wrap the text at ~48 characters per line. */
-    int y = 22, col = 0;
-    char line[64];
-    for (const char *p = text;; p++) {
-        if (*p == '\n' || *p == '\0' || col == 48) {
-            line[col] = '\0';
-            nova_draw_text(&win, 20, y, line, NOVA_RGB(20, 20, 20), 1);
-            y += 20;
-            col = 0;
-            if (!*p || y > H - 70)
-                break;
-            if (*p == '\n')
-                continue;
-        }
-        if (*p != '\r')
-            line[col++] = *p;
-    }
-
-    const int bx = W - 110, by = H - 40, bw = 90, bh = 28;
-    nova_fill_rect(&win, bx, by, bw, bh, NOVA_RGB(0, 103, 192));
-    nova_draw_text(&win, bx + (bw - nova_text_width("OK", 1)) / 2, by + 6, "OK",
-                   NOVA_RGB(255, 255, 255), 1);
-    nova_window_present(&win);
-
-    for (;;) {
-        struct nova_event ev;
-        while (nova_window_event(&win, &ev) == 1) {
-            bool ok = ev.type == EV_CLOSE ||
-                      (ev.type == EV_KEY && (ev.data == '\n' || ev.data == ' ')) ||
-                      (ev.type == EV_MOUSE_DOWN && ev.x >= bx && ev.x < bx + bw &&
-                       ev.y >= by && ev.y < by + bh);
-            if (ok) {
-                if (ev.type != EV_CLOSE)
-                    nova_window_close(&win);
-                printf("winrun: MessageBoxA -> IDOK\n");
-                return IDOK;
-            }
-        }
-        sleep_ms(10);
-    }
-}
 
 /* ------------------------------------------------------------ PE structures */
 
@@ -162,27 +98,17 @@ struct export_dir {
 
 /* ------------------------------------------------------------ modules */
 
-struct builtin_export {
-    const char *name;
-    void *fn;
-};
-
 struct module {
     char name[64];                      /* lower case, e.g. "kernel32.dll" */
-    uint8_t *base;                      /* NULL for a built-in module */
+    uint8_t *base;
     uint32_t size;
     struct coff_header *coff;
     struct opt_header64 *opt;
-    const struct builtin_export *builtin;
-    size_t nbuiltin;
     bool is_dll, attached;
     int refs;
     struct module *next;
 };
 
-static const struct builtin_export user32_exports[] = {
-    { "MessageBoxA", (void *)w_MessageBoxA },
-};
 
 static struct module *modules, *exe;
 static struct module *init_queue[64];   /* DLLs waiting for DllMain, deps first */
@@ -266,8 +192,8 @@ static struct module *find_module(const char *name)
     return NULL;
 }
 
-/* The HMODULE of a module: its base, or for a built-in one the descriptor. */
-static void *module_handle(struct module *m) { return m->base ? (void *)m->base : (void *)m; }
+/* The HMODULE of a module is its base address. */
+static void *module_handle(struct module *m) { return m->base; }
 
 static struct module *module_by_handle(void *h)
 {
@@ -404,14 +330,6 @@ static NTSTATUS resolve_export(struct module *m, const char *name, uint32_t ordi
 {
     if (depth > 8)
         return STATUS_PROCEDURE_NOT_FOUND;
-    if (m->builtin) {
-        for (size_t i = 0; name && i < m->nbuiltin; i++)
-            if (!strcmp_s(m->builtin[i].name, name)) {
-                *addr = m->builtin[i].fn;
-                return STATUS_SUCCESS;
-            }
-        return STATUS_PROCEDURE_NOT_FOUND;
-    }
     struct data_dir dir = m->opt->dir_count > DIR_EXPORT ? m->opt->dirs[DIR_EXPORT]
                                                         : (struct data_dir){ 0, 0 };
     if (!dir.size || !rva_ok(m, dir.rva, sizeof(struct export_dir)))
@@ -640,16 +558,6 @@ static NTSTATUS load_module(const char *name, struct module **out)
     m->refs = 1;
 
     if (nova_file_read(m->name, NULL, 0) < 0) {
-        if (!strcmp_s(m->name, "user32.dll")) {
-            m->builtin = user32_exports;
-            m->nbuiltin = sizeof(user32_exports) / sizeof(user32_exports[0]);
-            m->is_dll = m->attached = true;
-            m->next = modules;
-            modules = m;
-            printf("winrun: %s: built in (NovaOS window API)\n", m->name);
-            *out = m;
-            return STATUS_SUCCESS;
-        }
         printf("winrun: cannot find %s\n", m->name);
         return STATUS_DLL_NOT_FOUND;
     }
@@ -808,7 +716,7 @@ static void init_ntdll(struct module *ntdll)
 /* The image's TLS directory (implicit __declspec(thread) data), if valid. */
 static const struct tls_dir64 *tls_dir_of(struct module *m)
 {
-    if (!m->base || m->opt->dir_count <= DIR_TLS || !m->opt->dirs[DIR_TLS].size)
+    if (m->opt->dir_count <= DIR_TLS || !m->opt->dirs[DIR_TLS].size)
         return NULL;
     struct data_dir d = m->opt->dirs[DIR_TLS];
     if (d.size < sizeof(struct tls_dir64) || !rva_ok(m, d.rva, sizeof(struct tls_dir64)))

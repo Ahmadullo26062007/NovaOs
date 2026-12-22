@@ -16,6 +16,13 @@ M+=";$(type_cmd 'run winmsg.exe');wait MessageBoxA(;sleep 0.5;sendkey ret;wait M
 M+=";$(type_cmd 'run windll.exe');wait checks passed,"
 M+=";$(type_cmd 'run winthread.exe');wait winthread: finished"
 M+=";$(type_cmd 'run winseh.exe');wait exited with code -1073741819"
+# GUI (9.2): wait for the timer, focus + press the button by keyboard,
+# take a screenshot while the window is up, open/close a message box, quit.
+M+=";$(type_cmd 'run wingui.exe');wait wingui: timer x3"
+M+=";sendkey b;sleep 0.3;sendkey spc;wait wingui: button clicked"
+M+=";sleep 0.5;screendump $OUT/wingui.ppm;sleep 0.5"
+M+=";sendkey m;wait MessageBoxA(\"wingui\");sleep 0.5;sendkey ret;wait message box returned"
+M+=";sendkey q;wait wingui: message loop ended"
 [ -f build/apps/msvcrt.dll ] && M+=";$(type_cmd 'run wincrt.exe');wait wincrt: done"
 [ -f build/apps/ucrtbase.dll ] && M+=";$(type_cmd 'run winucrt.exe');wait winucrt: atexit"
 
@@ -40,12 +47,13 @@ check "unsupported import kernel32.dll!CreateNamedPipeA called"
 check "winwx: writing into my own .text section"
 check "ntdll: unhandled exception 0xc0000005 (access violation) at "
 check ", writing 0x"
-check "winrun: MessageBoxA(\"NovaOS Win32\")"
-check "winrun: MessageBoxA -> IDOK"
+check "user32: MessageBoxA(\"NovaOS Win32\")"
+check "user32: MessageBoxA -> IDOK"
 check "MessageBoxA returned"
 check "winrun: entry returned 0"   # winmsg: 0 only if MessageBoxA returned IDOK (1)
 check "closed 'NovaOS Win32'"
-check "winrun: user32.dll: built in"
+check "winrun: loaded user32.dll"
+check "winrun: loaded gdi32.dll"
 check "winrun: wintest.dll: "
 check "(preferred 0x180000000), 1 relocations"
 check "winrun: loaded wintest.dll"
@@ -75,6 +83,29 @@ if [ -f build/apps/ucrtbase.dll ]; then        # Wine's UCRT through API-set nam
 else
     echo "  skip: winucrt.exe (Wine's ucrtbase.dll is not installed on this host)"
 fi
+check "wingui: created button and label"
+check "wingui: painted, GetPixel ok"
+check "wingui: timer x3"
+check "wingui: button clicked"
+check "user32: MessageBoxA(\"wingui\")"
+check "wingui: message box returned IDOK"
+check "wingui: message loop ended, clicks=1, quit code 7"
+check "closed 'wingui'"
+# The GDI drawing must really be on the screen: count the test colours.
+if [ -f "$OUT/wingui.ppm" ] && python3 - "$OUT/wingui.ppm" <<'PY'
+import sys
+d = open(sys.argv[1], 'rb').read()
+parts = d.split(b'\n', 3)
+w, h = map(int, parts[1].split())
+px = parts[3]
+def count(rgb):
+    c = bytes(rgb)
+    return sum(1 for i in range(0, w * h * 3, 3) if px[i:i + 3] == c)
+green, pink, blue = count((13, 171, 57)), count((220, 40, 160)), count((30, 60, 200))
+print(f"  screenshot: green {green}, pink {pink}, blue {blue} pixels")
+sys.exit(0 if green > 12000 and pink > 12000 and blue > 300 else 1)
+PY
+then echo "  ok: wingui's GDI drawing is on the screen"; else echo "  MISSING: wingui drawing on screen"; fail=1; fi
 grep -q "winseh: FAILED" "$LOG" && { grep "winseh: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -q "winthread: FAILED" "$LOG" && { grep "winthread: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 grep -q "windll: FAILED" "$LOG" && { grep "windll: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }

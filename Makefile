@@ -181,8 +181,8 @@ $(WIN_DIR)/%.obj: userspace/win32/%.c userspace/win32/win32.h
 # Every program links against all import libraries; lld-link only records
 # the DLLs it really uses. winbad.exe also gets a library for an API that
 # kernel32.dll does not export (the test expects the loader to refuse it).
-WIN_IMPLIBS := $(WIN_DIR)/kernel32.lib $(WIN_DIR)/user32.lib $(WIN_DIR)/wintest.lib \
-    $(WIN_DIR)/ntdll.lib
+WIN_IMPLIBS := $(WIN_DIR)/kernel32.lib $(WIN_DIR)/user32.lib $(WIN_DIR)/gdi32.lib \
+    $(WIN_DIR)/wintest.lib $(WIN_DIR)/ntdll.lib
 $(BUILD_DIR)/apps/winbad.exe: $(WIN_DIR)/winbad-imports.lib
 $(BUILD_DIR)/apps/wincrt.exe: $(WIN_DIR)/msvcrt.lib
 $(BUILD_DIR)/apps/wincrt.exe: WIN_ENTRY := mainCRTStartup
@@ -203,7 +203,7 @@ $(BUILD_DIR)/apps/%.exe: $(WIN_DIR)/%.obj $(WIN_IMPLIBS)
 
 # The NovaOS Windows DLLs (Phase 8.5): real PE32+ DLLs, no C runtime.
 # lld-link writes each DLL's import library next to its objects.
-WIN_DLL_NAMES := ntdll kernel32 wintest
+WIN_DLL_NAMES := ntdll kernel32 gdi32 user32 wintest
 WIN_DLLS := $(if $(and $(LLD_LINK),$(DLLTOOL)),$(WIN_DLL_NAMES:%=$(BUILD_DIR)/apps/%.dll))
 
 $(WIN_DIR)/dll/%.obj: userspace/windll/%.c userspace/windll/nt.h kernel/include/nova/syscall.h
@@ -248,6 +248,26 @@ $(BUILD_DIR)/apps/%.dll: $(WINE_DLL_DIR)/%.dll
 	cp $< $@
 WIN_DLLS += $(WINE_DLLS)
 
+# gdi32 draws text with the kernel's Terminus font (the same C file).
+$(WIN_DIR)/dll/font_terminus16.obj: kernel/graphics/font_terminus16.c
+	@mkdir -p $(dir $@)
+	$(Q)clang $(WIN_CFLAGS) -Ikernel/include -c $< -o $@
+
+GDI32_OBJS := $(WIN_DIR)/dll/gdi32.obj $(WIN_DIR)/dll/font_terminus16.obj
+$(BUILD_DIR)/apps/gdi32.dll: $(GDI32_OBJS) $(WIN_DIR)/ntdll.lib
+	@mkdir -p $(dir $@)
+	$(Q)$(LLD_LINK) /nologo /dll /nodefaultlib /noentry /dynamicbase \
+	    /implib:$(WIN_DIR)/gdi32.lib /out:$@ $(GDI32_OBJS) $(WIN_DIR)/ntdll.lib
+	@echo "  DLL     $@"
+
+$(BUILD_DIR)/apps/user32.dll: $(WIN_DIR)/dll/user32.obj $(WIN_DIR)/gdi32.lib $(WIN_DIR)/ntdll.lib
+	@mkdir -p $(dir $@)
+	$(Q)$(LLD_LINK) /nologo /dll /nodefaultlib /entry:DllMain /dynamicbase \
+	    /implib:$(WIN_DIR)/user32.lib /out:$@ $< $(WIN_DIR)/gdi32.lib $(WIN_DIR)/ntdll.lib
+	@echo "  DLL     $@"
+
+$(WIN_DIR)/gdi32.lib: $(BUILD_DIR)/apps/gdi32.dll ;
+$(WIN_DIR)/user32.lib: $(BUILD_DIR)/apps/user32.dll ;
 $(WIN_DIR)/ntdll.lib: $(BUILD_DIR)/apps/ntdll.dll ;
 $(WIN_DIR)/kernel32.lib: $(BUILD_DIR)/apps/kernel32.dll ;
 $(WIN_DIR)/wintest.lib: $(BUILD_DIR)/apps/wintest.dll ;
