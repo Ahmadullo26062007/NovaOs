@@ -160,10 +160,10 @@ void uwin_process_exit(struct process *p)
 
 static struct uwin *of(struct window *w) { return w->data; }
 
-static void on_key(struct window *w, char c)
+static void on_key(struct window *w, uint16_t key)
 {
     uint64_t f = spin_lock_irqsave(&lock);
-    push_event(of(w), EV_KEY, 0, 0, (uint8_t)c);
+    push_event(of(w), EV_KEY, 0, 0, key);
     spin_unlock_irqrestore(&lock, f);
 }
 

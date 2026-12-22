@@ -8,22 +8,38 @@
 
 #define BUF_SIZE 256
 
-static char buf[BUF_SIZE];
+static uint16_t buf[BUF_SIZE];
 static unsigned head, tail;
 static spinlock_t kbd_lock = SPINLOCK_INIT;
 
-void keyboard_push_char(char c)
+static void push(uint16_t key)
 {
     uint64_t f = spin_lock_irqsave(&kbd_lock);
     unsigned next = (head + 1) % BUF_SIZE;
     if (next != tail) {              /* drop when full */
-        buf[head] = c;
+        buf[head] = key;
         head = next;
     }
     spin_unlock_irqrestore(&kbd_lock, f);
 }
 
-bool keyboard_getchar(char *out)
+void keyboard_push_char(char c)
+{
+    push((uint8_t)c);
+}
+
+void keyboard_push_key(char plain, char typed, unsigned mods)
+{
+    uint8_t p = (uint8_t)plain, t = (uint8_t)typed;
+    if (mods & (KEYMOD_CTRL | KEYMOD_ALT)) {
+        if (p)
+            push((uint16_t)(p | (mods & (KEYMOD_SHIFT | KEYMOD_CTRL | KEYMOD_ALT))));
+    } else if (t) {
+        push((uint16_t)(t | (mods & KEYMOD_SHIFT)));
+    }
+}
+
+bool keyboard_getkey(uint16_t *out)
 {
     uint64_t f = spin_lock_irqsave(&kbd_lock);
     bool ok = tail != head;
@@ -33,6 +49,17 @@ bool keyboard_getchar(char *out)
     }
     spin_unlock_irqrestore(&kbd_lock, f);
     return ok;
+}
+
+bool keyboard_getchar(char *out)
+{
+    uint16_t k;
+    while (keyboard_getkey(&k))
+        if (!(k & (KEYMOD_CTRL | KEYMOD_ALT))) {
+            *out = (char)(k & 0xFF);
+            return true;
+        }
+    return false;
 }
 
 static struct mouse_state mouse;

@@ -19,7 +19,7 @@
 #define ST_OUT_FULL 0x01
 #define ST_IN_FULL  0x02
 
-static bool shift_l, shift_r, ctrl, caps, extended;
+static bool shift_l, shift_r, ctrl, alt, caps, extended;
 
 static const char normal[0x3A] = {
     0, 27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', '\b',
@@ -38,6 +38,7 @@ static const char shifted[0x3A] = {
 };
 
 #define SC_LCTRL   0x1D
+#define SC_LALT    0x38
 #define SC_LSHIFT  0x2A
 #define SC_RSHIFT  0x36
 #define SC_CAPS    0x3A
@@ -78,6 +79,12 @@ static bool ctrl_write_data(uint8_t v)
     return true;
 }
 
+static unsigned mods(void)
+{
+    return (shift_l || shift_r ? KEYMOD_SHIFT : 0) | (ctrl ? KEYMOD_CTRL : 0) |
+           (alt ? KEYMOD_ALT : 0);
+}
+
 static void keyboard_irq(void)
 {
     uint8_t sc = inb(PS2_DATA);
@@ -93,22 +100,27 @@ static void keyboard_irq(void)
         extended = false;
         if (code == SC_LCTRL)        /* right Ctrl */
             ctrl = !release;
+        if (code == SC_LALT)         /* right Alt (AltGr: no layouts yet) */
+            alt = !release;
         if (release)
             return;
+        char k = 0;
         switch (code) {              /* the grey keys of set 1 (E0 xx) */
-        case 0x48: keyboard_push_char((char)KEY_UP); break;
-        case 0x50: keyboard_push_char((char)KEY_DOWN); break;
-        case 0x4B: keyboard_push_char((char)KEY_LEFT); break;
-        case 0x4D: keyboard_push_char((char)KEY_RIGHT); break;
-        case 0x47: keyboard_push_char((char)KEY_HOME); break;
-        case 0x4F: keyboard_push_char((char)KEY_END); break;
-        case 0x53: keyboard_push_char((char)KEY_DELETE); break;
-        case 0x49: keyboard_push_char((char)KEY_PGUP); break;
-        case 0x51: keyboard_push_char((char)KEY_PGDN); break;
-        case 0x52: keyboard_push_char((char)KEY_INSERT); break;
-        case 0x1C: keyboard_push_char('\n'); break;   /* keypad Enter */
+        case 0x48: k = (char)KEY_UP; break;
+        case 0x50: k = (char)KEY_DOWN; break;
+        case 0x4B: k = (char)KEY_LEFT; break;
+        case 0x4D: k = (char)KEY_RIGHT; break;
+        case 0x47: k = (char)KEY_HOME; break;
+        case 0x4F: k = (char)KEY_END; break;
+        case 0x53: k = (char)KEY_DELETE; break;
+        case 0x49: k = (char)KEY_PGUP; break;
+        case 0x51: k = (char)KEY_PGDN; break;
+        case 0x52: k = (char)KEY_INSERT; break;
+        case 0x1C: k = '\n'; break;   /* keypad Enter */
         default: break;
         }
+        if (k)
+            keyboard_push_key(k, k, mods());
         return;
     }
 
@@ -116,17 +128,20 @@ static void keyboard_irq(void)
     case SC_LSHIFT: shift_l = !release; return;
     case SC_RSHIFT: shift_r = !release; return;
     case SC_LCTRL:  ctrl = !release; return;
+    case SC_LALT:   alt = !release; return;
     case SC_CAPS:   if (!release) caps = !caps; return;
     default: break;
     }
     if (release)
         return;
     if (code >= 0x3B && code <= 0x44) {          /* F1..F10 */
-        keyboard_push_char((char)(KEY_F1 + code - 0x3B));
+        char k = (char)(KEY_F1 + code - 0x3B);
+        keyboard_push_key(k, k, mods());
         return;
     }
     if (code == 0x57 || code == 0x58) {          /* F11, F12 */
-        keyboard_push_char((char)(KEY_F1 + 10 + code - 0x57));
+        char k = (char)(KEY_F1 + 10 + code - 0x57);
+        keyboard_push_key(k, k, mods());
         return;
     }
     if (code >= sizeof(normal))
@@ -140,9 +155,7 @@ static void keyboard_irq(void)
         c = (char)(c - 'A' + 'a');
     if (!c)
         return;
-    if (ctrl)
-        return;                      /* Ctrl shortcuts: later phases */
-    keyboard_push_char(c);
+    keyboard_push_key(normal[code], c, mods());
 }
 
 bool keyboard_init(void)

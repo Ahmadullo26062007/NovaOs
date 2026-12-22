@@ -1,0 +1,43 @@
+// Resources of winaccel.exe (compiled with llvm-rc): a menu with "&"
+// mnemonics and shortcut texts, an accelerator table, a dialog.
+#include "winaccel.h"
+
+IDM_MAIN MENU
+{
+    POPUP "&File"
+    {
+        MENUITEM "&New\tCtrl+N",              IDM_NEW
+        MENUITEM "Save &As...\tCtrl+Shift+S", IDM_SAVEAS
+        MENUITEM "&Disabled\tCtrl+D",         IDM_DISABLED, GRAYED
+        MENUITEM SEPARATOR
+        MENUITEM "E&xit\tAlt+F4",             IDM_EXIT
+    }
+    POPUP "&Edit"
+    {
+        MENUITEM "&Refresh\tF5",  IDM_REFRESH
+        MENUITEM "&Options...",   IDM_OPTIONS
+    }
+}
+
+IDA_MAIN ACCELERATORS
+{
+    "^N",  IDM_NEW
+    "S",   IDM_SAVEAS,   VIRTKEY, CONTROL, SHIFT
+    VK_F5, IDM_REFRESH,  VIRTKEY
+    "D",   IDM_DISABLED, VIRTKEY, CONTROL
+    "Q",   IDM_ALTQ,     VIRTKEY, ALT
+}
+
+IDD_OPTIONS DIALOG 0, 0, 200, 100
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Options"
+FONT 8, "MS Shell Dlg"
+{
+    LTEXT         "&Name:", -1, 10, 12, 40, 10
+    EDITTEXT      IDC_NAME, 55, 10, 130, 14, ES_AUTOHSCROLL
+    LTEXT         "&Age:", -1, 10, 32, 40, 10
+    EDITTEXT      IDC_AGE, 55, 30, 60, 14
+    AUTOCHECKBOX  "&Verbose", IDC_VERBOSE, 55, 52, 90, 12, WS_TABSTOP
+    DEFPUSHBUTTON "OK", IDOK, 80, 78, 50, 14
+    PUSHBUTTON    "Cancel", IDCANCEL, 140, 78, 50, 14
+}

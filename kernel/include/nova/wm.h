@@ -29,7 +29,8 @@ struct window {
     struct rect frame;                /* outer frame, screen coordinates */
     struct surface content;           /* client area pixels */
     bool minimized;
-    void (*on_key)(struct window *w, char c);
+    /* key: a character or KEY_* code | KEYMOD_* bits (see keyboard.h) */
+    void (*on_key)(struct window *w, uint16_t key);
     void (*on_tick)(struct window *w);    /* about once per second */
     void (*on_close)(struct window *w);
     /* Mouse inside the client area (x, y relative to it). */

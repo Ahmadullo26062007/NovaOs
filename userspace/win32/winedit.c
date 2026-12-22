@@ -14,6 +14,7 @@ IMPORT HANDLE WINAPI CreateWindowExA(DWORD, const char *, const char *, DWORD, i
                                      HANDLE, HANDLE, HANDLE, void *);
 IMPORT BOOL WINAPI GetMessageA(MSG *, HANDLE, unsigned, unsigned);
 IMPORT long long WINAPI DispatchMessageA(const MSG *);
+IMPORT BOOL WINAPI TranslateMessage(const MSG *);
 IMPORT long long WINAPI DefWindowProcA(HANDLE, unsigned, unsigned long long, long long);
 IMPORT void WINAPI PostQuitMessage(int);
 IMPORT BOOL WINAPI DestroyWindow(HANDLE);
@@ -147,8 +148,10 @@ int main(void)
         return 1;
     }
     MSG m;
-    while (GetMessageA(&m, 0, 0, 0))
+    while (GetMessageA(&m, 0, 0, 0)) {
+        TranslateMessage(&m);               /* WM_KEYDOWN -> WM_CHAR */
         DispatchMessageA(&m);
+    }
     say("done", 0);
     return (int)m.wParam;
 }

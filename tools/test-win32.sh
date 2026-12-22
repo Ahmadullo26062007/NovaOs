@@ -39,6 +39,17 @@ M+=";$(type_cmd 'run windlg.exe');wait windlg: dialog init;sleep 0.3"
 M+=";sendkey end;sendkey o;sendkey s;sendkey tab;sendkey 3;sendkey 3;sendkey tab;sendkey spc"
 M+=";sleep 0.4;screendump $OUT/windlg.ppm;sendkey ret;wait opening dialog 2;wait windlg: dialog init"
 M+=";sleep 0.3;sendkey esc;wait windlg: done"
+# 9.6: Ctrl/Alt/Shift: accelerators, Alt+letter menus and dialog mnemonics,
+# Shift+Tab, GetKeyState, Alt+F4.
+M+=";$(type_cmd 'run winaccel.exe');wait winaccel: ready;sleep 0.3"
+M+=";sendkey ctrl-n;wait accelerator: New;sendkey ctrl-shift-s;wait accelerator: SaveAs"
+M+=";sendkey f5;wait accelerator: Refresh;sendkey ctrl-d;sleep 0.3;sendkey ctrl-k;wait K down"
+M+=";sendkey alt-q;wait accelerator: AltQ;sendkey shift-a;sendkey b;sleep 0.3"
+M+=";sendkey alt-f;wait winaccel: popup 0;sleep 0.3;screendump $OUT/winaccel.ppm;sendkey n;wait winaccel: menu: New"
+M+=";sendkey alt-e;wait winaccel: popup 1;sendkey o;wait options dialog open;sleep 0.3"
+M+=";sendkey a;sendkey b;sendkey tab;sendkey 7;sendkey shift-tab;sendkey c;sendkey alt-v"
+M+=";sendkey alt-a;sendkey 1;sleep 0.3;screendump $OUT/winaccel-dlg.ppm;sendkey ret;wait options returned"
+M+=";sendkey alt-f4;wait winaccel: done"
 [ -f build/apps/msvcrt.dll ] && M+=";$(type_cmd 'run wincrt.exe');wait wincrt: done"
 [ -f build/apps/ucrtbase.dll ] && M+=";$(type_cmd 'run winucrt.exe');wait winucrt: atexit"
 # 9.5: programs built with the mingw-w64 GCC toolchain (only if it was there).
@@ -164,6 +175,25 @@ for want in "LoadStringA(1)" "LoadStringA(17), second block" "missing string -> 
 done
 grep -q "windlg: FAILED" "$LOG" && { grep "windlg: FAILED" "$LOG" | sed 's/^/  /'; fail=1; }
 check "[wm    ] created 'NovaOS dialog' at"
+for want in "ready, menu from class: yes" "accelerator: New" "accelerator: SaveAs" \
+            "accelerator: Refresh" "K down, GetKeyState: ctrl yes, shift no, alt no" \
+            "accelerator: AltQ" "popup 0" "menu: New" "popup 1" "menu: Options" \
+            "options dialog open" "options: name=abc" "options: age=71" "options: verbose=1" \
+            "options returned 1" "WM_CLOSE (Alt+F4)" "typed: Ab" "stray control characters: 0" \
+            "grayed command ran: 0" "done"; do
+    check "winaccel: $want"
+done
+if [ -f "$OUT/winaccel.ppm" ] && python3 - "$OUT/winaccel.ppm" <<'PY'
+import sys
+d = open(sys.argv[1], 'rb').read()
+parts = d.split(b'\n', 3)
+w, h = map(int, parts[1].split())
+px = parts[3]
+hl = sum(1 for i in range(0, w * h * 3, 3) if px[i:i + 3] == bytes((0x91, 0xC9, 0xF7)))
+print(f"  screenshot: {hl} pixels of winaccel's highlighted menu item")
+sys.exit(0 if hl > 1000 else 1)
+PY
+then echo "  ok: winaccel's Alt+F menu is on the screen"; else echo "  MISSING: winaccel menu on screen"; fail=1; fi
 if [ $MINGW = 1 ]; then
     check "mgcrt: built by mingw-w64 GCC"
     check "mgcrt: ok: argc = 3, argv[1] = alpha, argv[2] = 42"

@@ -1,0 +1,24 @@
+/* Constants for winaccel.rc / winaccel.c (no Windows SDK headers). */
+#define IDOK          1
+#define IDCANCEL      2
+#define IDM_MAIN      100
+#define IDA_MAIN      101
+#define IDD_OPTIONS   102
+#define IDM_NEW       201
+#define IDM_SAVEAS    202
+#define IDM_DISABLED  203
+#define IDM_EXIT      204
+#define IDM_REFRESH   205
+#define IDM_OPTIONS   206
+#define IDM_ALTQ      207
+#define IDC_NAME      301
+#define IDC_AGE       302
+#define IDC_VERBOSE   303
+#define VK_F5         0x74
+#define DS_SETFONT    0x40
+#define DS_MODALFRAME 0x80
+#define WS_POPUP      0x80000000
+#define WS_CAPTION    0x00C00000
+#define WS_SYSMENU    0x00080000
+#define WS_TABSTOP    0x00010000
+#define ES_AUTOHSCROLL 0x0080

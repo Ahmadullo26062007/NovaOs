@@ -6,6 +6,7 @@
  */
 #include <nova/apps.h>
 #include <nova/console.h>
+#include <nova/keyboard.h>
 #include <nova/kprintf.h>
 #include <nova/shell.h>
 #include <nova/string.h>
@@ -50,10 +51,11 @@ static struct console_target null_target = {
     .width = 640, .height = 480, .margin = 8, .fill = null_fill, .move_rows = null_move,
 };
 
-static void on_key(struct window *w, char c)
+static void on_key(struct window *w, uint16_t key)
 {
     (void)w;
-    shell_input(c);
+    if (!(key & (KEYMOD_CTRL | KEYMOD_ALT)))     /* no shell shortcuts yet */
+        shell_input((char)(key & 0xFF));
 }
 
 static void on_close(struct window *w)

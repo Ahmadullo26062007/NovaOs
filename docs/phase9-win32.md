@@ -260,3 +260,87 @@ Hammasi KVM'da (4 marta) va TCG'da o'tdi.
 - **`PAGE_EXECUTE_READWRITE`:** `RW` beradi, sahifa execute huquqini yo'qotadi.
 - **`std::thread`:** yo'q — Debian'ning `-win32` thread modelida u yo'q. Posix varianti
   winpthreads bilan sinalmagan.
+
+## 9.6 Ctrl/Alt/Shift: accelerator'lar, mnemonic'lar, Alt+F4
+
+### Kernel: modifikatorlar
+- Klaviatura buferi endi 16 bitli: belgi yoki `KEY_*` kodi va `KEYMOD_SHIFT` (0x100),
+  `KEYMOD_CTRL` (0x200), `KEYMOD_ALT` (0x400) bitlari.
+- PS/2 drayveri chap va o'ng Alt'ni (`0x38` / `E0 38`), USB HID esa modifikator baytini o'qiydi.
+- Ctrl yoki Alt bosilganda tugmaning shiftsiz belgisi beriladi (`'s' | CTRL | SHIFT`). Oldin
+  Ctrl kombinatsiyalari tashlab yuborilardi.
+- `keyboard_getchar` (shell) Ctrl/Alt'li tugmalarni o'tkazib yuboradi; yangi
+  `keyboard_getkey` hammasini beradi.
+- Oyna menejeri `on_key(window, uint16_t key)` orqali kalitni to'liq uzatadi, `EV_KEY.data`
+  ham shu qiymatni oladi.
+
+### user32
+- **Windows tartibi:** NovaOS kaliti Windows'dagi xabarlar ketma-ketligiga aylanadi:
+  modifikator `WM_KEYDOWN`'lari (`VK_SHIFT`/`VK_CONTROL`, Alt uchun `WM_SYSKEYDOWN VK_MENU`)
+  → `WM_KEYDOWN` (Alt bilan `WM_SYSKEYDOWN`, lParam'ning 29-biti) → `WM_KEYUP` → modifikatorlar
+  qo'yib yuboriladi. VK kodlari, shu jumladan `VK_OEM_*` (US joylashuvi) to'g'ri beriladi.
+- **`TranslateMessage` endi haqiqiy.** `WM_CHAR`/`WM_SYSCHAR` ni key-down'dan yasaydi va
+  navbatning boshiga qo'yadi: `KEYDOWN, CHAR, KEYUP`. Belgi lParam'ning 16–23-bitlarida
+  (Windows'da bu joyda scan code bo'ladi). Ctrl+harf → 1..26 boshqaruv belgilari, xuddi
+  Windows'dagidek. Accelerator ushlab qolgan tugma `WM_CHAR` bermaydi.
+- **Tugma holati:** `GetKeyState`, `GetAsyncKeyState`, `GetKeyboardState` — dastur olgan
+  xabarlar bo'yicha.
+- **Accelerator'lar:** `LoadAcceleratorsA/W` (`RT_ACCELERATOR`), `CreateAcceleratorTableA/W`,
+  `CopyAcceleratorTableA/W`, `DestroyAcceleratorTable`, `TranslateAcceleratorA/W`.
+  - `VIRTKEY` + `SHIFT`/`CONTROL`/`ALT` yozuvlari `WM_(SYS)KEYDOWN` bilan, belgili yozuvlar
+    (`"^N"`) `WM_(SYS)CHAR` bilan solishtiriladi.
+  - `WM_COMMAND` ning yuqori so'zi 1 bo'ladi. Avval `WM_INITMENU` yuboriladi.
+  - Menyuda grayed bo'lgan buyruq bajarilmaydi.
+- **Menyular:**
+  - **Mnemonic'lar:** `&` dan keyingi harf tagiga chiziladi, `&&` oddiy `&` bo'ladi. Alt+harf
+    (`WM_SYSCHAR` → `DefWindowProc` → `WM_SYSCOMMAND SC_KEYMENU`) o'sha menyuni ochadi. Ochiq
+    menyuda harf bosilsa, o'sha band tanlanadi.
+  - Tab'dan keyingi matn (`"&New\tCtrl+N"`) o'ng tomonga tekislanadi.
+  - `LoadMenuA/W`, `LoadMenuIndirectA/W`: `MENU` va `MENUEX` shablonlari.
+  - Klassning `lpszMenuName` menyusi avtomatik yuklanadi.
+- **Alt+F4:** `WM_SYSKEYDOWN` → `WM_SYSCOMMAND SC_CLOSE` → `WM_CLOSE`.
+- **Dialoglar:** `IsDialogMessage` endi `WM_KEYDOWN` darajasida ishlaydi:
+  - Tab va Shift+Tab — keyingi/oldingi tab stop;
+  - Enter, Esc;
+  - Alt+harf — mnemonic: tugma bosiladi, `"&Name:"` label esa keyingi maydonga fokus beradi;
+  - qolgan xabarlar `TranslateMessage` + dispatch qilinadi.
+- **Matn chizish:** `DrawText` endi `&` prefikslarini qayta ishlaydi: `DT_NOPREFIX`,
+  STATIC'da `SS_NOPREFIX`. MessageBox matnida `SS_NOPREFIX` ishlatiladi.
+
+**Muvofiqlik:** `winedit.exe` loop'iga `TranslateMessage` qo'shildi. Haqiqiy Windows
+dasturlarida u har doim bor, ilgari esa NovaOS uni talab qilmasdi.
+
+### Test — `winaccel.exe` (`winaccel.rc`)
+
+Hamma kiritish QEMU `sendkey` bilan bo'ladi (KVM va TCG), 20/20.
+
+| Tugmalar | Kutilgan natija |
+|---|---|
+| Ctrl+N (`"^N"`) | buyruq bajariladi |
+| Ctrl+Shift+S, F5 | buyruq bajariladi |
+| Ctrl+D | grayed band — bajarilmaydi |
+| Ctrl+K | `GetKeyState` to'g'ri natija beradi |
+| Alt+Q | buyruq bajariladi |
+| Shift+A, b | matn `Ab` |
+| Alt+F, keyin `n` | File menyusidan New tanlanadi |
+| Alt+E, keyin `o` | dialog ochiladi |
+
+Dialog ichida:
+- `ab`, Tab, `7`, Shift+Tab, `c` → Name `abc`;
+- Alt+V → check box belgilanadi;
+- Alt+A, `1` → Age `71`;
+- Enter → dialog yopiladi.
+
+Keyin Alt+F4 oynani yopadi. Boshqaruv belgilari `WM_CHAR` sifatida o'tib ketmadi.
+
+Ekran rasmida tekshirildi:
+- Alt+F bilan ochilgan menyu: mnemonic'lar tagiga chizilgan, shortcut'lar o'ngda.
+- Dialog: `Name`, `Age` va `Verbose` mnemonic'lari tagiga chizilgan.
+
+### Cheklovlar
+- **Alt'ning o'zi:** bosib qo'yib yuborilganda menyu faollashmaydi — F10 yoki Alt+harf ishlatiladi.
+- **Tizim menyusi:** yo'q (Alt+Space).
+- **Klaviatura joylashuvi:** faqat US. AltGr belgilari yo'q.
+- **Caps Lock:** `GetKeyState` uning toggle bitini bermaydi.
+- **Shell (terminal):** Ctrl+C va boshqa Ctrl kombinatsiyalari hali yo'q.
+- **EDIT:** Ctrl+strelka (so'z bo'yicha yurish), tanlash va clipboard yo'q.

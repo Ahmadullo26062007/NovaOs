@@ -387,7 +387,9 @@ static const char hid_shift[0x39] = {
 
 static void hid_keyboard(struct hid_ep *ep, const uint8_t *r)
 {
-    bool shift = r[0] & 0x22, ctrl = r[0] & 0x11;
+    bool shift = r[0] & 0x22;
+    unsigned mods = (shift ? KEYMOD_SHIFT : 0) | ((r[0] & 0x11) ? KEYMOD_CTRL : 0) |
+                    ((r[0] & 0x44) ? KEYMOD_ALT : 0);
     for (int i = 2; i < 8; i++) {
         uint8_t code = r[i];
         if (code < 4)
@@ -402,18 +404,16 @@ static void hid_keyboard(struct hid_ep *ep, const uint8_t *r)
             ep->caps = !ep->caps;
             continue;
         }
-        if (ctrl)
-            continue;
         static const uint8_t hid_special[] = {           /* usage 0x49..0x52 */
             KEY_INSERT, KEY_HOME, KEY_PGUP, KEY_DELETE, KEY_END, KEY_PGDN,
             KEY_RIGHT, KEY_LEFT, KEY_DOWN, KEY_UP,
         };
         if (code >= 0x49 && code <= 0x52) {
-            keyboard_push_char((char)hid_special[code - 0x49]);
+            keyboard_push_key((char)hid_special[code - 0x49], (char)hid_special[code - 0x49], mods);
             continue;
         }
         if (code >= 0x3A && code <= 0x45) {             /* F1..F12 */
-            keyboard_push_char((char)(KEY_F1 + code - 0x3A));
+            keyboard_push_key((char)(KEY_F1 + code - 0x3A), (char)(KEY_F1 + code - 0x3A), mods);
             continue;
         }
         if (code >= sizeof(hid_normal))
@@ -424,8 +424,8 @@ static void hid_keyboard(struct hid_ep *ep, const uint8_t *r)
         else if (ep->caps && c >= 'A' && c <= 'Z')
             c = (char)(c - 'A' + 'a');
         if (c) {
-            klog("usbkbd", "key '%c' (usage %#x)", c >= ' ' ? c : '?', code);
-            keyboard_push_char(c);
+            klog("usbkbd", "key '%c' (usage %#x, mods %#x)", c >= ' ' ? c : '?', code, mods);
+            keyboard_push_key(hid_normal[code], c, mods);
         }
     }
     memcpy(ep->prev, r, 8);

@@ -558,12 +558,12 @@ void desktop_run(void)
         while (mouse_poll_event(&ev))
             handle_mouse(&ev);
 
-        char c;
-        while (keyboard_getchar(&c)) {
+        uint16_t key;
+        while (keyboard_getkey(&key)) {
             if (focused && focused->on_key)
-                focused->on_key(focused, c);
+                focused->on_key(focused, key);
             else
-                klog("wm", "key '%c' dropped: no focused window", c >= ' ' ? c : '?');
+                klog("wm", "key %#x dropped: no focused window", key);
         }
 
         uint64_t sec = timer_uptime_ms() / 1000;

@@ -101,7 +101,7 @@ struct nova_exception {
 #define E_TIMEDOUT 110
 
 /* Window events (struct nova_event.type) */
-#define EV_KEY        1   /* data = character */
+#define EV_KEY        1   /* data = character or KEY_* code | KEYMOD_* bits */
 #define EV_MOUSE_MOVE 2   /* x, y = position in the window, data = buttons */
 #define EV_MOUSE_DOWN 3
 #define EV_MOUSE_UP   4

@@ -9,8 +9,8 @@
  *
  * Simplifications (docs/phase9-win32.md): one GUI thread; the compositor
  * places windows (x, y of CreateWindow are ignored); no menus, no
- * dialogs from resources, no scroll bars, no clipboard; TranslateMessage
- * does nothing because NovaOS already delivers characters. */
+ * dialogs from resources, no scroll bars, no clipboard. Keyboard: see
+ * the "keyboard" section (TranslateMessage makes WM_CHAR, Phase 9.6). */
 #include "nt.h"
 #include <nova/syscall.h>
 
@@ -27,6 +27,7 @@ typedef struct { LONG left, top, right, bottom; } RECT;
 typedef struct { LONG x, y; } POINT;
 typedef struct { LONG cx, cy; } SIZE;
 typedef uint16_t WCHAR;
+typedef int16_t SHORT;
 typedef ULONG_PTR WPARAM;
 typedef LONG_PTR LPARAM, LRESULT;
 typedef struct wnd *HWND;
@@ -41,6 +42,7 @@ DLLIMPORT HANDLE WINAPI CreateSolidBrush(uint32_t);
 DLLIMPORT HANDLE WINAPI GetStockObject(int);
 DLLIMPORT BOOL WINAPI PatBlt(HANDLE, int, int, int, int, DWORD);
 DLLIMPORT BOOL WINAPI TextOutA(HANDLE, int, int, const char *, int);
+DLLIMPORT uint32_t WINAPI GetTextColor(HANDLE);
 DLLIMPORT uint32_t WINAPI SetTextColor(HANDLE, uint32_t);
 DLLIMPORT int WINAPI SetBkMode(HANDLE, int);
 DLLIMPORT BOOL WINAPI GetTextExtentPoint32A(HANDLE, const char *, int, SIZE *);
@@ -52,6 +54,7 @@ DLLIMPORT BOOL WINAPI LineTo(HANDLE, int, int);
 DLLIMPORT PVOID WINAPI FindResourceW(HANDLE, const WCHAR *, const WCHAR *);
 DLLIMPORT PVOID WINAPI FindResourceA(HANDLE, const char *, const char *);
 DLLIMPORT PVOID WINAPI LoadResource(HANDLE, PVOID);
+DLLIMPORT DWORD WINAPI SizeofResource(HANDLE, PVOID);
 
 #define PATCOPY 0x00F00021u
 
@@ -113,6 +116,12 @@ static void w_to_a(const WCHAR *w, char *a, size_t size)
 #define WM_KEYDOWN     0x0100
 #define WM_KEYUP       0x0101
 #define WM_CHAR        0x0102
+#define WM_SYSKEYDOWN  0x0104
+#define WM_SYSKEYUP    0x0105
+#define WM_SYSCHAR     0x0106
+#define WM_SYSCOMMAND  0x0112
+#define SC_CLOSE       0xF060
+#define SC_KEYMENU     0xF100
 #define WM_COMMAND     0x0111
 #define WM_TIMER       0x0113
 #define WM_MOUSEMOVE   0x0200
@@ -155,6 +164,9 @@ struct wclass {
     char name[64];
     WNDPROC proc;
     HANDLE background;                      /* brush or (COLOR_x + 1) */
+    HANDLE inst;                            /* lpszMenuName: loaded from here */
+    ULONG_PTR menu_id;                      /* integer resource, or ... */
+    char menu_name[64];                     /* ... a name ("" = no menu) */
     struct wclass *next;
 };
 
@@ -196,28 +208,48 @@ static uint16_t register_class(const char *name, WNDPROC proc, HANDLE background
     return next_atom++;
 }
 
+/* The class menu (lpszMenuName): an integer id or a name, A or W. */
+static uint16_t class_menu(uint16_t atom, const char *name, HANDLE inst, const void *menu, bool wide)
+{
+    struct wclass *c = atom ? find_class(name) : NULL;
+    if (!c || !menu)
+        return atom;
+    c->inst = inst;
+    if (((ULONG_PTR)menu >> 16) == 0)
+        c->menu_id = (ULONG_PTR)menu;
+    else if (wide)
+        w_to_a(menu, c->menu_name, sizeof(c->menu_name));
+    else
+        copy_str(c->menu_name, menu, sizeof(c->menu_name));
+    return atom;
+}
+
 DLLEXPORT uint16_t WINAPI RegisterClassA(const WNDCLASSA *wc)
 {
-    return register_class(wc->name, wc->proc, wc->background);
+    return class_menu(register_class(wc->name, wc->proc, wc->background), wc->name,
+                      wc->instance, wc->menu, false);
 }
 
 DLLEXPORT uint16_t WINAPI RegisterClassExA(const WNDCLASSEXA *wc)
 {
-    return register_class(wc->name, wc->proc, wc->background);
+    return class_menu(register_class(wc->name, wc->proc, wc->background), wc->name,
+                      wc->instance, wc->menu, false);
 }
 
 DLLEXPORT uint16_t WINAPI RegisterClassW(const WNDCLASSA *wc)
 {
     char name[64];
     w_to_a((const WCHAR *)wc->name, name, sizeof(name));
-    return register_class(name, wc->proc, wc->background);
+    return class_menu(register_class(name, wc->proc, wc->background), name, wc->instance,
+                      wc->menu, true);
 }
 
 DLLEXPORT uint16_t WINAPI RegisterClassExW(const WNDCLASSEXA *wc)
 {
     char name[64];
     w_to_a((const WCHAR *)wc->name, name, sizeof(name));
-    return register_class(name, wc->proc, wc->background);
+    return class_menu(register_class(name, wc->proc, wc->background), name, wc->instance,
+                      wc->menu, true);
 }
 
 /* ------------------------------------------------------------ windows */
@@ -365,6 +397,7 @@ static void builtin_classes(void)
 }
 
 static bool menu_attach(struct wnd *w, HANDLE hm);
+DLLEXPORT HANDLE WINAPI LoadMenuA(HANDLE inst, const char *name);
 #define MENU_BAR_H 20
 
 DLLEXPORT HWND WINAPI CreateWindowExA(DWORD exstyle, const char *cls_name, const char *title,
@@ -418,6 +451,8 @@ DLLEXPORT HWND WINAPI CreateWindowExA(DWORD exstyle, const char *cls_name, const
         focus_wnd = w;                      /* the compositor focuses new windows */
         /* A top-level window's hMenu is its menu bar (taken from the
          * window's height, like the caption, so the client area shrinks). */
+        if (!menu && (cls->menu_id || cls->menu_name[0]))
+            menu = LoadMenuA(cls->inst, cls->menu_id ? (const char *)cls->menu_id : cls->menu_name);
         if (menu && menu_attach(w, menu)) {
             w->menu_h = MENU_BAR_H;
             w->rect.bottom = ch > MENU_BAR_H + 16 ? ch - MENU_BAR_H : 16;
@@ -847,6 +882,151 @@ static struct wnd *hit_test(struct wnd *w, int x, int y)
 
 static struct wnd *capture;
 
+/* ------------------------------------------------------------ keyboard
+ *
+ * NovaOS delivers a key as its character or KEY_* code plus modifier bits
+ * (Shift 0x100, Ctrl 0x200, Alt 0x400). It becomes the Windows sequence:
+ * modifier key downs, WM_KEYDOWN (WM_SYSKEYDOWN with Alt), WM_KEYUP and
+ * modifier key ups. The character is not posted here: TranslateMessage
+ * makes WM_CHAR / WM_SYSCHAR from the key-down message, as on Windows.
+ * The character rides in lParam bits 16-23, where Windows has the scan
+ * code (NovaOS does not pass scan codes). Key state (GetKeyState) follows
+ * the messages the program has retrieved. */
+
+#define K_SHIFT 0x100
+#define K_CTRL  0x200
+#define K_ALT   0x400
+#define VK_SHIFT_   0x10
+#define VK_CONTROL_ 0x11
+#define VK_MENU_    0x12
+#define VK_F4_      0x73
+#define KF_ALTDOWN_LP (1u << 29)
+
+static BYTE key_state[256];
+
+/* Unshifted key for a shifted US-layout character. */
+static unsigned unshift(unsigned c)
+{
+    static const char from[] = "!@#$%^&*()_+{}|:\"~<>?", to[] = "1234567890-=[]\\;'`,./";
+    for (int i = 0; from[i]; i++)
+        if ((unsigned)(unsigned char)from[i] == c)
+            return (unsigned char)to[i];
+    return c >= 'A' && c <= 'Z' ? c + 32 : c;
+}
+
+/* Virtual-key code of a character key (unshifted), 0 if none. */
+static unsigned vk_of_char(unsigned c)
+{
+    c = unshift(c);
+    if (c >= 'a' && c <= 'z')
+        return c - 32;
+    if ((c >= '0' && c <= '9') || c == ' ')
+        return c;
+    switch (c) {
+    case '\n': case '\r': return VK_RETURN;
+    case '\b': return VK_BACK;
+    case '\t': return VK_TAB;
+    case 27:   return VK_ESCAPE;
+    case ';':  return 0xBA;            /* VK_OEM_1 */
+    case '=':  return 0xBB;            /* VK_OEM_PLUS */
+    case ',':  return 0xBC;
+    case '-':  return 0xBD;
+    case '.':  return 0xBE;
+    case '/':  return 0xBF;            /* VK_OEM_2 */
+    case '`':  return 0xC0;
+    case '[':  return 0xDB;
+    case '\\': return 0xDC;
+    case ']':  return 0xDD;
+    case '\'': return 0xDE;
+    default:   return 0;
+    }
+}
+
+static void post_key(struct wnd *t, unsigned key)
+{
+    unsigned c = key & 0xFF, vk = 0, ch = 0;
+    bool shift = key & K_SHIFT, ctrl = key & K_CTRL, alt = key & K_ALT;
+    if (c >= 0x80) {
+        static const uint8_t vk_of[] = {
+            0x26, 0x28, 0x25, 0x27, 0x24, 0x23, 0x2E, 0x21, 0x22, 0x2D,      /* up..insert */
+        };
+        if (c < 0x80 + sizeof(vk_of))
+            vk = vk_of[c - 0x80];
+        else if (c >= 0x90 && c < 0x9C)
+            vk = 0x70 + c - 0x90;                                        /* VK_F1.. */
+    } else {
+        vk = vk_of_char(c);
+        ch = c == '\n' ? '\r' : c;
+        if (ctrl && !alt) {                 /* control characters, like Windows */
+            unsigned u = unshift(c);
+            if (u >= 'a' && u <= 'z')
+                ch = u - 'a' + 1;
+            else if (u == '[' || u == '\\' || u == ']')
+                ch = u - 0x40;
+            else if (c == '\b')
+                ch = 0x7F;
+            else if (c == '\n')
+                ch = '\n';
+            else if (c != '\t' && c != 27)
+                ch = 0;
+        } else if (alt && shift) {
+            ch = c >= 'a' && c <= 'z' ? c - 32 : c;
+        }
+    }
+    if (!vk)
+        return;
+    bool sys = alt && !ctrl;                /* Ctrl+Alt (AltGr) gives WM_KEYDOWN */
+    LPARAM lx = alt ? KF_ALTDOWN_LP : 0;
+    unsigned down = sys ? WM_SYSKEYDOWN : WM_KEYDOWN, up = sys ? WM_SYSKEYUP : WM_KEYUP;
+    if (shift)
+        post(t, down, VK_SHIFT_, 1 | lx);
+    if (ctrl)
+        post(t, WM_KEYDOWN, VK_CONTROL_, 1 | lx);
+    if (alt)
+        post(t, WM_SYSKEYDOWN, VK_MENU_, 1 | KF_ALTDOWN_LP);
+    post(t, down, vk, (LPARAM)(1 | ((ch & 0xFF) << 16) | lx));
+    post(t, up, vk, (LPARAM)(0xC0000001u | lx));
+    if (alt)
+        post(t, ctrl ? WM_KEYUP : WM_SYSKEYUP, VK_MENU_, (LPARAM)(0xC0000001u | (ctrl ? 0 : KF_ALTDOWN_LP)));
+    if (ctrl)
+        post(t, WM_KEYUP, VK_CONTROL_, (LPARAM)0xC0000001u);
+    if (shift)
+        post(t, WM_KEYUP, VK_SHIFT_, (LPARAM)0xC0000001u);
+}
+
+static void track_key_state(const MSG *m)
+{
+    if (m->message == WM_KEYDOWN || m->message == WM_SYSKEYDOWN)
+        key_state[m->wParam & 0xFF] |= 0x80;
+    else if (m->message == WM_KEYUP || m->message == WM_SYSKEYUP)
+        key_state[m->wParam & 0xFF] &= (BYTE)~0x80;
+    else
+        return;
+    BYTE *l = NULL, *r = NULL, *both = NULL;     /* VK_SHIFT also sets VK_LSHIFT, ... */
+    if ((m->wParam & 0xFF) == VK_SHIFT_)   both = &key_state[VK_SHIFT_], l = &key_state[0xA0], r = l;
+    if ((m->wParam & 0xFF) == VK_CONTROL_) both = &key_state[VK_CONTROL_], l = &key_state[0xA2], r = l;
+    if ((m->wParam & 0xFF) == VK_MENU_)    both = &key_state[VK_MENU_], l = &key_state[0xA4], r = l;
+    if (both)
+        *l = *r = *both;
+}
+
+DLLEXPORT SHORT WINAPI GetKeyState(int vk)
+{
+    return (SHORT)((key_state[vk & 0xFF] & 0x80) ? 0xFF80 : 0) | (key_state[vk & 0xFF] & 1);
+}
+
+/* No separate hardware state: the same as GetKeyState. */
+DLLEXPORT SHORT WINAPI GetAsyncKeyState(int vk)
+{
+    return (SHORT)((key_state[vk & 0xFF] & 0x80) ? 0x8000 : 0);
+}
+
+DLLEXPORT BOOL WINAPI GetKeyboardState(BYTE *out)
+{
+    memcpy(out, key_state, 256);
+    return 1;
+}
+
 static bool menu_key(struct wnd *top, unsigned key);
 static struct wnd *menu_state_top(void);
 static void menu_state_clear(void);
@@ -862,33 +1042,9 @@ static void pump_events(void)
         while (sc(SYS_WIN_EVENT, w->nova, (int64_t)&ev, 0) == 1) {
             if (ev.type == EV_KEY && menu_key(w, ev.data))
                 continue;                   /* the open menu took the key */
-            if (ev.type == EV_KEY && ev.data >= 0x80) {
-                /* Keys without a character: WM_KEYDOWN/UP only. */
-                static const uint8_t vk_of[] = {
-                    0x26, 0x28, 0x25, 0x27, 0x24, 0x23, 0x2E, 0x21, 0x22, 0x2D,  /* up..insert */
-                };
-                unsigned code = ev.data, vk = 0;
-                if (code < 0x80 + sizeof(vk_of))
-                    vk = vk_of[code - 0x80];
-                else if (code >= 0x90 && code < 0x9C)
-                    vk = 0x70 + code - 0x90;                                    /* VK_F1.. */
+            if (ev.type == EV_KEY) {
                 struct wnd *t = focus_wnd && wnd_of(focus_wnd) && top_of(focus_wnd) == w ? focus_wnd : w;
-                if (vk) {
-                    post(t, WM_KEYDOWN, vk, 1);
-                    post(t, WM_KEYUP, vk, (LPARAM)0xC0000001u);
-                }
-            } else if (ev.type == EV_KEY) {
-                struct wnd *t = focus_wnd && wnd_of(focus_wnd) && top_of(focus_wnd) == w ? focus_wnd : w;
-                unsigned c = ev.data, vk;
-                if (c == '\n' || c == '\r') c = '\r', vk = VK_RETURN;
-                else if (c == '\b' || c == 127) c = '\b', vk = VK_BACK;
-                else if (c == 27) vk = VK_ESCAPE;
-                else if (c == '\t') vk = VK_TAB;
-                else if (c >= 'a' && c <= 'z') vk = c - 32;
-                else vk = c;
-                post(t, WM_KEYDOWN, vk, 1);
-                post(t, WM_CHAR, c, 1);
-                post(t, WM_KEYUP, vk, (LPARAM)0xC0000001u);
+                post_key(t, ev.data);
             } else if (ev.type == EV_CLOSE) {
                 post(w, WM_CLOSE, 0, 0);
             } else if (ev.type >= EV_MOUSE_MOVE && ev.type <= EV_MOUSE_UP) {
@@ -931,6 +1087,8 @@ static bool next_message(MSG *m, HWND filter, bool remove)
         if (filter && q->hwnd != filter && q->message != WM_QUIT)
             continue;
         *m = *q;
+        if (remove)
+            track_key_state(m);
         if (remove) {                       /* close the gap */
             for (unsigned j = i; j + 1 != q_tail; j++)
                 queue[j % QUEUE] = queue[(j + 1) % QUEUE];
@@ -989,7 +1147,21 @@ DLLEXPORT BOOL WINAPI PeekMessageW(MSG *m, HWND f, unsigned a, unsigned b, unsig
     return PeekMessageA(m, f, a, b, fl);
 }
 
-DLLEXPORT BOOL WINAPI TranslateMessage(const MSG *m) { (void)m; return 0; }   /* see header */
+/* WM_KEYDOWN / WM_SYSKEYDOWN -> WM_CHAR / WM_SYSCHAR, queued as the very
+ * next message (before the WM_KEYUP), like on Windows. */
+DLLEXPORT BOOL WINAPI TranslateMessage(const MSG *m)
+{
+    if (!m || (m->message != WM_KEYDOWN && m->message != WM_SYSKEYDOWN))
+        return 0;
+    unsigned ch = (unsigned)(m->lParam >> 16) & 0xFF;
+    if (!ch || q_tail - q_head >= QUEUE)
+        return 0;
+    MSG *c = &queue[--q_head % QUEUE];
+    *c = *m;
+    c->message = m->message == WM_SYSKEYDOWN ? WM_SYSCHAR : WM_CHAR;
+    c->wParam = ch;
+    return 1;
+}
 
 DLLEXPORT LRESULT WINAPI DispatchMessageA(const MSG *m)
 {
@@ -1044,6 +1216,9 @@ DLLEXPORT BOOL WINAPI DestroyWindow(HWND h)
     return 1;
 }
 
+static bool menu_keymenu(struct wnd *top, unsigned c);
+DLLEXPORT BOOL WINAPI MessageBeep(unsigned);
+
 DLLEXPORT LRESULT WINAPI DefWindowProcA(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
 {
     struct wnd *w = wnd_of(h);
@@ -1079,6 +1254,26 @@ DLLEXPORT LRESULT WINAPI DefWindowProcA(HWND h, unsigned msg, WPARAM wp, LPARAM 
         return (LRESULT)strlen((char *)lp);
     case WM_GETTEXTLENGTH:
         return (LRESULT)strlen(w->text);
+    case WM_SYSKEYDOWN:
+        if (wp == VK_F4_ && (lp & KF_ALTDOWN_LP))       /* Alt+F4 */
+            send(top_of(w), WM_SYSCOMMAND, SC_CLOSE, 0);
+        return 0;
+    case WM_SYSCHAR:
+        send(top_of(w), WM_SYSCOMMAND, SC_KEYMENU, (LPARAM)wp);
+        return 0;
+    case WM_SYSCOMMAND:
+        switch (wp & 0xFFF0) {
+        case SC_CLOSE:
+            send(top_of(w), WM_CLOSE, 0, 0);
+            break;
+        case SC_KEYMENU:
+            if (!top_of(w)->menu || !menu_keymenu(top_of(w), (unsigned)lp))
+                MessageBeep(0);
+            break;
+        default:
+            break;
+        }
+        return 0;
     default:
         return 0;
     }
@@ -1097,6 +1292,29 @@ DLLEXPORT LRESULT WINAPI DefWindowProcW(HWND h, unsigned msg, WPARAM wp, LPARAM 
 #define DT_BOTTOM     0x08
 #define DT_SINGLELINE 0x20
 #define DT_CALCRECT   0x400
+#define DT_NOPREFIX   0x800
+
+/* One line without its "&" prefix markers (unless DT_NOPREFIX); *mn =
+ * index of the underlined character or -1. */
+static int strip_prefix(const char *s, int n, char *out, int max, unsigned fmt, int *mn)
+{
+    int k = 0;
+    *mn = -1;
+    for (int i = 0; i < n && k < max; i++) {
+        if (s[i] == '&' && !(fmt & DT_NOPREFIX)) {
+            if (i + 1 < n && s[i + 1] != '&') {
+                if (*mn < 0)
+                    *mn = k;
+                continue;
+            }
+            i++;
+            if (i >= n)
+                break;
+        }
+        out[k++] = s[i];
+    }
+    return k;
+}
 
 DLLEXPORT int WINAPI DrawTextA(HANDLE hdc, const char *s, int n, RECT *r, unsigned fmt)
 {
@@ -1105,6 +1323,8 @@ DLLEXPORT int WINAPI DrawTextA(HANDLE hdc, const char *s, int n, RECT *r, unsign
     SIZE line;
     GetTextExtentPoint32A(hdc, "M", 1, &line);
     int ch = line.cy, cw = line.cx;
+    char buf[256];
+    int mn;
     /* Split into lines (single line: ignore \n). */
     int lines = 1;
     if (!(fmt & DT_SINGLELINE))
@@ -1112,14 +1332,14 @@ DLLEXPORT int WINAPI DrawTextA(HANDLE hdc, const char *s, int n, RECT *r, unsign
             lines += s[i] == '\n';
     int total = lines * ch;
     if (fmt & DT_CALCRECT) {
-        int widest = 0, cur = 0;
-        for (int i = 0; i <= n; i++) {
-            if (i == n || (s[i] == '\n' && !(fmt & DT_SINGLELINE))) {
-                widest = cur > widest ? cur : widest;
-                cur = 0;
-            } else {
-                cur++;
-            }
+        int widest = 0;
+        for (int start = 0; start <= n;) {
+            int end = start;
+            while (end < n && !(s[end] == '\n' && !(fmt & DT_SINGLELINE)))
+                end++;
+            int len = strip_prefix(s + start, end - start, buf, sizeof(buf), fmt, &mn);
+            widest = len > widest ? len : widest;
+            start = end + 1;
         }
         r->right = r->left + widest * cw;
         r->bottom = r->top + total;
@@ -1134,15 +1354,22 @@ DLLEXPORT int WINAPI DrawTextA(HANDLE hdc, const char *s, int n, RECT *r, unsign
         int end = start;
         while (end < n && !(s[end] == '\n' && !(fmt & DT_SINGLELINE)))
             end++;
-        int len = end - start;
-        if (len && s[start + len - 1] == '\r')
-            len--;
+        int raw = end - start;
+        if (raw && s[start + raw - 1] == '\r')
+            raw--;
+        int len = strip_prefix(s + start, raw, buf, sizeof(buf), fmt, &mn);
         int x = r->left;
         if (fmt & DT_CENTER)
             x = (r->left + r->right - len * cw) / 2;
         else if (fmt & DT_RIGHT)
             x = r->right - len * cw;
-        TextOutA(hdc, x, y, s + start, len);
+        TextOutA(hdc, x, y, buf, len);
+        if (mn >= 0) {                      /* underline the mnemonic */
+            HANDLE b = CreateSolidBrush(GetTextColor(hdc));
+            RECT u = { x + mn * cw, y + ch - 2, x + (mn + 1) * cw, y + ch - 1 };
+            FillRect(hdc, &u, b);
+            DeleteObject(b);
+        }
         y += ch;
         start = end + 1;
     }
@@ -1300,7 +1527,8 @@ static LRESULT WINAPI static_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
         GetClientRect(h, &r);
         SetBkMode(dc, 1);
         SetTextColor(dc, 0x000000);
-        DrawTextA(dc, s->text, -1, &r, (s->style & 1) ? DT_CENTER : 0);   /* SS_CENTER */
+        DrawTextA(dc, s->text, -1, &r, ((s->style & 1) ? DT_CENTER : 0) |     /* SS_CENTER */
+                                       ((s->style & 0x80) ? DT_NOPREFIX : 0));  /* SS_NOPREFIX */
         EndPaint(h, &ps);
         return 0;
     }
@@ -1619,9 +1847,11 @@ static LRESULT WINAPI edit_proc(HWND h, unsigned msg, WPARAM wp, LPARAM lp)
 /* ------------------------------------------------------------ menus
  *
  * The menu bar is a 20-pixel strip at the top of the window buffer; the
- * client area starts below it. F10 opens the first menu, arrows move,
- * Enter chooses, Esc closes; the mouse works on the bar and the open
- * menu. A choice is posted as WM_COMMAND(id). No Alt accelerators. */
+ * client area starts below it. F10 opens the first menu, Alt+letter the
+ * menu with that "&" mnemonic (WM_SYSCHAR -> DefWindowProc ->
+ * WM_SYSCOMMAND SC_KEYMENU); arrows move, a letter or Enter chooses, Esc
+ * closes; the mouse works on the bar and the open menu. Text after a tab
+ * ("&Save\tCtrl+S") is right-aligned. A choice is posted as WM_COMMAND(id). */
 
 #define MF_GRAYED    0x0001
 #define MF_DISABLED  0x0002
@@ -1761,22 +1991,68 @@ static struct {
 static struct wnd *menu_state_top(void) { return ms.open ? ms.top : NULL; }
 static void menu_state_clear(void) { ms.open = false; ms.top = NULL; }
 
-static int label_len(const char *t)
+/* "&File" -> 'f' (0 if none; "&&" is a literal '&'). */
+static unsigned mnemonic(const char *t)
+{
+    for (; *t && *t != '\t'; t++)
+        if (*t == '&') {
+            if (t[1] == '&') {
+                t++;
+                continue;
+            }
+            unsigned c = (unsigned char)t[1];
+            return c >= 'A' && c <= 'Z' ? c + 32 : c;
+        }
+    return 0;
+}
+
+/* The label without '&' markers, up to the tab; *mn = index of the
+ * mnemonic character in it (-1 if none). Returns the length. */
+static int label_text(const char *t, char *out, int max, int *mn)
 {
     int n = 0;
-    for (; *t; t++)
-        n += *t != '&';
+    if (mn)
+        *mn = -1;
+    for (; *t && *t != '\t' && n < max - 1; t++) {
+        if (*t == '&') {
+            if (t[1] != '&') {
+                if (mn && *mn < 0 && t[1])
+                    *mn = n;
+                continue;
+            }
+            t++;
+        }
+        out[n++] = *t;
+    }
+    out[n] = 0;
     return n;
 }
 
-static void label_out(HANDLE dc, int x, int y, const char *t)
+static int label_len(const char *t)
 {
     char buf[64];
-    int n = 0;
-    for (; *t && n < 63; t++)
-        if (*t != '&')
-            buf[n++] = *t;
+    return label_text(t, buf, sizeof(buf), NULL);
+}
+
+/* Shortcut text after the tab, or "". */
+static const char *label_right(const char *t)
+{
+    while (*t && *t != '\t')
+        t++;
+    return *t ? t + 1 : t;
+}
+
+static void label_out(HANDLE dc, int x, int y, const char *t, uint32_t color)
+{
+    char buf[64];
+    int mn, n = label_text(t, buf, sizeof(buf), &mn);
     TextOutA(dc, x, y, buf, n);
+    if (mn >= 0) {                                   /* underline the mnemonic */
+        HANDLE b = CreateSolidBrush(color);
+        RECT u = { x + mn * 8, y + 14, x + mn * 8 + 8, y + 15 };
+        FillRect(dc, &u, b);
+        DeleteObject(b);
+    }
 }
 
 static int bar_x(struct menu *m, int index)
@@ -1789,10 +2065,13 @@ static int bar_x(struct menu *m, int index)
 
 static int popup_width(struct menu *m)
 {
-    int w = 0;
-    for (int i = 0; i < m->n; i++)
-        w = label_len(m->items[i].text) > w ? label_len(m->items[i].text) : w;
-    return w * 8 + 48;
+    int w = 0, r = 0;
+    for (int i = 0; i < m->n; i++) {
+        int l = label_len(m->items[i].text), k = (int)strlen(label_right(m->items[i].text));
+        w = l > w ? l : w;
+        r = k > r ? k : r;
+    }
+    return w * 8 + 48 + (r ? r * 8 + 24 : 0);
 }
 
 static int item_y(struct menu *m, int index)
@@ -1821,8 +2100,9 @@ static void menu_draw(struct wnd *top)
             FillRect(dc, &r, hl);
             DeleteObject(hl);
         }
-        SetTextColor(dc, (m->items[i].flags & MF_GRAYED) ? 0x6D6D6D : 0x000000);
-        label_out(dc, x + 8, 2, m->items[i].text);
+        uint32_t color = (m->items[i].flags & MF_GRAYED) ? 0x6D6D6D : 0x000000;
+        SetTextColor(dc, color);
+        label_out(dc, x + 8, 2, m->items[i].text, color);
     }
     struct menu *sub = open && ms.bar < m->n ? m->items[ms.bar].sub : NULL;
     if (sub) {
@@ -1847,10 +2127,14 @@ static void menu_draw(struct wnd *top)
                 FillRect(dc, &hr, hl);
                 DeleteObject(hl);
             }
-            SetTextColor(dc, (it->flags & MF_GRAYED) ? 0x6D6D6D : 0x000000);
+            uint32_t color = (it->flags & MF_GRAYED) ? 0x6D6D6D : 0x000000;
+            SetTextColor(dc, color);
             if (it->flags & MF_CHECKED)
                 TextOutA(dc, x + 8, iy + 2, "*", 1);
-            label_out(dc, x + 24, iy + 2, it->text);
+            label_out(dc, x + 24, iy + 2, it->text, color);
+            const char *right = label_right(it->text);
+            if (*right)
+                TextOutA(dc, x + wdt - 12 - (int)strlen(right) * 8, iy + 2, right, (int)strlen(right));
         }
     }
     DeleteDC(dc);
@@ -1905,32 +2189,58 @@ static void menu_choose(struct wnd *top, struct mitem *it)
 #define K_RIGHT 0x83
 #define K_F10 0x99
 
+/* Index of the bar item (or popup item) whose mnemonic is c, or -1. */
+static int find_mnemonic(struct menu *m, unsigned c)
+{
+    if (c >= 'A' && c <= 'Z')
+        c += 32;
+    for (int i = 0; m && c && i < m->n; i++)
+        if (!(m->items[i].flags & MF_SEPARATOR) && mnemonic(m->items[i].text) == c)
+            return i;
+    return -1;
+}
+
+/* WM_SYSCOMMAND SC_KEYMENU: Alt+letter on a window with a menu bar. */
+static bool menu_keymenu(struct wnd *top, unsigned c)
+{
+    struct menu *m = top->menu;
+    int i = find_mnemonic(m, c);
+    if (i < 0)
+        return false;
+    if (m->items[i].sub)
+        menu_open(top, i);
+    else
+        menu_choose(top, &m->items[i]);
+    return true;
+}
+
 static bool menu_key(struct wnd *top, unsigned key)
 {
     struct menu *m = top->menu;
+    unsigned k = key & 0xFF;
     if (!ms.open || ms.top != top) {
-        if (key == K_F10 && m && m->n) {
+        if (k == K_F10 && !(key & (K_CTRL | K_ALT)) && m && m->n) {
             menu_open(top, 0);
             return true;
         }
         return false;
     }
     struct menu *sub = m->items[ms.bar].sub;
-    switch (key) {
+    switch (k) {
     case 27:
     case K_F10:
         menu_close();
         break;
     case K_LEFT:
     case K_RIGHT:
-        menu_open(top, (ms.bar + (key == K_RIGHT ? 1 : m->n - 1)) % m->n);
+        menu_open(top, (ms.bar + (k == K_RIGHT ? 1 : m->n - 1)) % m->n);
         break;
     case K_UP:
     case K_DOWN:
         if (sub && ms.item >= 0) {
             int i = ms.item;
-            for (int k = 0; k < sub->n; k++) {
-                i = (i + (key == K_DOWN ? 1 : sub->n - 1)) % sub->n;
+            for (int n = 0; n < sub->n; n++) {
+                i = (i + (k == K_DOWN ? 1 : sub->n - 1)) % sub->n;
                 if (selectable(&sub->items[i]))
                     break;
             }
@@ -1945,8 +2255,18 @@ static bool menu_key(struct wnd *top, unsigned key)
         else
             menu_choose(top, &m->items[ms.bar]);   /* a command directly on the bar */
         break;
-    default:
-        break;                              /* swallowed while the menu is open */
+    default: {
+        /* A letter (with or without Alt): an item of the open menu, else
+         * another menu of the bar. */
+        int i = find_mnemonic(sub, k);
+        if (i >= 0) {
+            if (selectable(&sub->items[i]))
+                menu_choose(top, &sub->items[i]);
+        } else if (find_mnemonic(m, k) >= 0) {
+            menu_keymenu(top, k);
+        }
+        break;                              /* anything else is swallowed */
+    }
     }
     return true;
 }
@@ -2029,6 +2349,241 @@ DLLEXPORT BOOL WINAPI DrawMenuBar(HWND h)
         return 0;
     present(w);
     return 1;
+}
+
+/* ------------------------------------------------------------ menu resources
+ *
+ * RT_MENU templates: MENU (version 0) and MENUEX (version 1). */
+
+#define RT_MENU 4
+#define MF_END_ 0x0080
+
+static const WORD *sz_or_ord(const WORD *p, char *text, size_t size, WORD *ord);
+
+static const WORD *menu_items(struct menu *m, const WORD *p, bool ex, int depth)
+{
+    for (;;) {
+        unsigned flags, id = 0, type = 0;
+        bool popup, last;
+        char text[64];
+        if (ex) {
+            p = (const WORD *)(((ULONG_PTR)p + 3) & ~(ULONG_PTR)3);
+            type = *(const DWORD *)p;
+            unsigned state = *(const DWORD *)(p + 2);
+            id = *(const DWORD *)(p + 4);
+            unsigned res = p[6];
+            p += 7;
+            p = sz_or_ord(p, text, sizeof(text), NULL);
+            popup = res & 0x01;
+            last = res & MF_END_;
+            flags = (type & MF_SEPARATOR) | (state & (MF_GRAYED | MF_DISABLED | MF_CHECKED));
+            if (popup) {
+                p = (const WORD *)(((ULONG_PTR)p + 3) & ~(ULONG_PTR)3);
+                p += 2;                              /* help id */
+            }
+        } else {
+            flags = *p++;
+            popup = flags & MF_POPUP;
+            last = flags & MF_END_;
+            if (!popup)
+                id = *p++;
+            p = sz_or_ord(p, text, sizeof(text), NULL);
+            flags &= MF_GRAYED | MF_DISABLED | MF_CHECKED | MF_SEPARATOR;
+            if (!popup && !id && !text[0])
+                flags |= MF_SEPARATOR;
+        }
+        if (popup) {
+            struct menu *sub = depth < 4 ? menu_new() : NULL;
+            if (!sub)
+                return NULL;
+            p = menu_items(sub, p, ex, depth + 1);
+            if (!p || !AppendMenuA(m, MF_POPUP | flags, (ULONG_PTR)sub, text))
+                return NULL;
+        } else if (!AppendMenuA(m, flags, id, (flags & MF_SEPARATOR) ? NULL : text)) {
+            return NULL;
+        }
+        if (last)
+            return p;
+    }
+}
+
+DLLEXPORT HANDLE WINAPI LoadMenuIndirectA(const void *tmpl)
+{
+    const WORD *p = tmpl;
+    bool ex = p[0] == 1;
+    p = (const WORD *)((const BYTE *)(p + 2) + p[1]);   /* skip the header */
+    HANDLE m = menu_new();
+    if (m && !menu_items(m, p, ex, 0)) {
+        DestroyMenu(m);
+        return NULL;
+    }
+    return m;
+}
+
+DLLEXPORT HANDLE WINAPI LoadMenuIndirectW(const void *tmpl) { return LoadMenuIndirectA(tmpl); }
+
+DLLEXPORT HANDLE WINAPI LoadMenuA(HANDLE inst, const char *name)
+{
+    PVOID r = FindResourceA(inst, name, (const char *)(ULONG_PTR)RT_MENU);
+    const void *t = r ? LoadResource(inst, r) : NULL;
+    return t ? LoadMenuIndirectA(t) : NULL;
+}
+
+DLLEXPORT HANDLE WINAPI LoadMenuW(HANDLE inst, const WCHAR *name)
+{
+    PVOID r = FindResourceW(inst, name, (const WCHAR *)(ULONG_PTR)RT_MENU);
+    const void *t = r ? LoadResource(inst, r) : NULL;
+    return t ? LoadMenuIndirectA(t) : NULL;
+}
+
+/* ------------------------------------------------------------ accelerators
+ *
+ * TranslateAccelerator matches WM_KEYDOWN / WM_SYSKEYDOWN against FVIRTKEY
+ * entries (with the Shift/Ctrl/Alt state of the message), and WM_CHAR /
+ * WM_SYSCHAR against character entries ("^S" is Ctrl+S's character 19).
+ * A match sends WM_COMMAND(MAKEWPARAM(id, 1), 0) to the window, after
+ * WM_INITMENU, unless the command is a grayed item of the window's menu. */
+
+#define RT_ACCELERATOR 9
+#define FVIRTKEY  0x01
+#define FSHIFT    0x04
+#define FCONTROL  0x08
+#define FALT      0x10
+#define ACCEL_MAGIC 0x4C434341u            /* "ACCL" */
+
+typedef struct { BYTE fVirt; WORD key, cmd; } ACCEL;
+
+struct accel_table {
+    uint32_t magic;
+    int n;
+    ACCEL e[];
+};
+
+static struct accel_table *accel_of(HANDLE h)
+{
+    struct accel_table *t = h;
+    return t && t->magic == ACCEL_MAGIC ? t : NULL;
+}
+
+DLLEXPORT HANDLE WINAPI CreateAcceleratorTableA(const ACCEL *a, int n)
+{
+    if (!a || n <= 0) {
+        RtlSetLastWin32Error(87);
+        return NULL;
+    }
+    struct accel_table *t = RtlAllocateHeap(heap(), 0, sizeof(*t) + (SIZE_T)n * sizeof(ACCEL));
+    if (!t)
+        return NULL;
+    t->magic = ACCEL_MAGIC;
+    t->n = n;
+    memcpy(t->e, a, (SIZE_T)n * sizeof(ACCEL));
+    return t;
+}
+
+DLLEXPORT HANDLE WINAPI CreateAcceleratorTableW(const ACCEL *a, int n)
+{
+    return CreateAcceleratorTableA(a, n);
+}
+
+DLLEXPORT BOOL WINAPI DestroyAcceleratorTable(HANDLE h)
+{
+    struct accel_table *t = accel_of(h);
+    if (!t)
+        return 0;
+    t->magic = 0;
+    RtlFreeHeap(heap(), 0, t);
+    return 1;
+}
+
+DLLEXPORT int WINAPI CopyAcceleratorTableA(HANDLE h, ACCEL *out, int n)
+{
+    struct accel_table *t = accel_of(h);
+    if (!t)
+        return 0;
+    if (!out)
+        return t->n;
+    int k = n < t->n ? n : t->n;
+    memcpy(out, t->e, (SIZE_T)k * sizeof(ACCEL));
+    return k;
+}
+
+DLLEXPORT int WINAPI CopyAcceleratorTableW(HANDLE h, ACCEL *out, int n)
+{
+    return CopyAcceleratorTableA(h, out, n);
+}
+
+/* Resource form: 8-byte entries { WORD fFlags, key, cmd, pad }, the last
+ * one has 0x80 in fFlags. */
+static HANDLE load_accel(const WORD *r, DWORD size)
+{
+    ACCEL a[128];
+    int n = 0;
+    for (DWORD off = 0; off + 8 <= size && n < 128; off += 8) {
+        const WORD *e = (const WORD *)((const BYTE *)r + off);
+        a[n].fVirt = (BYTE)(e[0] & 0x7F);
+        a[n].key = e[1];
+        a[n].cmd = e[2];
+        n++;
+        if (e[0] & 0x80)
+            break;
+    }
+    return CreateAcceleratorTableA(a, n);
+}
+
+DLLEXPORT HANDLE WINAPI LoadAcceleratorsA(HANDLE inst, const char *name)
+{
+    PVOID r = FindResourceA(inst, name, (const char *)(ULONG_PTR)RT_ACCELERATOR);
+    const void *t = r ? LoadResource(inst, r) : NULL;
+    return t ? load_accel(t, SizeofResource(inst, r)) : NULL;
+}
+
+DLLEXPORT HANDLE WINAPI LoadAcceleratorsW(HANDLE inst, const WCHAR *name)
+{
+    PVOID r = FindResourceW(inst, name, (const WCHAR *)(ULONG_PTR)RT_ACCELERATOR);
+    const void *t = r ? LoadResource(inst, r) : NULL;
+    return t ? load_accel(t, SizeofResource(inst, r)) : NULL;
+}
+
+DLLEXPORT int WINAPI TranslateAcceleratorA(HWND h, HANDLE accel, MSG *m)
+{
+    struct accel_table *t = accel_of(accel);
+    struct wnd *w = wnd_of(h);
+    if (!t || !w || !m)
+        return 0;
+    bool key = m->message == WM_KEYDOWN || m->message == WM_SYSKEYDOWN;
+    bool chr = m->message == WM_CHAR || m->message == WM_SYSCHAR;
+    if (!key && !chr)
+        return 0;
+    BYTE mods = (BYTE)(((GetKeyState(VK_SHIFT_) & 0x8000) ? FSHIFT : 0) |
+                       ((GetKeyState(VK_CONTROL_) & 0x8000) ? FCONTROL : 0) |
+                       ((GetKeyState(VK_MENU_) & 0x8000) ? FALT : 0));
+    for (int i = 0; i < t->n; i++) {
+        ACCEL *e = &t->e[i];
+        bool hit;
+        if (e->fVirt & FVIRTKEY)
+            hit = key && e->key == (m->wParam & 0xFFFF) &&
+                  (e->fVirt & (FSHIFT | FCONTROL | FALT)) == mods;
+        else
+            hit = chr && e->key == (m->wParam & 0xFFFF) &&
+                  ((e->fVirt & FALT) != 0) == (m->message == WM_SYSCHAR);
+        if (!hit)
+            continue;
+        struct wnd *top = top_of(w);
+        if (top->menu) {
+            struct mitem *it = find_item(top->menu, e->cmd, 0);
+            send(top, WM_INITMENU, (WPARAM)top->menu, 0);
+            if (it && (it->flags & (MF_GRAYED | MF_DISABLED)))
+                return 1;                   /* swallowed, no command */
+        }
+        send(w, WM_COMMAND, (WPARAM)(e->cmd | (1u << 16)), 0);
+        return 1;
+    }
+    return 0;
+}
+
+DLLEXPORT int WINAPI TranslateAcceleratorW(HWND h, HANDLE accel, MSG *m)
+{
+    return TranslateAcceleratorA(h, accel, m);
 }
 
 /* ------------------------------------------------------------ LoadString */
@@ -2178,6 +2733,21 @@ static struct wnd *next_tabstop(struct wnd *dlg, struct wnd *from)
     return NULL;
 }
 
+static struct wnd *prev_tabstop(struct wnd *dlg, struct wnd *from)
+{
+    struct wnd *list[64];
+    int n = children_of(dlg, list, 64), at = 0;
+    for (int i = 0; i < n; i++)
+        if (list[i] == from)
+            at = i;
+    for (int k = 1; k <= n; k++) {
+        struct wnd *c = list[(at - k + 2 * n) % n];
+        if ((c->style & WS_TABSTOP) && c->visible && !(c->style & WS_DISABLED))
+            return c;
+    }
+    return NULL;
+}
+
 static HWND create_dialog(const BYTE *t, HWND parent, DLGPROC proc, LPARAM param)
 {
     const WORD *p = (const WORD *)t;
@@ -2297,8 +2867,30 @@ DLLEXPORT HWND WINAPI CreateDialogParamW(HANDLE inst, const WCHAR *name, HWND pa
 #define VK_RETURN_ 0x0D
 #define VK_ESCAPE_ 0x1B
 
-/* Dialog keyboard: Tab = next control, Enter = the focused push button or
- * the default button, Esc = IDCANCEL. Dispatches everything else. */
+/* The control a dialog mnemonic (Alt+letter, or the letter alone when
+ * the focus is on a button) selects: a button with "&x" itself, or for a
+ * label ("&Name:") the next tab stop after it. */
+static struct wnd *dialog_mnemonic(struct wnd *dlg, unsigned c)
+{
+    struct wnd *list[64];
+    int n = children_of(dlg, list, 64);
+    if (c >= 'A' && c <= 'Z')
+        c += 32;
+    for (int i = 0; i < n; i++) {
+        struct wnd *k = list[i];
+        if (!k->visible || (k->style & WS_DISABLED) || mnemonic(k->text) != c)
+            continue;
+        if (k->cls && name_eq(k->cls->name, "STATIC"))
+            return next_tabstop(dlg, k);
+        return k;
+    }
+    return NULL;
+}
+
+/* Dialog keyboard: Tab / Shift+Tab = next / previous tab stop, Enter = the
+ * focused push button or the default button, Esc = IDCANCEL, Alt+letter =
+ * the control with that mnemonic. Everything else is translated
+ * (WM_CHAR) and dispatched. */
 DLLEXPORT BOOL WINAPI IsDialogMessageA(HWND h, MSG *m)
 {
     struct wnd *dlg = wnd_of(h), *target = wnd_of(m->hwnd);
@@ -2307,21 +2899,19 @@ DLLEXPORT BOOL WINAPI IsDialogMessageA(HWND h, MSG *m)
     struct dialog *d = dialog_of(dlg);
     struct wnd *f = focus_wnd && wnd_of(focus_wnd) && top_of(focus_wnd) == dlg ? focus_wnd : NULL;
     bool want_return = f && f->cls && name_eq(f->cls->name, "EDIT") && (f->style & ES_WANTRETURN);
-    if ((m->message == WM_KEYDOWN || m->message == WM_KEYUP) &&
-        (m->wParam == VK_TAB_ || m->wParam == VK_ESCAPE_ || (m->wParam == VK_RETURN_ && !want_return)))
-        return 1;                           /* the WM_CHAR does the work */
-    if (m->message == WM_CHAR) {
-        if (m->wParam == '\t') {
-            struct wnd *n = next_tabstop(dlg, f);
+    bool in_edit = f && f->cls && name_eq(f->cls->name, "EDIT");
+    if (m->message == WM_KEYDOWN && !(GetKeyState(VK_CONTROL_) & 0x8000)) {
+        if (m->wParam == VK_TAB_) {
+            struct wnd *n = (GetKeyState(VK_SHIFT_) & 0x8000) ? prev_tabstop(dlg, f) : next_tabstop(dlg, f);
             if (n)
                 SetFocus(n);
             return 1;
         }
-        if (m->wParam == 27) {
+        if (m->wParam == VK_ESCAPE_) {
             send(dlg, WM_COMMAND, IDCANCEL_, (LPARAM)GetDlgItem(dlg, IDCANCEL_));
             return 1;
         }
-        if (m->wParam == '\r' && !want_return) {
+        if (m->wParam == VK_RETURN_ && !want_return) {
             if (f && f->cls && name_eq(f->cls->name, "BUTTON") && !is_checkbox(f)) {
                 send(f, BM_CLICK, 0, 0);
             } else {
@@ -2331,6 +2921,22 @@ DLLEXPORT BOOL WINAPI IsDialogMessageA(HWND h, MSG *m)
             return 1;
         }
     }
+    if (m->message == WM_CHAR && (m->wParam == '\t' || m->wParam == 27 ||
+                                  (m->wParam == '\r' && !want_return)))
+        return 1;                           /* handled at WM_KEYDOWN */
+    if (m->message == WM_SYSCHAR || (m->message == WM_CHAR && !in_edit && m->wParam > ' ' &&
+                                     m->wParam < 0x7F && dialog_mnemonic(dlg, (unsigned)m->wParam))) {
+        struct wnd *k = dialog_mnemonic(dlg, (unsigned)m->wParam);
+        if (!k) {
+            MessageBeep(0);
+            return 1;
+        }
+        SetFocus(k);
+        if (k->cls && name_eq(k->cls->name, "BUTTON"))
+            send(k, BM_CLICK, 0, 0);
+        return 1;
+    }
+    TranslateMessage(m);
     DispatchMessageA(m);
     return 1;
 }
@@ -2519,7 +3125,7 @@ DLLEXPORT int WINAPI MessageBoxA(HWND owner, const char *text, const char *capti
         return IDOK;
     }
     w->userdata = (LONG_PTR)&st;
-    CreateWindowExA(0, "STATIC", text, WS_CHILD | WS_VISIBLE, 20, 20, 380, 80, w,
+    CreateWindowExA(0, "STATIC", text, WS_CHILD | WS_VISIBLE | 0x80 /* SS_NOPREFIX */, 20, 20, 380, 80, w,
                     (HANDLE)(ULONG_PTR)MB_TEXT_ID, NULL, NULL);
     HWND ok = CreateWindowExA(0, "BUTTON", "OK", WS_CHILD | WS_VISIBLE, 310, 108, 90, 28, w,
                               (HANDLE)(ULONG_PTR)IDOK, NULL, NULL);
@@ -2529,6 +3135,7 @@ DLLEXPORT int WINAPI MessageBoxA(HWND owner, const char *text, const char *capti
     while (!st.done && GetMessageA(&m, NULL, 0, 0)) {
         if (wnd_of(m.hwnd) && top_of(m.hwnd) != w && m.message != WM_PAINT && m.message != WM_TIMER)
             continue;                       /* modal: input to other windows is dropped */
+        TranslateMessage(&m);
         DispatchMessageA(&m);
     }
     if (m.message == WM_QUIT && !st.done)
