@@ -3,6 +3,7 @@
 #include <nova/keyboard.h>
 #include <nova/kprintf.h>
 #include <nova/mouse.h>
+#include <nova/serial.h>
 #include <nova/spinlock.h>
 #include <stdbool.h>
 
@@ -12,14 +13,39 @@ static uint16_t buf[BUF_SIZE];
 static unsigned head, tail;
 static spinlock_t kbd_lock = SPINLOCK_INIT;
 
+static uint64_t n_scancodes, n_keys, n_dropped;
+
 static void push(uint16_t key)
 {
     uint64_t f = spin_lock_irqsave(&kbd_lock);
     unsigned next = (head + 1) % BUF_SIZE;
-    if (next != tail) {              /* drop when full */
+    bool full = next == tail;
+    if (!full) {
         buf[head] = key;
         head = next;
+        n_keys++;
+    } else {
+        n_dropped++;                 /* the consumer did not keep up */
     }
+    spin_unlock_irqrestore(&kbd_lock, f);
+    /* COM2: tools/qemu-test.sh types the next key once it sees this. */
+    if (full)
+        klog("kbd", "buffer full: key %#x dropped", key);
+    else
+        serial_event('k');
+}
+
+void keyboard_count_scancode(void)
+{
+    __atomic_add_fetch(&n_scancodes, 1, __ATOMIC_RELAXED);
+}
+
+void keyboard_get_stats(struct keyboard_stats *out)
+{
+    uint64_t f = spin_lock_irqsave(&kbd_lock);
+    out->scancodes = __atomic_load_n(&n_scancodes, __ATOMIC_RELAXED);
+    out->keys = n_keys;
+    out->dropped = n_dropped;
     spin_unlock_irqrestore(&kbd_lock, f);
 }
 

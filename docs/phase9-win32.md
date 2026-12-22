@@ -732,10 +732,8 @@ xuddi shunday `return t->tid` (thread tugab bo'shatilgan bo'lishi mumkin) ham tu
 - eski kod har safar `torn down twice` bilan yiqiladi;
 - tuzatilgan kod o'tadi.
 
-*Kuzatilgan, hal qilinmagan:* bir marta host og'ir yuklangan paytda `make test` ichidagi GPT
-boot'ida QEMU `sendkey` bilan yuborilgan ikki tugma yo'qoldi (`mkdir` o'rniga `mir`). Qayta
-ishga tushirilganda `make test` to'liq o'tdi. Sabab — QEMU monitor vaqti yoki PS/2 drayveri —
-aniqlanmagan.
+*Kuzatilgan:* bir marta host og'ir yuklangan paytda `make test` ichidagi GPT boot'ida QEMU
+`sendkey` bilan yuborilgan ikki tugma yo'qoldi (`mkdir` o'rniga `mir`). Sabab va yechim — 9.12.
 
 *Qo'shimcha himoyalar:*
 - `destroy_process` ikkinchi chaqiruvni chaqiruvchi manzili bilan aniqlaydi;
@@ -822,4 +820,55 @@ yangilanmay qolardi. Buni kernel'ning `[mouse]` logidagi koordinatalar ko'rsatdi
 - **Chizish tezligi:** rasmlar `SetPixel` bilan chiziladi (16x16 uchun yetarli).
 - **Bildirishnomalar:** control birinchi "W" xabarini olgach W kodlari bilan yuboriladi
   (`WM_NOTIFYFORMAT` so'ralmaydi).
+
+## 9.12 Testlarda tugmalar yo'qolishi: sabab va yechim
+
+**Muammo:** host og'ir yuklangan bir paytda `make test` da ikki tugma yo'qoldi (`mkdir` o'rniga
+`mir`).
+
+### Tekshiruv
+1. **Yuklamasiz qayta hosil qilish** — 20 buyruq, 300 tugma: xato yo'q.
+2. **8 ta CPU yuklovchi + 3 ta parallel QEMU** — 3×20 buyruq: xato yo'q.
+3. **Bitta monitor ulanishida 15 tugmali zarb** — xato yo'q. QEMU kiritish hodisalarini o'z
+   navbatida tartiblaydi, shuning uchun monitor buyruqlari to'planib qolishi sabab emas.
+4. **Yangi diagnostika buyrug'i `stall <ms>`** — CPU'ni uzilishlar o'chiq holatda ushlab turadi,
+   shu paytda NovaOS PS/2 portini o'qimaydi. `stall 3000` paytida 30 tugma yuborildi: faqat
+   birinchi 8 tasi (`mkdir /d`) yetib keldi, qolganlari yo'qoldi, keyingi buyruq esa unga
+   qo'shilib ketdi (`mkdir /dkbdstat`).
+
+**Sabab:** QEMU'ning PS/2 klaviatura navbati 16 bayt — taxminan 8 tugma (bosish + qo'yib yuborish).
+Mehmon OS baytlarni o'qimayotgan paytda tugmalar kelaversa, QEMU ortiqchasini tashlab yuboradi.
+Test vositasi esa tugmalarni qat'iy 80 ms oraliqda yuborardi. Host vCPU'ni bir lahzaga to'xtatsa
+(bir martalik yiqilishda shunday bo'lgan), QEMU'ning taymerlari ishlashda davom etib, navbatni
+to'ldirgan. Baytlar QEMU ichida yo'qoladi — NovaOS ularni tiklay olmaydi. Haqiqiy klaviaturaning
+ichki buferi ham chekli.
+
+### Yechim (test vositasi)
+- **Kernel — COM2 hodisa kanali:** navbatga qo'shilgan har bir tugma uchun ikkinchi serial portga
+  (COM2) bitta bayt yuboriladi. COM2 loopback bilan tekshiriladi; u bo'lmasa (QEMU'da ikkinchi
+  `-serial` berilmasa, yoki haqiqiy kompyuterda) hech narsa qilinmaydi.
+  - Birinchi urinishda bu belgi COM1 logiga yozilgan edi (`[kbd] in`). Lekin u `test-console` da
+    dastur echo qilgan qatorlarning o'rtasiga tushib, `> print(6*7)` qatorlarini bo'lib yubordi.
+    Shuning uchun u alohida kanalga ko'chirildi.
+  - Shell'dagi eski `[kbd] key '...'` logi olib tashlandi.
+- **`qemu-test.sh`:** ikkinchi `-serial file:keys-<rejim>.log` qo'shadi. Har bir `sendkey`
+  (`MON_CMDS` va `KEYS`) dan keyin shu fayl bir baytga o'sguncha kutadi. Natijada QEMU navbatida
+  eng ko'pi bilan bitta tugma turadi.
+- **Kutish:** tugma kelmasa, KVM'da 3 s, TCG'da 12 s kutiladi. Keyin
+  `WARN: key '...' was not received` yoziladi va test davom etadi.
+- **Tekshiruv:** `stall 3000` paytida 49 tugmaning hammasi yetib keldi (oldin 8 tasi).
+
+### Yangi diagnostika
+- **`stall <ms>`:** shell buyrug'i, uzilishlarni o'chirib kutadi (sinov uchun).
+- **`kbdstat`:** shell buyrug'i — scancode'lar, navbatga qo'shilgan va bufer to'lgani uchun
+  tashlangan tugmalar soni.
+- **Bufer to'lishi:** kernel'ning 256 tugmali buferi to'lsa, endi bu jimgina emas,
+  `[kbd] buffer full: key ... dropped` deb logga yoziladi.
+
+### Cheklovlar
+- **Tiklab bo'lmaydi:** mehmon uzoq ishlamasa, QEMU (yoki haqiqiy klaviatura) yo'qotgan
+  baytlarni NovaOS tiklay olmaydi. Yechim faqat test vositasining yozish usulida.
+- **Klaviaturasiz tugmalar:** NovaOS navbatga hech narsa qo'shmaydigan tugmalar (masalan,
+  faqat Shift) bilan `sendkey` testlarda ishlatilmaydi. Ular har biri bir kutish muddatini
+  isrof qiladi va `WARN` beradi.
 

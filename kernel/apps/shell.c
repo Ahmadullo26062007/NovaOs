@@ -30,6 +30,13 @@
 #include <nova/version.h>
 #include <nova/vfs.h>
 
+static inline uint64_t rdtsc_now(void)
+{
+    uint32_t lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+
 static char line[128];
 static size_t len;
 static bool fg_started;               /* the command gave the console to a program */
@@ -114,6 +121,26 @@ static bool parse_uint(const char *s, uint64_t *out)
     }
     *out = v;
     return true;
+}
+
+/* Diagnosis: the CPU runs with interrupts disabled for <ms> (keyboard
+ * bytes are then not read; the controller / QEMU must hold them). */
+static void cmd_stall(const char *arg)
+{
+    uint64_t ms;
+    if (!parse_uint(arg, &ms) || ms > 10000) {
+        kprintf("usage: stall <ms> (at most 10000)\n");
+        return;
+    }
+    uint64_t t0 = timer_uptime_ms(), c0 = rdtsc_now();
+    while (timer_uptime_ms() < t0 + 20)
+        cpu_pause();
+    uint64_t per_ms = (rdtsc_now() - c0) / 20;
+    uint64_t f = irq_save(), end = rdtsc_now() + per_ms * ms;
+    while (rdtsc_now() < end)
+        cpu_pause();
+    irq_restore(f);
+    kprintf("stall: %lu ms with interrupts off\n", ms);
 }
 
 static void cmd_ps(void)
@@ -267,7 +294,8 @@ static void run_command(const char *cmd)
                 "          beep [hz], ls [path], cat <file>, write|append <file> <text>,\n"
                 "          mkdir <dir>, rm <path>,\n"
                 "          readsec <lba> (first disk), clear,\n"
-                "          shutdown (or exit, poweroff), reboot, crash\n");
+                "          shutdown (or exit, poweroff), reboot, crash,\n"
+                "          kbdstat, stall <ms> (diagnosis)\n");
     } else if (!strcmp(cmd, "mem")) {
         struct heap_stats hs;
         heap_get_stats(&hs);
@@ -277,6 +305,13 @@ static void run_command(const char *cmd)
         kprintf("heap: %zu KiB mapped, %zu B used, %zu B free in %zu blocks\n",
                 hs.mapped_bytes >> 10, hs.used_bytes, hs.free_bytes,
                 hs.block_count);
+    } else if (!strncmp_prefix(cmd, "stall ")) {
+        cmd_stall(cmd + 6);
+    } else if (!strcmp(cmd, "kbdstat")) {
+        struct keyboard_stats ks;
+        keyboard_get_stats(&ks);
+        kprintf("kbd: %lu scancodes, %lu keys queued, %lu dropped (buffer full)\n",
+                ks.scancodes, ks.keys, ks.dropped);
     } else if (!strcmp(cmd, "uptime")) {
         uint64_t ms = timer_uptime_ms();
         kprintf("uptime: %lu.%03lu s (%lu ticks, %s at %u Hz)\n", ms / 1000,
@@ -431,7 +466,6 @@ void shell_key(uint16_t key)
 
 void shell_input(char c)
 {
-    klog("kbd", "key '%c' (%u)", c >= ' ' ? c : '?', (unsigned)c);
     if ((unsigned char)c >= 0x80 || c == 27)
         return;                                  /* arrows, F-keys, Esc: not for the shell */
     if (c == '\n') {

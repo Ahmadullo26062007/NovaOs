@@ -43,6 +43,12 @@ bool keyboard_getkey(uint16_t *out);
 #define KEY_INSERT 0x89
 #define KEY_F1     0x90                  /* KEY_F1 + n - 1 = Fn, up to F12 */
 
+/* Counters for diagnosis (shell "kbdstat"). */
+struct keyboard_stats { uint64_t scancodes, keys, dropped; };
+void keyboard_get_stats(struct keyboard_stats *out);
+/* For drivers: one raw byte arrived (PS/2 scancode / USB report). */
+void keyboard_count_scancode(void);
+
 /* For drivers: queue one character (safe from IRQ context). */
 void keyboard_push_char(char c);
 /* For drivers: a key press. plain = the key's unshifted character,

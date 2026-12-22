@@ -46,8 +46,10 @@ ACCEL="-accel tcg -cpu max"
 if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then ACCEL="-accel kvm -cpu host"; fi
 [ "${NO_KVM:-0}" = 1 ] && ACCEL="-accel tcg -cpu max"   # force pure emulation
 
+KEYLOG="$OUT/keys-$MODE.log"                # COM2: one byte per key the kernel queued
+rm -f "$KEYLOG"
 ARGS=(-M q35 -m 512M $ACCEL -no-reboot
-      -display none -serial "file:$SERIAL"
+      -display none -serial "file:$SERIAL" -serial "file:$KEYLOG"
       -monitor "unix:$MON,server,nowait")
 
 # shellcheck disable=SC2206
@@ -87,6 +89,25 @@ for ((i = 0; i < TIMEOUT * 4; i++)); do
 done
 
 keys_ok=1
+# Typing: the next key goes out once the guest has queued the previous one
+# (a byte on COM2, the file $KEYLOG). Fixed delays lost keys under host load: when the
+# guest does not run for a moment, QEMU's PS/2 queue (16 bytes, about 8
+# keys) overflows and QEMU drops the rest (docs/phase9-win32.md, 9.12).
+KEY_TIMEOUT=${KEY_TIMEOUT:-$([ "$ACCEL" = "-accel tcg -cpu max" ] && echo 12 || echo 3)}
+keys_in() { stat -c %s "$KEYLOG" 2>/dev/null || echo 0; }
+keys_seen=""
+send_key() {
+    [ -n "$keys_seen" ] || keys_seen=$(keys_in)
+    monitor "sendkey $1"
+    keys_seen=$((keys_seen + 1))
+    local w
+    for ((w = 0; w < KEY_TIMEOUT * 50; w++)); do
+        [ "$(keys_in)" -ge "$keys_seen" ] && { sleep 0.02; return; }
+        sleep 0.02
+    done
+    echo "WARN: key '$1' was not received by the guest within ${KEY_TIMEOUT}s"
+    keys_seen=$(keys_in)
+}
 # "wait"/"waitn" give up after WAIT_TIMEOUT seconds (default 20, 4x without KVM).
 WAIT_TIMEOUT=${WAIT_TIMEOUT:-$([ "$ACCEL" = "-accel tcg -cpu max" ] && echo 80 || echo 20)}
 WAIT_STEPS=$((WAIT_TIMEOUT * 4))
@@ -114,7 +135,8 @@ if [ "$ok" = 1 ] && { [ -n "${KEYS:-}" ] || [ -n "${MON_CMDS:-}" ]; }; then
                         grep -qF -- "${c#wait }" "$SERIAL" && break
                         sleep 0.25
                     done ;;
-                sendkey\ *|mouse_button\ *) monitor "$c"; sleep 0.08 ;;   # fast enough for double clicks
+                sendkey\ *) send_key "${c#sendkey }" ;;
+                mouse_button\ *) monitor "$c"; sleep 0.08 ;;   # fast enough for double clicks
                 *) monitor "$c"; sleep 0.3 ;;
             esac
         done
@@ -122,7 +144,7 @@ if [ "$ok" = 1 ] && { [ -n "${KEYS:-}" ] || [ -n "${MON_CMDS:-}" ]; }; then
 fi
 if [ "$ok" = 1 ] && [ -n "${KEYS:-}" ]; then
     keys_ok=0
-    for k in $KEYS; do monitor "sendkey $k"; sleep 0.08; done
+    for k in $KEYS; do send_key "$k"; done
     for ((i = 0; i < 40; i++)); do
         if grep -qF "${KEYS_EXPECT:?KEYS_EXPECT required with KEYS}" "$SERIAL"; then keys_ok=1; break; fi
         sleep 0.25

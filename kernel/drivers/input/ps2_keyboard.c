@@ -88,6 +88,7 @@ static unsigned mods(void)
 static void keyboard_irq(void)
 {
     uint8_t sc = inb(PS2_DATA);
+    keyboard_count_scancode();
 
     if (sc == 0xE0) {
         extended = true;

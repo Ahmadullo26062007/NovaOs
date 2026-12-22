@@ -9,6 +9,7 @@
 #include <nova/serial.h>
 
 #define COM1 0x3F8
+#define COM2 0x2F8
 
 /* Register offsets from the base port. */
 #define UART_DATA        0   /* DLAB=0: RX/TX buffer; DLAB=1: divisor low  */
@@ -74,3 +75,42 @@ void serial_write(const char *s)
     while (*s)
         serial_putc(*s++);
 }
+
+/* ------------------------------------------------------------ COM2: test events
+ *
+ * A second UART, when there is one (QEMU: a second -serial), carries one
+ * byte per event for the test tools (tools/qemu-test.sh counts the keys the
+ * kernel has queued) without mixing into the COM1 log. */
+static bool com2_ok;
+
+static void com2_init(void)
+{
+    outb(COM2 + UART_IER, 0x00);
+    outb(COM2 + UART_LCR, 0x80);
+    outb(COM2 + UART_DATA, 0x01);
+    outb(COM2 + UART_IER, 0x00);
+    outb(COM2 + UART_LCR, 0x03);
+    outb(COM2 + UART_FCR, 0xC7);
+    outb(COM2 + UART_MCR, 0x1E);
+    outb(COM2 + UART_DATA, 0x5A);
+    com2_ok = inb(COM2 + UART_DATA) == 0x5A;
+    outb(COM2 + UART_MCR, 0x0F);
+}
+
+void serial_event(char c)
+{
+    static bool tried;
+    uint64_t f = irq_save();
+    if (!tried) {
+        tried = true;
+        com2_init();
+    }
+    if (com2_ok)
+        for (int spins = 0; spins < 100000; spins++)
+            if (inb(COM2 + UART_LSR) & LSR_THR_EMPTY) {
+                outb(COM2 + UART_DATA, (uint8_t)c);
+                break;
+            }
+    irq_restore(f);
+}
+
