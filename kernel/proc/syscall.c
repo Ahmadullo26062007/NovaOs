@@ -539,6 +539,18 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
             r = vfs_rename(from, to);
         break;
     }
+    case SYS_LOCK: {
+        struct file *file = fd_get(p, f->rdi);
+        if (!file || f->rdi < 3)
+            r = -E_BADF;
+        else if (f->r10 & LOCK_UNLOCK)
+            r = vfs_unlock(file, f->rsi, f->rdx);
+        else
+            r = vfs_lock(file, f->rsi, f->rdx,
+                         (f->r10 & LOCK_EXCLUSIVE ? VFS_LOCK_EXCLUSIVE : 0) |
+                         (f->r10 & LOCK_WAIT ? VFS_LOCK_WAIT : 0));
+        break;
+    }
     case SYS_CONSOLE:
         r = sys_console(p, f->rdi, f->rsi, f->rdx, f->r10);
         break;

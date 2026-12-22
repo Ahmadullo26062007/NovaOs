@@ -43,6 +43,8 @@ struct process {
     uint64_t mapped_bytes;
     char arg[128];                /* argument string (SYS_GETARG) */
     struct file *fds[PROCESS_FDS];  /* 0..2 are the console */
+    void *destroyed_by;           /* diagnosis: teardown caller */
+    uint32_t reaped_tid;          /* diagnosis: last thread reaped */
     struct process *next;
 };
 

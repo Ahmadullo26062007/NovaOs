@@ -58,6 +58,12 @@ __attribute__((weak)) void process_reap(struct thread *t)
 
 static void ready_push(struct thread *t)
 {
+    /* Invariants (a broken one would corrupt the queues silently). */
+    if (t->state == T_DEAD)
+        panic("sched: dead thread %u '%s' put on the ready queue", t->tid, t->name);
+    for (struct thread *q = ready_head; q; q = q->next)
+        if (q == t)
+            panic("sched: thread %u '%s' queued twice", t->tid, t->name);
     t->state = T_READY;
     t->next = NULL;
     if (ready_tail)
@@ -143,6 +149,9 @@ static void schedule_locked(void)
         return;
     }
     if (prev->state == T_DEAD) {
+        for (struct thread *z = zombies; z; z = z->next)
+            if (z == prev)
+                panic("sched: thread %u '%s' is already a zombie", prev->tid, prev->name);
         prev->next = zombies;
         zombies = prev;
     } else if (prev == c->idle) {

@@ -18,6 +18,9 @@ DLLIMPORT NTSTATUS NTAPI NtProtectVirtualMemory(HANDLE, PVOID *, PSIZE_T, ULONG,
 DLLIMPORT NTSTATUS NTAPI NtQueryInformationThread(HANDLE, ULONG, PVOID, ULONG, PULONG);
 DLLIMPORT NTSTATUS NTAPI RtlSleepConditionVariableCS(PVOID, PVOID, const LARGE_INTEGER *);
 DLLIMPORT NTSTATUS NTAPI RtlSleepConditionVariableSRW(PVOID, PVOID, const LARGE_INTEGER *, ULONG);
+DLLIMPORT NTSTATUS NTAPI NtLockFile(HANDLE, HANDLE, PVOID, PVOID, IO_STATUS_BLOCK *, LARGE_INTEGER *,
+                                    LARGE_INTEGER *, ULONG, BOOLEAN, BOOLEAN);
+DLLIMPORT NTSTATUS NTAPI NtUnlockFile(HANDLE, IO_STATUS_BLOCK *, LARGE_INTEGER *, LARGE_INTEGER *, ULONG);
 DLLIMPORT size_t strlen(const char *);
 DLLIMPORT void *memcpy(void *, const void *, size_t);
 
@@ -651,20 +654,79 @@ BOOL WINAPI GetDiskFreeSpaceA(const char *root, DWORD *spc, DWORD *bps, DWORD *f
 
 /* ------------------------------------------------------------ files: misc */
 
-/* Byte-range locks are NOT implemented: the kernel has no file locks, so
- * these succeed without locking anything. Two processes writing one file
- * at the same time (e.g. two sqlite3.exe on one database) are not
- * protected from each other; within one process they are not needed. */
+/* Byte-range locks: kernel locks (SYS_LOCK) with the Windows rules. A lock
+ * belongs to the handle that took it and goes away with UnlockFile(Ex) or
+ * when the handle is closed (or the process ends). Exclusive locks keep
+ * other handles from reading and writing the range, shared locks keep
+ * everybody from writing it (ReadFile/WriteFile: ERROR_LOCK_VIOLATION). */
+#define LOCKFILE_FAIL_IMMEDIATELY 1
+#define LOCKFILE_EXCLUSIVE_LOCK   2
+
+typedef struct {
+    ULONG_PTR Internal, InternalHigh;
+    DWORD Offset, OffsetHigh;
+    HANDLE hEvent;
+} OVERLAPPED_K;
+
+static BOOL lock_result(NTSTATUS s)
+{
+    if (NT_SUCCESS(s))
+        return 1;
+    RtlSetLastWin32Error(RtlNtStatusToDosError(s));
+    return 0;
+}
+
+static BOOL lock_range(HANDLE h, uint64_t off, uint64_t len, bool exclusive, bool wait)
+{
+    IO_STATUS_BLOCK io;
+    LARGE_INTEGER o, l;
+    o.QuadPart = (int64_t)off;
+    l.QuadPart = (int64_t)len;
+    return lock_result(NtLockFile(h, NULL, NULL, NULL, &io, &o, &l, 0, !wait, exclusive));
+}
+
+static BOOL unlock_range(HANDLE h, uint64_t off, uint64_t len)
+{
+    IO_STATUS_BLOCK io;
+    LARGE_INTEGER o, l;
+    o.QuadPart = (int64_t)off;
+    l.QuadPart = (int64_t)len;
+    return lock_result(NtUnlockFile(h, &io, &o, &l, 0));
+}
+
 BOOL WINAPI LockFileEx(HANDLE h, DWORD flags, DWORD reserved, DWORD lo, DWORD hi, PVOID ov)
 {
-    (void)h; (void)flags; (void)reserved; (void)lo; (void)hi; (void)ov;
-    return 1;
+    OVERLAPPED_K *o = ov;
+    if (reserved || !o) {
+        RtlSetLastWin32Error(87);                /* ERROR_INVALID_PARAMETER */
+        return 0;
+    }
+    BOOL ok = lock_range(h, ((uint64_t)o->OffsetHigh << 32) | o->Offset, ((uint64_t)hi << 32) | lo,
+                         flags & LOCKFILE_EXCLUSIVE_LOCK, !(flags & LOCKFILE_FAIL_IMMEDIATELY));
+    if (ok)
+        o->Internal = 0;
+    return ok;
 }
 
 BOOL WINAPI UnlockFileEx(HANDLE h, DWORD reserved, DWORD lo, DWORD hi, PVOID ov)
 {
-    (void)h; (void)reserved; (void)lo; (void)hi; (void)ov;
-    return 1;
+    OVERLAPPED_K *o = ov;
+    if (reserved || !o) {
+        RtlSetLastWin32Error(87);
+        return 0;
+    }
+    return unlock_range(h, ((uint64_t)o->OffsetHigh << 32) | o->Offset, ((uint64_t)hi << 32) | lo);
+}
+
+/* LockFile: an exclusive lock that fails at once if the range is taken. */
+BOOL WINAPI LockFile(HANDLE h, DWORD off_lo, DWORD off_hi, DWORD len_lo, DWORD len_hi)
+{
+    return lock_range(h, ((uint64_t)off_hi << 32) | off_lo, ((uint64_t)len_hi << 32) | len_lo, 1, 0);
+}
+
+BOOL WINAPI UnlockFile(HANDLE h, DWORD off_lo, DWORD off_hi, DWORD len_lo, DWORD len_hi)
+{
+    return unlock_range(h, ((uint64_t)off_hi << 32) | off_lo, ((uint64_t)len_hi << 32) | len_lo);
 }
 
 /* The NovaOS VFS keeps no file times: setting them is accepted and has no

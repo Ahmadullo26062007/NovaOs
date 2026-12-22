@@ -241,7 +241,7 @@ LUA_SRCS   := lapi lcode lctype ldebug ldo ldump lfunc lgc llex lmem lobject lop
     lstate lstring ltable ltm lundump lvm lzio lauxlib lbaselib lcorolib ldblib liolib lmathlib \
     loadlib loslib lstrlib ltablib lutf8lib linit lua
 LUA_OBJS   := $(LUA_SRCS:%=$(PORT_DIR)/lua/%.o)
-PORT_SCRIPTS := lua-test.lua sqltest.sql sqltest2.sql
+PORT_SCRIPTS := lua-test.lua sqltest.sql sqltest2.sql sqlconc-a.sql sqlconc-b.sql sqlconc-check.sql
 PORT_EXES  := $(if $(and $(MINGW_CC),$(WIN_EXES)),$(BUILD_DIR)/apps/lua.exe $(BUILD_DIR)/apps/sqlite3.exe \
     $(PORT_SCRIPTS:%=$(BUILD_DIR)/apps/%))
 

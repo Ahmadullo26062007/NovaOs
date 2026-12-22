@@ -4,6 +4,7 @@
 #include <nova/conin.h>
 #include <nova/heap.h>
 #include <nova/kprintf.h>
+#include <nova/panic.h>
 #include <nova/pmm.h>
 #include <nova/process.h>
 #include <nova/sched.h>
@@ -349,30 +350,38 @@ static int spawn(const char *name, const char *arg, bool foreground)
     snprintf(p->name, sizeof(p->name), "%s", name);
     snprintf(p->arg, sizeof(p->arg), "%s", arg);
 
+    size_t pages = vmm_space_pages(p->as);
+    uint64_t entry = p->entry;
+
     /* proc_lock is held until the thread is registered: even if it runs and
-     * dies on another CPU at once, its reap waits for the lock. */
+     * dies on another CPU at once, its reap waits for the lock. Once the
+     * lock is dropped, p may already be gone (the program can run, exit and
+     * be reaped before we get the CPU back): use only the copies below. */
     uint64_t f = spin_lock_irqsave(&proc_lock);
-    p->pid = next_pid++;
+    uint32_t pid = p->pid = next_pid++;
     p->next = procs;
     procs = p;
-    p->thread = thread_create_for(p->name, process_main, p, p);
-    if (p->thread) {
-        p->threads = p->thread;
+    struct thread *th = thread_create_for(p->name, process_main, p, p);
+    p->thread = th;
+    if (th) {
+        p->threads = th;
         p->nthreads = 1;
         if (foreground)
-            conin_attach(p->pid);                /* before it can read */
+            conin_attach(pid);                   /* before it can read */
+    } else {
+        unlink_process(p);                       /* never ran: still ours */
     }
     spin_unlock_irqrestore(&proc_lock, f);
-    if (!p->thread) {
-        f = spin_lock_irqsave(&proc_lock);
-        unlink_process(p);
-        spin_unlock_irqrestore(&proc_lock, f);
+#ifdef NOVA_KTEST
+    if (!strcmp(NOVA_KTEST, "spawnrace"))
+        sched_sleep_ms(100);                     /* the program runs and exits meanwhile */
+#endif
+    if (!th) {
         destroy_process(p);
         goto out;
     }
-    klog("proc", "started '%s' pid %u (entry %#lx, %zu pages)", p->name, p->pid,
-         p->entry, vmm_space_pages(p->as));
-    ret = (int)p->pid;
+    klog("proc", "started '%s' pid %u (entry %#lx, %zu pages)", name, pid, entry, pages);
+    ret = (int)pid;
 out:
     kfree(owned);
     return ret;
@@ -439,6 +448,12 @@ static void unlink_process(struct process *p)
 /* p is no longer reachable from the process list. */
 static void destroy_process(struct process *p)
 {
+    /* Diagnosis of a rare double teardown (see docs/phase9-win32.md, 9.10). */
+    void *caller = __builtin_return_address(0);
+    if (p->destroyed_by)
+        panic("destroy_process: pid %u '%s' torn down twice (now from %p, first from %p, "
+              "reaped tid %u)", p->pid, p->name, caller, p->destroyed_by, p->reaped_tid);
+    p->destroyed_by = caller;
     klog("proc", "pid %u '%s' gone, resources freed", p->pid, p->name);
     uwin_process_exit(p);
     conin_process_gone(p->pid);
@@ -454,6 +469,9 @@ void process_reap(struct thread *t)
 {
     struct process *p = t->proc;
     uint64_t f = spin_lock_irqsave(&proc_lock);
+    if (p->nthreads == 0)
+        panic("process_reap: thread %u of pid %u '%s' reaped after the process", t->tid,
+              p->pid, p->name);
     struct thread **pp = &p->threads;
     while (*pp && *pp != t)
         pp = &(*pp)->proc_next;
@@ -461,6 +479,7 @@ void process_reap(struct thread *t)
         *pp = t->proc_next;
     if (p->thread == t)
         p->thread = p->threads;
+    p->reaped_tid = t->tid;
     bool last = --p->nthreads == 0;
     if (last)
         unlink_process(p);
@@ -692,15 +711,17 @@ int64_t process_thread_create(struct process *p, uint64_t entry, uint64_t stack,
     st->arg = arg;
     uint64_t f = spin_lock_irqsave(&proc_lock);
     struct thread *t = thread_create_for(p->name, user_thread_main, st, p);
+    int64_t tid = 0;
     if (t) {
         t->proc_next = p->threads;
         p->threads = t;
         p->nthreads++;
+        tid = t->tid;                            /* t may be freed once unlocked */
     }
     spin_unlock_irqrestore(&proc_lock, f);
     if (!t) {
         kfree(st);
         return -12;
     }
-    return t->tid;
+    return tid;
 }

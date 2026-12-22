@@ -976,10 +976,18 @@ static int f_rename(struct fs *fs, const char *from, const char *to)
     return 0;
 }
 
+/* Same directory entry = same file (rename moves every open handle). */
+static bool f_same(struct fs *fs, void *h1, void *h2)
+{
+    (void)fs;
+    struct fat_file *a = h1, *b = h2;
+    return a->dir == b->dir && a->index == b->index;
+}
+
 static const struct fs_ops fat_ops = {
     .open = f_open, .read = f_read, .write = f_write, .size = f_size, .close = f_close,
     .readdir = f_readdir, .stat = f_stat, .mkdir = f_mkdir, .unlink = f_unlink,
-    .rename = f_rename, .truncate = f_truncate,
+    .rename = f_rename, .truncate = f_truncate, .same = f_same,
 };
 
 /* ------------------------------------------------------------ mount */

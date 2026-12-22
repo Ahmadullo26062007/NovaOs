@@ -38,9 +38,23 @@ if [ $PORTS = 1 ]; then
     M+=";$(type_cmd 'run lua.exe /apps/lua-test.lua alpha');wait lua: all;sleep 1"
     M+=";$(type_cmd 'run sqlite3.exe -init /apps/sqltest.sql /disk0/TEST.DB');wait sqlite: done;sleep 1.5"
     M+=";$(type_cmd 'run sqlite3.exe -init /apps/sqltest2.sql /disk0/TEST.DB');wait second run done;sleep 1.5"
+    # 9.10: two writers at the same time, kept apart by LockFileEx.
+    M+=";$(type_cmd 'run sqlite3.exe -init /apps/sqlconc-a.sql /disk0/CONC.DB')"
+    M+=";$(type_cmd 'run sqlite3.exe -init /apps/sqlconc-b.sql /disk0/CONC.DB')"
+    M+=";wait conc A: done;wait conc B: done;sleep 1.5"
+    M+=";$(type_cmd 'run sqlite3.exe -init /apps/sqlconc-check.sql /disk0/CONC.DB');wait conc: integrity;sleep 1.5"
+fi
+# 9.10: byte-range locks (mglock.exe "hold" is a second process).
+MGLOCK=0
+[ -f build/apps/mglock.exe ] && [ -f build/apps/msvcrt.dll ] && MGLOCK=1
+if [ $MGLOCK = 1 ]; then
+    M+=";$(type_cmd 'run mglock.exe hold');wait mglock: holding"
+    M+=";$(type_cmd 'run mglock.exe');wait mglock: all;sleep 0.5"
 fi
 
-QEMU_EXTRA="-drive id=fat,file=$IMG,format=raw,if=none -device ide-hd,drive=fat,bus=ide.4" \
+# Without KVM the SQLite writers take minutes: let "wait" last longer.
+[ "${NO_KVM:-0}" = 1 ] && export WAIT_TIMEOUT=${WAIT_TIMEOUT:-400}
+QEMU_EXTRA="-drive id=fat,file=$IMG,format=raw,if=none -device ide-hd,drive=fat,bus=ide.4 ${FS_QEMU_EXTRA:-}" \
 MON_CMDS="$M" SETTLE=0.5 tools/qemu-test.sh uefi "$ISO" "$OUT" "mounted fat32 on /disk0"
 
 LOG="$OUT/serial-uefi.log"
@@ -63,10 +77,30 @@ if [ $PORTS = 1 ]; then
                 "sqlite: in transaction 10" "sqlite: after rollback 5000" "sqlite: best nova 9.50" \
                 "sqlite: avg 8.2500" 'sqlite: json {"n":5000,"max":5000}' "sqlite: integrity ok" \
                 "sqlite: done" "sqlite: reopened, t has 3 rows" "sqlite: big sum 41679167500" \
-                "sqlite: wal rows 4" "sqlite: second run done"; do
+                "sqlite: wal rows 4" "sqlite: second run done" \
+                "conc A: done, 200 rows of A" "conc B: done, 200 rows of B" \
+                "conc: total 400, A 200, B 200, sum 40200" "conc: integrity ok"; do
         check "$want"
     done
     grep -q "Runtime error\|Error:" "$LOG" && { grep "Runtime error\|Error:" "$LOG" | sed 's/^/  /'; echo "  FAIL: sqlite reported an error"; fail=1; }
+fi
+if [ $PORTS = 1 ]; then
+    # B must have started while A was still writing (so they overlapped).
+    b_at=$(grep -an "Loading resources from /apps/sqlconc-b.sql" "$LOG" | head -1 | cut -d: -f1)
+    a_done=$(grep -an "conc A: done" "$LOG" | head -1 | cut -d: -f1)
+    if [ -n "$b_at" ] && [ -n "$a_done" ] && [ "$b_at" -lt "$a_done" ]; then
+        echo "  ok: writer B started while A was still writing"
+    else echo "  FAIL: the two writers did not overlap"; fail=1; fi
+fi
+if [ $MGLOCK = 1 ]; then
+    check "mglock: holding byte 0x7fff0000: yes"
+    check "mglock: ok: byte locked by another process: refused"
+    check "mglock: ok: blocking lock granted when that process ended"
+    check "mglock: ok: h2: ReadFile in the range refused"
+    check "mglock: ok: shared range: nobody writes (owner too)"
+    check "mglock: ok: blocking LockFileEx waited, then got the lock"
+    check "mglock: ok: after CloseHandle(h3) the range is free"
+    check "mglock: all 27 checks passed"
 fi
 grep -q "FAILED" "$LOG" && { grep "FAILED" "$LOG" | sed 's/^/  /'; echo "  FAIL: a check failed"; fail=1; }
 
@@ -114,6 +148,17 @@ sys.exit(0 if (rows, total, ok, mode) == (4, 41679167500, "ok", "delete") else 1
 PY
     then echo "  ok: the host's SQLite reads TEST.DB written on NovaOS"
     else echo "  MISSING: TEST.DB on the host"; fail=1; fi
+    mcopy -n -i "$P" ::/CONC.DB "$SCRATCH/conc.db"
+    if python3 -I - "$SCRATCH/conc.db" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+n, a, b, total = db.execute("select count(*), sum(who='A'), sum(who='B'), sum(n) from c").fetchone()
+ok = db.execute("pragma integrity_check").fetchone()[0]
+print(f"  host sqlite3: CONC.DB {n} rows (A {a}, B {b}), sum {total}, integrity={ok}")
+sys.exit(0 if (n, a, b, total, ok) == (400, 200, 200, 40200, "ok") else 1)
+PY
+    then echo "  ok: two concurrent writers lost nothing (host check)"
+    else echo "  MISSING: CONC.DB on the host"; fail=1; fi
     if mdir -i "$P" ::/ | grep -qi "TEST.*DB-\|journal\|-wal\|-shm"; then
         echo "  FAIL: SQLite left a journal/WAL file"; fail=1
     else echo "  ok: no journal or WAL file left"; fi

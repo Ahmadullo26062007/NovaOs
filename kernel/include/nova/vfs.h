@@ -54,6 +54,8 @@ struct fs_ops {
     int  (*unlink)(struct fs *fs, const char *path);
     int  (*rename)(struct fs *fs, const char *from, const char *to);   /* optional */
     int  (*truncate)(struct fs *fs, void *h, uint64_t size);           /* optional */
+    /* optional: do two handles refer to the same file? (default: h1 == h2) */
+    bool (*same)(struct fs *fs, void *h1, void *h2);
 };
 
 struct fs {
@@ -85,6 +87,16 @@ int  vfs_readdir(const char *path, size_t index, struct vfs_dirent *out);
 int  vfs_stat(const char *path, struct vfs_stat *out);
 int  vfs_mkdir(const char *path);
 int  vfs_unlink(const char *path);
+/* Byte-range locks (Windows LockFileEx semantics, owned by the open file,
+ * released by vfs_unlock or when it is closed). Exclusive: other opens can
+ * neither read nor write the range; shared: nobody writes it. Reads and
+ * writes that hit such a range fail with -E_ACCES.
+ * vfs_lock: 0, -E_AGAIN (held by another open, no VFS_LOCK_WAIT), -E_INTR.
+ * vfs_unlock: the exact range locked before by this open, else -E_NOENT. */
+#define VFS_LOCK_EXCLUSIVE 1
+#define VFS_LOCK_WAIT      2
+int  vfs_lock(struct file *f, uint64_t start, uint64_t len, int flags);
+int  vfs_unlock(struct file *f, uint64_t start, uint64_t len);
 /* Both paths on the same file system (-E_XDEV otherwise). */
 int  vfs_rename(const char *from, const char *to);
 

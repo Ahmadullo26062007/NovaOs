@@ -717,14 +717,3 @@ BOOL WINAPI FindNextFileA(HANDLE h, WIN32_FIND_DATAA *a)
     return 1;
 }
 
-BOOL WINAPI LockFile(HANDLE h, DWORD a, DWORD b, DWORD c, DWORD d)
-{
-    (void)h; (void)a; (void)b; (void)c; (void)d;
-    return 1;      /* no byte-range locks (see LockFileEx in kernel32_misc.c) */
-}
-
-BOOL WINAPI UnlockFile(HANDLE h, DWORD a, DWORD b, DWORD c, DWORD d)
-{
-    (void)h; (void)a; (void)b; (void)c; (void)d;
-    return 1;
-}

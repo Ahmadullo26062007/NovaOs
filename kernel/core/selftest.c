@@ -401,6 +401,8 @@ void ktest_run(void)
 
     if (!strcmp(t, "legacy") || !strcmp(t, "textmode")) {
         return;   /* not fault tests: they only add command-line options */
+    } else if (!strcmp(t, "spawnrace")) {
+        return;   /* process.c sleeps after each spawn; the boot self-test checks it */
     } else if (!strcmp(t, "panic")) {
         panic("panic test requested (built with KTEST=panic)");
     } else if (!strcmp(t, "int3")) {

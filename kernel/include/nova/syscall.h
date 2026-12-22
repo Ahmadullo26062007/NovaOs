@@ -50,7 +50,13 @@
 #define SYS_RENAME      36  /* rename(from, to): same file system         */
 #define SYS_FTRUNCATE   37  /* ftruncate(fd, size)                        */
 #define SYS_CONSOLE     38  /* console(op, arg, buf, n): CONSOLE_* below   */
-#define SYS_COUNT    39
+#define SYS_LOCK        39  /* lock(fd, offset, length, flags): LOCK_* below */
+#define SYS_COUNT    40
+
+/* SYS_LOCK flags: byte-range locks with Windows semantics (nova/vfs.h) */
+#define LOCK_EXCLUSIVE 1
+#define LOCK_WAIT      2        /* block until granted (else -E_AGAIN) */
+#define LOCK_UNLOCK    4        /* remove the lock on exactly this range */
 
 /* SYS_CONSOLE operations (console input of the foreground process; fd 0
  * reads the same input as bytes). Modes: 1 = line editing, 2 = echo. */
@@ -100,6 +106,7 @@ struct nova_exception {
 #define E_INTR   4
 #define E_NOMEM  12
 #define E_FAULT  14
+#define E_ACCES  13         /* also: the range is locked (vfs_lock) */
 #define E_INVAL  22
 #define E_NOENT  2
 #define E_IO     5

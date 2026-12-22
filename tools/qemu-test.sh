@@ -87,6 +87,9 @@ for ((i = 0; i < TIMEOUT * 4; i++)); do
 done
 
 keys_ok=1
+# "wait"/"waitn" give up after WAIT_TIMEOUT seconds (default 20, 4x without KVM).
+WAIT_TIMEOUT=${WAIT_TIMEOUT:-$([ "$ACCEL" = "-accel tcg -cpu max" ] && echo 80 || echo 20)}
+WAIT_STEPS=$((WAIT_TIMEOUT * 4))
 if [ "$ok" = 1 ] && { [ -n "${KEYS:-}" ] || [ -n "${MON_CMDS:-}" ]; }; then
     # Input is only useful once the shell/desktop runs (the expected string
     # may appear earlier in the boot log).
@@ -102,12 +105,12 @@ if [ "$ok" = 1 ] && { [ -n "${KEYS:-}" ] || [ -n "${MON_CMDS:-}" ]; }; then
                 sleep\ *) sleep "${c#sleep }" ;;
                 waitn\ *)                   # "waitn N TEXT": TEXT on N lines
                     local_n=${c#waitn }; local_t=${local_n#* }; local_n=${local_n%% *}
-                    for ((w = 0; w < 80; w++)); do
+                    for ((w = 0; w < WAIT_STEPS; w++)); do
                         [ "$(grep -cF -- "$local_t" "$SERIAL")" -ge "$local_n" ] && break
                         sleep 0.25
                     done ;;
                 wait\ *)
-                    for ((w = 0; w < 80; w++)); do
+                    for ((w = 0; w < WAIT_STEPS; w++)); do
                         grep -qF -- "${c#wait }" "$SERIAL" && break
                         sleep 0.25
                     done ;;

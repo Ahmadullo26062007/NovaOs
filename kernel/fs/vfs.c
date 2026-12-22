@@ -2,6 +2,8 @@
 #include <nova/heap.h>
 #include <nova/kprintf.h>
 #include <nova/mutex.h>
+#include <nova/sched.h>
+#include <nova/spinlock.h>
 #include <nova/string.h>
 #include <nova/syscall.h>
 #include <nova/vfs.h>
@@ -14,7 +16,7 @@ static struct {
 } mounts[MAX_MOUNTS];
 static size_t mount_count;
 /* One lock for all file system operations (drivers are not reentrant). */
-static mutex_t vfs_lock = MUTEX_INIT;
+static mutex_t vfs_mutex = MUTEX_INIT;
 
 bool vfs_mount(const char *name, struct fs *fs)
 {
@@ -108,7 +110,7 @@ int vfs_open(const char *path, int flags, struct file **out)
 {
     struct fs *fs;
     char rest[VFS_PATH_MAX];
-    mutex_lock(&vfs_lock);
+    mutex_lock(&vfs_mutex);
     int r = resolve(path, &fs, rest);
     if (!r && !fs)
         r = -E_ISDIR;
@@ -129,19 +131,179 @@ int vfs_open(const char *path, int flags, struct file **out)
             *out = f;
         }
     }
-    mutex_unlock(&vfs_lock);
+    mutex_unlock(&vfs_mutex);
     return r;
+}
+
+/* ------------------------------------------------------------ byte-range locks
+ *
+ * Windows semantics (LockFileEx): a lock belongs to one open file (struct
+ * file); exclusive locks keep other opens from reading and writing the
+ * range, shared locks keep everybody (the owner too) from writing it.
+ * Kept in memory only, under a spinlock: vfs_close may run where the
+ * vfs_mutex cannot be taken (process teardown). */
+struct range_lock {
+    struct file *owner;
+    uint64_t start, end;                         /* [start, end), end saturates */
+    bool exclusive;
+    struct range_lock *next;
+};
+
+static spinlock_t locks_lock = SPINLOCK_INIT;
+static struct range_lock *locks;
+static volatile uint32_t locks_seq;              /* changes when a lock goes away */
+#define LOCK_WAIT_KEY2 0x4c4f434bull             /* "LOCK" */
+
+static bool same_file(struct file *a, struct file *b)
+{
+    if (a == b)
+        return true;
+    if (a->fs != b->fs)
+        return false;
+    return a->fs->ops->same ? a->fs->ops->same(a->fs, a->handle, b->handle)
+                            : a->handle == b->handle;
+}
+
+static uint64_t range_end(uint64_t start, uint64_t len)
+{
+    return start + len < start ? UINT64_MAX : start + len;
+}
+
+/* locks_lock held. Does the new lock (or I/O) conflict with a lock of
+ * another open? I/O: write = true for writes. */
+static bool lock_conflict(struct file *f, uint64_t start, uint64_t end, bool exclusive)
+{
+    if (start >= end)
+        return false;                            /* zero-length: never conflicts */
+    for (struct range_lock *l = locks; l; l = l->next) {
+        if (l->start >= end || start >= l->end || !same_file(l->owner, f))
+            continue;
+        if (l->owner == f) {
+            if (exclusive)
+                return true;                     /* no exclusive over an own lock */
+            continue;
+        }
+        if (exclusive || l->exclusive)
+            return true;
+    }
+    return false;
+}
+
+/* locks_lock held: may f read (write = false) or write [start, end)? */
+static bool io_blocked(struct file *f, uint64_t start, uint64_t end, bool write)
+{
+    for (struct range_lock *l = locks; l; l = l->next) {
+        if (l->start >= end || start >= l->end || !same_file(l->owner, f))
+            continue;
+        if (l->owner == f ? (write && !l->exclusive) : (write || l->exclusive))
+            return true;
+    }
+    return false;
+}
+
+static bool io_allowed(struct file *f, uint64_t pos, size_t n, bool write)
+{
+    if (!locks || !n)
+        return true;
+    uint64_t fl = spin_lock_irqsave(&locks_lock);
+    bool ok = !io_blocked(f, pos, range_end(pos, n), write);
+    spin_unlock_irqrestore(&locks_lock, fl);
+    return ok;
+}
+
+int vfs_lock(struct file *f, uint64_t start, uint64_t len, int flags)
+{
+    struct range_lock *nl = kmalloc(sizeof(*nl));
+    if (!nl)
+        return -E_NOMEM;
+    nl->owner = f;
+    nl->start = start;
+    nl->end = range_end(start, len);
+    nl->exclusive = flags & VFS_LOCK_EXCLUSIVE;
+    for (;;) {
+        uint64_t fl = spin_lock_irqsave(&locks_lock);
+        if (!lock_conflict(f, nl->start, nl->end, nl->exclusive)) {
+            nl->next = locks;
+            locks = nl;
+            spin_unlock_irqrestore(&locks_lock, fl);
+            return 0;
+        }
+        uint32_t seen = locks_seq;
+        spin_unlock_irqrestore(&locks_lock, fl);
+        if (!(flags & VFS_LOCK_WAIT)) {
+            kfree(nl);
+            return -E_AGAIN;
+        }
+        if (sched_kwait((uint64_t)&locks_seq, LOCK_WAIT_KEY2, &locks_seq, seen, 0) == -4) {
+            kfree(nl);
+            return -E_INTR;
+        }
+    }
+}
+
+static void locks_changed(void)
+{
+    sched_wake((uint64_t)&locks_seq, LOCK_WAIT_KEY2, 1 << 30);
+}
+
+int vfs_unlock(struct file *f, uint64_t start, uint64_t len)
+{
+    uint64_t end = range_end(start, len);
+    struct range_lock *gone = NULL;
+    uint64_t fl = spin_lock_irqsave(&locks_lock);
+    for (struct range_lock **pp = &locks; *pp; pp = &(*pp)->next)
+        if ((*pp)->owner == f && (*pp)->start == start && (*pp)->end == end) {
+            gone = *pp;
+            *pp = gone->next;
+            locks_seq++;
+            break;
+        }
+    spin_unlock_irqrestore(&locks_lock, fl);
+    if (!gone)
+        return -E_NOENT;                         /* not locked by this open */
+    kfree(gone);
+    locks_changed();
+    return 0;
+}
+
+/* All locks of an open file go away when it is closed. */
+static void unlock_all(struct file *f)
+{
+    struct range_lock *gone = NULL;
+    uint64_t fl = spin_lock_irqsave(&locks_lock);
+    for (struct range_lock **pp = &locks; *pp;) {
+        struct range_lock *l = *pp;
+        if (l->owner == f) {
+            *pp = l->next;
+            l->next = gone;
+            gone = l;
+        } else {
+            pp = &l->next;
+        }
+    }
+    if (gone)
+        locks_seq++;
+    spin_unlock_irqrestore(&locks_lock, fl);
+    if (!gone)
+        return;
+    while (gone) {
+        struct range_lock *n = gone->next;
+        kfree(gone);
+        gone = n;
+    }
+    locks_changed();
 }
 
 long vfs_read(struct file *f, void *buf, size_t n)
 {
     if ((f->flags & O_ACCMODE) == O_WRONLY)
         return -E_BADF;
-    mutex_lock(&vfs_lock);
-    long r = f->fs->ops->read(f->fs, f->handle, f->pos, buf, n);
+    mutex_lock(&vfs_mutex);
+    long r = io_allowed(f, f->pos, n, false) ? f->fs->ops->read(f->fs, f->handle, f->pos, buf, n)
+                                             : -E_ACCES;
     if (r > 0)
         f->pos += (uint64_t)r;
-    mutex_unlock(&vfs_lock);
+    mutex_unlock(&vfs_mutex);
     return r;
 }
 
@@ -149,13 +311,14 @@ long vfs_write(struct file *f, const void *buf, size_t n)
 {
     if ((f->flags & O_ACCMODE) == O_RDONLY)
         return -E_BADF;
-    mutex_lock(&vfs_lock);
+    mutex_lock(&vfs_mutex);
     if (f->flags & O_APPEND)
         f->pos = f->fs->ops->size(f->fs, f->handle);
-    long r = f->fs->ops->write(f->fs, f->handle, f->pos, buf, n);
+    long r = io_allowed(f, f->pos, n, true) ? f->fs->ops->write(f->fs, f->handle, f->pos, buf, n)
+                                            : -E_ACCES;
     if (r > 0)
         f->pos += (uint64_t)r;
-    mutex_unlock(&vfs_lock);
+    mutex_unlock(&vfs_mutex);
     return r;
 }
 
@@ -163,16 +326,16 @@ int vfs_truncate(struct file *f, uint64_t size)
 {
     if ((f->flags & O_ACCMODE) == O_RDONLY)
         return -E_BADF;
-    mutex_lock(&vfs_lock);
+    mutex_lock(&vfs_mutex);
     int r = f->fs->readonly ? -E_ROFS
           : f->fs->ops->truncate ? f->fs->ops->truncate(f->fs, f->handle, size) : -E_NOSYS;
-    mutex_unlock(&vfs_lock);
+    mutex_unlock(&vfs_mutex);
     return r;
 }
 
 long vfs_seek(struct file *f, int64_t off, int whence)
 {
-    mutex_lock(&vfs_lock);
+    mutex_lock(&vfs_mutex);
     int64_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? (int64_t)f->pos :
                    (int64_t)f->fs->ops->size(f->fs, f->handle);
     long r;
@@ -182,7 +345,7 @@ long vfs_seek(struct file *f, int64_t off, int whence)
         f->pos = (uint64_t)(base + off);
         r = (long)f->pos;
     }
-    mutex_unlock(&vfs_lock);
+    mutex_unlock(&vfs_mutex);
     return r;
 }
 
@@ -191,6 +354,7 @@ void vfs_close(struct file *f)
 {
     if (!f)
         return;
+    unlock_all(f);
     f->fs->ops->close(f->fs, f->handle);
     kfree(f);
 }
@@ -199,7 +363,7 @@ int vfs_readdir(const char *path, size_t index, struct vfs_dirent *out)
 {
     struct fs *fs;
     char rest[VFS_PATH_MAX];
-    mutex_lock(&vfs_lock);
+    mutex_lock(&vfs_mutex);
     int r = resolve(path, &fs, rest);
     if (!r && !fs) {                             /* "/": the mount points */
         if (index < mount_count) {
@@ -212,7 +376,7 @@ int vfs_readdir(const char *path, size_t index, struct vfs_dirent *out)
     } else if (!r) {
         r = fs->ops->readdir(fs, rest, index, out);
     }
-    mutex_unlock(&vfs_lock);
+    mutex_unlock(&vfs_mutex);
     return r;
 }
 
@@ -220,7 +384,7 @@ int vfs_stat(const char *path, struct vfs_stat *out)
 {
     struct fs *fs;
     char rest[VFS_PATH_MAX];
-    mutex_lock(&vfs_lock);
+    mutex_lock(&vfs_mutex);
     int r = resolve(path, &fs, rest);
     if (!r && !fs) {
         memset(out, 0, sizeof(*out));
@@ -231,7 +395,7 @@ int vfs_stat(const char *path, struct vfs_stat *out)
         if (!r && fs->readonly)
             out->readonly = 1;
     }
-    mutex_unlock(&vfs_lock);
+    mutex_unlock(&vfs_mutex);
     return r;
 }
 
@@ -239,7 +403,7 @@ static int modify(const char *path, bool mk)
 {
     struct fs *fs;
     char rest[VFS_PATH_MAX];
-    mutex_lock(&vfs_lock);
+    mutex_lock(&vfs_mutex);
     int r = resolve(path, &fs, rest);
     if (!r && (!fs || !rest[0]))
         r = -E_EXIST;                            /* "/" or a mount root */
@@ -247,7 +411,7 @@ static int modify(const char *path, bool mk)
         r = -E_ROFS;
     if (!r)
         r = mk ? fs->ops->mkdir(fs, rest) : fs->ops->unlink(fs, rest);
-    mutex_unlock(&vfs_lock);
+    mutex_unlock(&vfs_mutex);
     return r;
 }
 
@@ -258,7 +422,7 @@ int vfs_rename(const char *from, const char *to)
 {
     struct fs *fs1, *fs2;
     char r1[VFS_PATH_MAX], r2[VFS_PATH_MAX];
-    mutex_lock(&vfs_lock);
+    mutex_lock(&vfs_mutex);
     int r = resolve(from, &fs1, r1);
     if (!r)
         r = resolve(to, &fs2, r2);
@@ -270,6 +434,6 @@ int vfs_rename(const char *from, const char *to)
         r = -E_ROFS;
     if (!r)
         r = fs1->ops->rename ? fs1->ops->rename(fs1, r1, r2) : -E_NOSYS;
-    mutex_unlock(&vfs_lock);
+    mutex_unlock(&vfs_mutex);
     return r;
 }

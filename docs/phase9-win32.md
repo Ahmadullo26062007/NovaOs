@@ -528,8 +528,8 @@ Host bularni mtools orqali ko'radi.
   Test endi ketma-ket ishlaydi.
 
 ### Cheklovlar
-- **Fayl qulflari:** byte-range lock'lar yo'q. `LockFile(Ex)` hech narsani qulflamay muvaffaqiyat
-  qaytaradi. Ikki jarayon bir bazaga bir vaqtda yozsa, himoya yo'q.
+- **Fayl qulflari:** 9.8 da byte-range lock'lar yo'q edi — `LockFile(Ex)` hech narsani qulflamay
+  muvaffaqiyat qaytarardi. 9.10 da qo'shildi.
 - **File mapping:** kogerent emas. View — nusxa, shuning uchun SQLite'ning `mmap_size`
   (default 0) yoqilsa, eski ma'lumot ko'rinishi mumkin.
 - **Fayl vaqtlari:** VFS'da yo'q. `SetFileTime` hech narsa qilmaydi.
@@ -634,4 +634,120 @@ klaviatura Lua tayyor bo'lmasdan yuborilgan edi.
 - **Ctrl+C:** jarayonni darhol to'xtatadi. `SetConsoleCtrlHandler` handler'lari chaqirilmaydi.
 - **Qator tahriri:** strelkalar va tarix yo'q.
 - **Konsol chiqishi:** o'zgarmadi — ranglar yo'q, kursor joylashuvi yo'q.
+
+## 9.10 Fayl qulflari (byte-range locks)
+
+### Kernel: VFS (`kernel/fs/vfs.c`)
+- **API:** `vfs_lock(file, start, len, flags)` va `vfs_unlock(...)`. Qoidalar Windows'ning
+  `LockFileEx` iniki bilan bir xil.
+- **Egasi:** qulf uni olgan ochiq faylga (`struct file`) tegishli. Shu jarayonning boshqa
+  handle'i ham "boshqa" hisoblanadi.
+- **Exclusive qulf:** boshqa handle'lar diapazonni o'qiy ham, yoza ham olmaydi.
+- **Shared qulf:** hech kim, egasi ham, yoza olmaydi. Boshqa handle'lar shared qulf ola oladi.
+- **O'z qulfi ustiga** exclusive qulf olib bo'lmaydi.
+- **Majburiy tekshiruv:** `vfs_read` / `vfs_write` taqiqlangan diapazonga tegsa `-E_ACCES` qaytaradi.
+  Windows'da bu `ERROR_LOCK_VIOLATION` bo'ladi.
+- **Ochish:** `vfs_unlock` faqat aynan shu diapazonni ochadi. `vfs_close` handle'ning hamma
+  qulflarini ochadi — jarayon tugaganda ham.
+- **Kutish:** `VFS_LOCK_WAIT` bilan qulf bo'shaguncha `sched_kwait` da kutiladi. Jarayon
+  o'ldirilsa, `-E_INTR` bilan uziladi.
+- **Faylni aniqlash:** yangi ixtiyoriy `fs_ops.same`. FAT32 qisqa directory yozuvining joyini
+  solishtiradi; rename hamma ochiq handle'larni birga ko'chiradi.
+- **Saqlash:** qulflar xotirada, alohida spinlock ostida. `vfs_close` jarayon tozalanayotganda
+  uzilishlar o'chiq holatda chaqiriladi, shuning uchun mutex ishlatib bo'lmaydi.
+- **Yangi syscall:** `SYS_LOCK` (39): `lock(fd, offset, length, LOCK_EXCLUSIVE | LOCK_WAIT | LOCK_UNLOCK)`.
+  `SYS_COUNT` endi 40.
+- **Nom o'zgarishi:** VFS mutex'i `vfs_mutex` deb qayta nomlandi (`vfs_lock` endi funksiya).
+
+### ntdll / kernel32
+- **ntdll:** `NtLockFile` va `NtUnlockFile` (sinxron).
+- **Status kodlari:**
+  - `STATUS_LOCK_NOT_GRANTED` va `STATUS_FILE_LOCK_CONFLICT` → `ERROR_LOCK_VIOLATION` (33);
+  - `STATUS_RANGE_NOT_LOCKED` → `ERROR_NOT_LOCKED` (158).
+- **kernel32:** `LockFileEx` / `UnlockFileEx` (offset `OVERLAPPED` dan), `LockFile` / `UnlockFile`
+  endi haqiqiy. Oldin ular hech narsa qilmay "muvaffaqiyat" qaytarardi.
+
+### Test (`tools/test-fs.sh`, FAT disk)
+
+**`mglock.exe` (mingw), 27/27.** Ikkinchi jarayon `mglock.exe hold` bitta baytni qulflab,
+qulfni ochmasdan chiqadi. Asosiy dastur:
+- avval o'sha bayt rad etilishini ko'radi;
+- keyin kutuvchi qulf o'sha jarayon tugashi bilan beriladi (~0,8 s kutadi);
+- ikki handle orasida:
+  - exclusive va shared qulflar;
+  - `ReadFile` / `WriteFile` rad etilishi;
+  - egasi qulflangan diapazonda o'qiy va yoza oladi, shared diapazonda esa egasi ham yoza
+    olmaydi;
+  - aniq diapazon bilan ochish;
+  - 1 GiB'dagi (fayl oxiridan keyingi) qulf;
+  - `LockFile` / `UnlockFile`;
+- thread ichida kutuvchi `LockFileEx`;
+- `CloseHandle` qulflarni ochishi.
+
+**Ikki `sqlite3.exe` bitta `CONC.DB` ga bir vaqtda yozadi:**
+- har biri 20 tranzaksiyada 200 qator qo'shadi;
+- har bir tranzaksiya yozish qulfini ushlab turib hisob-kitob qiladi;
+- `.timeout` band bo'lgan yozuvchini kutib qayta urinishga majbur qiladi.
+
+Tekshiriladi:
+- B, A hali yozayotgan paytda boshlangan (log tartibi);
+- jami 400 qator (A 200, B 200), yig'indi 40200, `integrity_check` = ok;
+- host'dagi Python `sqlite3` ham shu natijani ko'radi.
+
+SQLite'ning busy handler'i so'rov bilan qayta urinadi. Shuning uchun bir yozuvchi odatda
+hamma navbatini birinchi oladi: qatorlar aralashmaydi, `writer switches` 1 bo'ladi. Ma'lumot
+yo'qolmagani va baza butunligi esa tekshiriladi.
+
+**Sinovlar:** KVM (1 va 4 CPU) va TCG (2 CPU).
+
+**TCG'da topilganlar (test vositasi):**
+- `wait` 20 soniyada tugab qolgan va yozuvchilar tugamasdan tekshiruv boshlangan. Bunda
+  ham tekshiruvchi butun bazani ko'rgan: 100 qator, integrity ok. `qemu-test.sh` da
+  `WAIT_TIMEOUT` qo'shildi: KVM'siz default 80 s, `test-fs` da 400 s.
+- B `database is locked` olgan. SQLite qulfni so'rov bilan kutadi, A esa qulfni har bir
+  tranzaksiyadan keyin darhol qayta oladi. Sekin TCG'da B 60 soniya ichida bo'sh oraliq
+  topa olmagan (starvation). Bu SQLite'ning o'z xatti-harakati — Windows'da ham shunday.
+  Testdagi `.timeout` 600 s qilindi.
+
+**Topilgan eski kernel xatosi (Phase 5 dan beri): `spawn()` dagi use-after-free.** `make test`
+da va TCG'dagi GPT boot'da ikki marta panic chiqdi: bitta CPU'li BIOS boot'ida o'zini sinash
+paytida `hello` jarayoni ikki marta yo'q qilindi (`pmm_free: double free`).
+
+*Sabab:* `spawn()` thread'ni `proc_lock` ostida yaratadi, lekin qulf ochilgandan keyin
+`p->thread` ni yana o'qirdi (`if (!p->thread)`) va "started" qatori uchun `p` ni ishlatardi.
+Agar shu oraliqda uzilish kelib, dastur ishlab, chiqib, to'liq tozalansa:
+- `process_reap` `p->thread` ni NULL qilgan, `p` esa bo'shatilgan bo'ladi;
+- `spawn()` bo'shatilgan xotiradan NULL ni o'qib, "thread yaratilmadi" deb `destroy_process`
+  ni ikkinchi marta chaqiradi.
+
+Logdagi belgilar shunga mos: ikki "gone" qatori bor, "started" qatori yo'q. Xato faqat host
+og'ir yuklanganda chiqardi — vCPU aynan shu oraliqda to'xtab qolganda.
+
+*Tuzatish:* pid, thread, entry va sahifalar soni qulf ostida lokal o'zgaruvchilarga olinadi.
+Thread yaratilmasa, jarayon ro'yxatdan qulf ostida chiqariladi. `process_thread_create` dagi
+xuddi shunday `return t->tid` (thread tugab bo'shatilgan bo'lishi mumkin) ham tuzatildi.
+
+*Isbot:* yangi `KTEST=spawnrace` (`make test-faults` ichida). Bu kernel qulf ochilgandan keyin
+100 ms uxlaydi, shuning uchun dastur o'sha oraliqda tugaydi:
+- eski kod har safar `torn down twice` bilan yiqiladi;
+- tuzatilgan kod o'tadi.
+
+*Kuzatilgan, hal qilinmagan:* bir marta host og'ir yuklangan paytda `make test` ichidagi GPT
+boot'ida QEMU `sendkey` bilan yuborilgan ikki tugma yo'qoldi (`mkdir` o'rniga `mir`). Qayta
+ishga tushirilganda `make test` to'liq o'tdi. Sabab — QEMU monitor vaqti yoki PS/2 drayveri —
+aniqlanmagan.
+
+*Qo'shimcha himoyalar:*
+- `destroy_process` ikkinchi chaqiruvni chaqiruvchi manzili bilan aniqlaydi;
+- scheduler invariantlari: o'lik yoki ikki marta navbatga qo'shilgan thread, ikki marta
+  zombi bo'lgan thread, thread'siz qolgandan keyin reap qilingan jarayon.
+
+### Cheklovlar
+- **Faqat xotirada:** qulflar diskda saqlanmaydi. Boshqa OS bilan baham ko'riladigan disk uchun ma'nosi yo'q.
+- **Native dasturlar:** POSIX `fcntl` / `flock` mlibc'ga ulanmagan. Qulflar hozircha faqat Win32 orqali.
+- **Asinxron rejim yo'q:** `OVERLAPPED.hEvent` bilan kutish va APC qo'llab-quvvatlanmaydi.
+  Kutuvchi `LockFileEx` chaqiruvchi thread'ni bloklaydi.
+- **Kutish adolatli emas:** qulf ochilganda hamma kutuvchilar uyg'onadi va birinchisi oladi
+  (navbat yo'q).
+- **File mapping:** view'lar orqali yozishda qulflar tekshirilmaydi (view — nusxa, 9.8 ga qarang).
 

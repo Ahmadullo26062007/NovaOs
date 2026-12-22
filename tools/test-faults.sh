@@ -15,6 +15,7 @@ CASES=(
     "panic|panic test requested"
     "smap|protection violation, read access, kernel mode"
     "smep|protection violation, instruction fetch access, kernel mode"
+    "spawnrace|processes: spawn/exit/kill leak-free"
 )
 
 mkdir -p build/test-faults

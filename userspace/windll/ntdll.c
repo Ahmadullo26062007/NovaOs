@@ -127,6 +127,9 @@ DLLEXPORT ULONG NTAPI RtlNtStatusToDosError(NTSTATUS s)
     case (NTSTATUS)0xC0000103:          return 267;  /* NOT_A_DIRECTORY -> ERROR_DIRECTORY */
     case (NTSTATUS)0x8000001A:          return 18;   /* NO_MORE_ENTRIES -> ERROR_NO_MORE_FILES */
     case (NTSTATUS)0xC0000142:          return 1114; /* DLL_INIT_FAILED */
+    case (NTSTATUS)0xC0000054:                       /* FILE_LOCK_CONFLICT */
+    case (NTSTATUS)0xC0000055:          return 33;   /* LOCK_NOT_GRANTED -> ERROR_LOCK_VIOLATION */
+    case (NTSTATUS)0xC000007E:          return 158;  /* RANGE_NOT_LOCKED -> ERROR_NOT_LOCKED */
     default:                            return 317;  /* ERROR_MR_MID_NOT_FOUND */
     }
 }
@@ -1895,6 +1898,13 @@ static NTSTATUS file_status(int64_t r)
     }
 }
 
+/* Read/write errors: EACCES there means a range locked by another open. */
+#define STATUS_FILE_LOCK_CONFLICT ((NTSTATUS)0xC0000054)
+static NTSTATUS io_status(int64_t r)
+{
+    return r == -13 ? STATUS_FILE_LOCK_CONFLICT : file_status(r);
+}
+
 /* The current directory as a NovaOS path ("/" = C:\). */
 static char cwd[256] = "/";
 static volatile int cwd_lock;
@@ -2179,7 +2189,7 @@ DLLEXPORT NTSTATUS NTAPI NtReadFile(HANDLE h, HANDLE event, PVOID apc, PVOID apc
         return io->u.Status = st;
     int64_t r = sc(SYS_READ, f->fd, (int64_t)buf, len, 0);
     if (r < 0)
-        return io->u.Status = file_status(r);
+        return io->u.Status = io_status(r);
     io->Information = (ULONG_PTR)r;
     if (r == 0 && len)
         return io->u.Status = STATUS_END_OF_FILE;
@@ -2203,7 +2213,7 @@ static NTSTATUS file_write(HANDLE h, IO_STATUS_BLOCK *io, const void *buf, ULONG
         int64_t r = sc(SYS_WRITE, f->fd, (int64_t)((const char *)buf + done), len - done, 0);
         if (r < 0) {
             io->Information = done;
-            return io->u.Status = file_status(r);
+            return io->u.Status = io_status(r);
         }
         if (r == 0)
             break;
@@ -2633,6 +2643,45 @@ DLLEXPORT NTSTATUS NTAPI NtFlushVirtualMemory(HANDLE process, PVOID *base, SIZE_
 }
 
 /* Number of CPUs online (GetSystemInfo). */
+/* Byte-range locks (SYS_LOCK, kernel semantics = Windows LockFileEx).
+ * Synchronous only: event/APC arguments are ignored. */
+DLLEXPORT NTSTATUS NTAPI NtLockFile(HANDLE h, HANDLE event, PVOID apc, PVOID apc_ctx,
+                                    IO_STATUS_BLOCK *io, LARGE_INTEGER *offset,
+                                    LARGE_INTEGER *length, ULONG key, BOOLEAN fail_immediately,
+                                    BOOLEAN exclusive)
+{
+    (void)event; (void)apc; (void)apc_ctx; (void)key;
+    struct nova_file *f = file_of(h);
+    if (!f || f->fd < 0)
+        return STATUS_INVALID_HANDLE;
+    int64_t r = sc(SYS_LOCK, f->fd, offset->QuadPart, length->QuadPart,
+                   (exclusive ? LOCK_EXCLUSIVE : 0) | (fail_immediately ? 0 : LOCK_WAIT));
+    NTSTATUS st = r == 0 ? STATUS_SUCCESS : r == -11 ? (NTSTATUS)0xC0000055 /* LOCK_NOT_GRANTED */
+                                                     : file_status(r);
+    if (io) {
+        io->u.Status = st;
+        io->Information = 0;
+    }
+    return st;
+}
+
+DLLEXPORT NTSTATUS NTAPI NtUnlockFile(HANDLE h, IO_STATUS_BLOCK *io, LARGE_INTEGER *offset,
+                                      LARGE_INTEGER *length, ULONG key)
+{
+    (void)key;
+    struct nova_file *f = file_of(h);
+    if (!f || f->fd < 0)
+        return STATUS_INVALID_HANDLE;
+    int64_t r = sc(SYS_LOCK, f->fd, offset->QuadPart, length->QuadPart, LOCK_UNLOCK);
+    NTSTATUS st = r == 0 ? STATUS_SUCCESS : r == -2 ? (NTSTATUS)0xC000007E /* RANGE_NOT_LOCKED */
+                                                    : file_status(r);
+    if (io) {
+        io->u.Status = st;
+        io->Information = 0;
+    }
+    return st;
+}
+
 /* Console input control for kernel32 (SYS_CONSOLE: modes, key codes). */
 DLLEXPORT int64_t NTAPI NovaConsole(ULONG op, ULONG arg, PVOID buf, ULONG n)
 {
