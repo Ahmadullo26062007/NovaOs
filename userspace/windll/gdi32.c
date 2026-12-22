@@ -637,3 +637,82 @@ DLLEXPORT int WINAPI GetDeviceCaps(HANDLE hdc, int index)
 }
 
 DLLEXPORT BOOL WINAPI GdiFlush(void) { return 1; }
+
+/* ------------------------------------------------------------ DIBs (Phase 9.11) */
+
+typedef struct {
+    DWORD biSize;
+    LONG biWidth, biHeight;
+    uint16_t biPlanes, biBitCount;
+    DWORD biCompression, biSizeImage;
+    LONG biXPelsPerMeter, biYPelsPerMeter;
+    DWORD biClrUsed, biClrImportant;
+} BITMAPINFOHEADER;
+
+/* Pixel x of a DIB row (BI_RGB, 1/4/8/24/32 bits; palette of RGBQUADs). */
+static uint32_t dib_pixel(const BITMAPINFOHEADER *bi, const uint8_t *row, int x)
+{
+    const uint8_t *pal = (const uint8_t *)bi + bi->biSize;
+    unsigned idx;
+    switch (bi->biBitCount) {
+    case 32: return row[x * 4] | (row[x * 4 + 1] << 8) | ((uint32_t)row[x * 4 + 2] << 16);
+    case 24: return row[x * 3] | (row[x * 3 + 1] << 8) | ((uint32_t)row[x * 3 + 2] << 16);
+    case 8:  idx = row[x]; break;
+    case 4:  idx = (row[x / 2] >> (x & 1 ? 0 : 4)) & 0xF; break;
+    case 1:  idx = (row[x / 8] >> (7 - (x & 7))) & 1; break;
+    default: return 0;
+    }
+    const uint8_t *q = pal + idx * 4;
+    return q[0] | (q[1] << 8) | ((uint32_t)q[2] << 16);
+}
+
+/* SetDIBits: uncompressed (BI_RGB) DIBs with a colour table (usage
+ * DIB_RGB_COLORS). Rows are bottom-up unless biHeight is negative. */
+DLLEXPORT int WINAPI SetDIBits(HANDLE hdc, HANDLE hbm, unsigned start, unsigned lines,
+                               const void *bits, const void *info, unsigned usage)
+{
+    (void)hdc;
+    struct bitmap *b = obj_of(hbm, OBJ_BITMAP_T);
+    const BITMAPINFOHEADER *bi = info;
+    if (!b || !bi || !bits || usage != 0 || bi->biCompression != 0 ||
+        (bi->biBitCount != 1 && bi->biBitCount != 4 && bi->biBitCount != 8 &&
+         bi->biBitCount != 24 && bi->biBitCount != 32))
+        return 0;
+    int w = bi->biWidth, h = bi->biHeight < 0 ? -bi->biHeight : bi->biHeight;
+    bool top_down = bi->biHeight < 0;
+    size_t stride = (((size_t)w * bi->biBitCount + 31) / 32) * 4;
+    unsigned done = 0;
+    for (unsigned i = 0; i < lines && start + i < (unsigned)h; i++) {
+        unsigned dib_row = start + i;                    /* counted from the bottom */
+        int y = top_down ? (int)dib_row : h - 1 - (int)dib_row;
+        if (y >= b->h_)
+            continue;
+        const uint8_t *row = (const uint8_t *)bits + (size_t)i * stride;
+        for (int x = 0; x < w && x < b->w; x++)
+            b->px[(size_t)y * b->w + x] = dib_pixel(bi, row, x);
+        done++;
+    }
+    return (int)done;
+}
+
+typedef struct {
+    LONG bmType, bmWidth, bmHeight, bmWidthBytes;
+    uint16_t bmPlanes, bmBitsPixel;
+    void *bmBits;
+} BITMAP;
+
+/* GetObject: bitmaps (BITMAP) only. */
+DLLEXPORT int WINAPI GetObjectA(HANDLE h, int size, void *out)
+{
+    struct bitmap *b = obj_of(h, OBJ_BITMAP_T);
+    if (!b)
+        return 0;
+    if (!out)
+        return sizeof(BITMAP);
+    if (size < (int)sizeof(BITMAP))
+        return 0;
+    *(BITMAP *)out = (BITMAP){ 0, b->w, b->h_, b->w * 4, 1, 32, NULL };
+    return sizeof(BITMAP);
+}
+
+DLLEXPORT int WINAPI GetObjectW(HANDLE h, int size, void *out) { return GetObjectA(h, size, out); }

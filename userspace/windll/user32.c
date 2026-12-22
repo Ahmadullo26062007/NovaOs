@@ -4554,3 +4554,140 @@ BOOL WINAPI DllMain(HANDLE self, DWORD reason, PVOID reserved)
     (void)self; (void)reason; (void)reserved;
     return 1;
 }
+
+/* ------------------------------------------------------------ Phase 9.11: layout, bitmaps */
+
+/* Child windows only: top-level windows are placed and sized by the
+ * compositor (their buffer is fixed at creation). */
+DLLEXPORT BOOL WINAPI MoveWindow(HWND h, int x, int y, int cx, int cy, BOOL repaint)
+{
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return 0;
+    if (!w->parent)
+        return 1;
+    if (cx < 0)
+        cx = 0;
+    if (cy < 0)
+        cy = 0;
+    RECT old = w->rect;
+    bool resized = old.right - old.left != cx || old.bottom - old.top != cy;
+    w->rect = (RECT){ x, y, x + cx, y + cy };
+    if (repaint || resized) {
+        invalidate(w->parent, &old, true);
+        invalidate(w, NULL, true);
+    }
+    if (resized)
+        send(w, WM_SIZE, 0, (LPARAM)(cx | ((LPARAM)cy << 16)));
+    return 1;
+}
+
+#define SWP_NOSIZE     0x0001
+#define SWP_NOMOVE     0x0002
+#define SWP_SHOWWINDOW 0x0040
+#define SWP_HIDEWINDOW 0x0080
+
+/* Z order is not tracked for children (insert_after is ignored). */
+DLLEXPORT BOOL WINAPI SetWindowPos(HWND h, HWND insert_after, int x, int y, int cx, int cy,
+                                   unsigned flags)
+{
+    (void)insert_after;
+    struct wnd *w = wnd_of(h);
+    if (!w)
+        return 0;
+    if (!(flags & SWP_NOMOVE) || !(flags & SWP_NOSIZE)) {
+        RECT r = w->rect;
+        if (flags & SWP_NOMOVE) {
+            x = r.left;
+            y = r.top;
+        }
+        if (flags & SWP_NOSIZE) {
+            cx = r.right - r.left;
+            cy = r.bottom - r.top;
+        }
+        MoveWindow(h, x, y, cx, cy, 1);
+    }
+    if (flags & SWP_SHOWWINDOW)
+        ShowWindow(h, 1);
+    if (flags & SWP_HIDEWINDOW)
+        ShowWindow(h, 0);
+    return 1;
+}
+
+DLLEXPORT int WINAPI GetDlgCtrlID(HWND h)
+{
+    struct wnd *w = wnd_of(h);
+    return w && w->parent ? (int)w->id : 0;
+}
+
+DLLIMPORT HANDLE WINAPI CreateCompatibleBitmap(HANDLE, int, int);
+DLLIMPORT int WINAPI SetDIBits(HANDLE, HANDLE, unsigned, unsigned, const void *, const void *,
+                               unsigned);
+
+typedef struct {
+    DWORD biSize;
+    LONG biWidth, biHeight;
+    uint16_t biPlanes, biBitCount;
+    DWORD biCompression, biSizeImage;
+    LONG biXPelsPerMeter, biYPelsPerMeter;
+    DWORD biClrUsed, biClrImportant;
+} BMIH;
+
+/* A RT_BITMAP resource (a DIB without the file header) as a bitmap. */
+static HANDLE load_bitmap(HANDLE inst, const char *name)
+{
+    PVOID res = FindResourceA(inst, name, (const char *)(ULONG_PTR)2);   /* RT_BITMAP */
+    const BMIH *bi = res ? LoadResource(inst, res) : NULL;
+    if (!bi || bi->biSize < sizeof(BMIH) || bi->biWidth <= 0 || bi->biHeight == 0) {
+        RtlSetLastWin32Error(1814);                    /* ERROR_RESOURCE_NAME_NOT_FOUND */
+        return NULL;
+    }
+    int h = bi->biHeight < 0 ? -bi->biHeight : bi->biHeight;
+    DWORD colors = bi->biClrUsed ? bi->biClrUsed : bi->biBitCount <= 8 ? 1u << bi->biBitCount : 0;
+    const uint8_t *bits = (const uint8_t *)bi + bi->biSize + colors * 4;
+    HANDLE bm = CreateCompatibleBitmap(NULL, bi->biWidth, h);
+    if (bm && SetDIBits(NULL, bm, 0, (unsigned)h, bits, bi, 0) != h) {
+        DeleteObject(bm);
+        bm = NULL;
+    }
+    return bm;
+}
+
+DLLEXPORT HANDLE WINAPI LoadBitmapA(HANDLE inst, const char *name)
+{
+    return load_bitmap(inst, name);
+}
+
+DLLEXPORT HANDLE WINAPI LoadBitmapW(HANDLE inst, const WCHAR *name)
+{
+    char a[128];
+    if ((ULONG_PTR)name < 0x10000)
+        return load_bitmap(inst, (const char *)name);
+    w_to_a(name, a, sizeof(a));
+    return load_bitmap(inst, a);
+}
+
+#define IMAGE_BITMAP 0
+
+/* LoadImage: bitmaps from resources (no files, no resizing). */
+DLLEXPORT HANDLE WINAPI LoadImageA(HANDLE inst, const char *name, unsigned type, int cx, int cy,
+                                   unsigned flags)
+{
+    (void)cx; (void)cy;
+    if (type != IMAGE_BITMAP || (flags & 0x10)) {     /* LR_LOADFROMFILE */
+        RtlSetLastWin32Error(50);                      /* ERROR_NOT_SUPPORTED */
+        return NULL;
+    }
+    return load_bitmap(inst, name);
+}
+
+DLLEXPORT HANDLE WINAPI LoadImageW(HANDLE inst, const WCHAR *name, unsigned type, int cx, int cy,
+                                   unsigned flags)
+{
+    char a[128];
+    if ((ULONG_PTR)name >= 0x10000) {
+        w_to_a(name, a, sizeof(a));
+        return LoadImageA(inst, a, type, cx, cy, flags);
+    }
+    return LoadImageA(inst, (const char *)name, type, cx, cy, flags);
+}

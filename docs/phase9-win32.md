@@ -751,3 +751,75 @@ aniqlanmagan.
   (navbat yo'q).
 - **File mapping:** view'lar orqali yozishda qulflar tekshirilmaydi (view — nusxa, 9.8 ga qarang).
 
+## 9.11 Common controls: o'z `comctl32.dll` imiz
+
+**Yangi DLL:** `userspace/windll/comctl32.c` — boshqa DLL'lar kabi clang + lld-link bilan
+yig'iladigan haqiqiy PE32+ DLL. Boshqaruv elementlari faqat user32/gdi32'ning **ochiq API'si**
+orqali yozilgan, oddiy dastur qanday yozsa shunday: `RegisterClass`, `WM_PAINT` +
+`BeginPaint` va GDI chizish, ota oynaga `WM_NOTIFY` / `WM_COMMAND`, `SetCapture`, `SetFocus`.
+Klasslar DLL yuklanganda ro'yxatga olinadi; `InitCommonControls(Ex)` ham chaqirsa bo'ladi.
+
+| Element | Qo'llab-quvvatlanadi |
+|---|---|
+| **Image list** | `ImageList_Create/Destroy/Add/AddMasked/Draw/Remove/GetImageCount/GetIconSize`; shaffoflik — rang kaliti yoki maska bitmap |
+| **Status bar** (`msctls_statusbar32`, `CreateStatusWindowA/W`) | ota oynaning pastiga joylashadi; `SB_SETPARTS/GETPARTS/GETRECT`, `SB_SETTEXT/GETTEXT/GETTEXTLENGTH` (A/W), `SB_SIMPLE`, `SBT_NOBORDERS` |
+| **Progress bar** (`msctls_progress32`) | `PBM_SETRANGE(32)/SETPOS/DELTAPOS/SETSTEP/STEPIT/GETPOS/GETRANGE/SETBARCOLOR` |
+| **Toolbar** (`ToolbarWindow32`) | `TB_ADDBITMAP` (resursdan; kulrang 192,192,192 — shaffof), `TB_SETIMAGELIST`, `TB_ADDBUTTONS/INSERTBUTTON` (A/W), `TB_ADDSTRING`, matn rasm ostida yoki `TBSTYLE_LIST`; separatorlar, `BTNS_CHECK`/`CHECKGROUP`; `TB_ENABLE/CHECK/PRESS/HIDEBUTTON`, `TB_IS*`, `TB_GET/SETSTATE`, `TB_GETBUTTON`, `TB_GETITEMRECT`, `TB_AUTOSIZE`; bosilganda ota oynaga `WM_COMMAND` |
+| **List view** (`SysListView32`, report ko'rinishi) | ustunlar (`LVCFMT_RIGHT`), qatorlar va sub-item'lar (A/W), kichik image list, tanlash (bitta/`Ctrl` bilan bir nechta, `LVS_SINGLESEL`), `LVM_GETNEXTITEM/SETITEMSTATE/GETITEMSTATE/GETSELECTEDCOUNT`, `LVM_SORTITEMS`, `LVS_SORTASCENDING`, `LVM_ENSUREVISIBLE`, klaviatura (strelkalar, Home/End, PgUp/PgDn, Enter); bildirishnomalar: `LVN_ITEMCHANGED`, `LVN_COLUMNCLICK`, `LVN_KEYDOWN`, `NM_CLICK/DBLCLK/RETURN` |
+| **Tree view** (`SysTreeView32`) | `TVM_INSERTITEM` (`TVI_FIRST/LAST/SORT`, A/W), `DELETEITEM`, `EXPAND`, `GETNEXTITEM` (ROOT/NEXT/PREVIOUS/PARENT/CHILD/CARET/…VISIBLE), `SELECTITEM`, `GET/SETITEM`, `SORTCHILDREN`, `ENSUREVISIBLE`, image list; `TVS_HASBUTTONS/HASLINES/LINESATROOT`; `TVN_SELCHANGING/SELCHANGED`, `TVN_ITEMEXPANDING/EXPANDED` (bolalarni kech to'ldirish uchun); sichqoncha (`[+]`, ikki marta bosish) va klaviatura (strelkalar, Home/End, Enter) |
+
+**user32 / gdi32 qo'shimchalari:**
+- user32: `MoveWindow`, `SetWindowPos` (faqat child oynalar — top-level oynalarni
+  compositor joylashtiradi), `GetDlgCtrlID`;
+- user32: `LoadBitmapA/W`, `LoadImageA/W` (resursdagi bitmap);
+- gdi32: `SetDIBits` (BI_RGB 1/4/8/24/32 bit), `GetObjectA/W` (BITMAP).
+
+### Test — `mgexplore.exe` (`tools/test-comctl.sh`, `make test` ichida)
+mingw-w64 bilan **haqiqiy `<commctrl.h>`** sarlavhalari asosida yozilgan kichik fayl ko'ruvchi.
+Shu sababli strukturalarning ABI'si ham tekshiriladi. Unda toolbar, papkalar daraxti, fayllar
+ro'yxati, status bar va uning ichidagi progress bar bor. Toolbar va belgi bitmap'larini
+`tools/mk-explore-bmp.py` yig'ish paytida chizadi va ular `windres` bilan resursga qo'shiladi.
+
+**O'z-o'zini tekshirish (15/15):**
+- `LoadBitmap` / `GetObject` — 64x16;
+- image list (maska bilan);
+- toolbar: tugmalar soni, check holati, yoqish/o'chirish, balandlik;
+- status bar: qismlar va matn;
+- progress bar: 20 + 5 + step 10 = 35;
+- daraxt: `TVN_ITEMEXPANDING` da to'ldiriladi, `TVI_SORT`, navigatsiya;
+- ro'yxat: soni `FindFirstFile` bilan teng, progress, saralash, `LVN_ITEMCHANGED`.
+
+**Klaviatura:**
+- daraxtda: o'ng (ochish), past (DOCS), chap (ota papka);
+- Tab bilan ro'yxatga o'tish; End / Home tanlaydi;
+- Enter DOCS papkasini ochadi (daraxt ham shunga o'tadi).
+
+**USB sichqoncha:**
+- toolbar'dagi Up;
+- "Size" sarlavhasi ikki marta: o'sish va kamayish tartibi;
+- Details (check) — `Type` ustuni olib tashlanadi;
+- qatorni ikki marta bosish — faylni ochadi;
+- daraxtdagi `[+]` — bo'sh papka uchun `[+]` yo'qoladi;
+- Alt+F4.
+
+**Ekran rasmi host'da tekshiriladi:** toolbar bitmap'idagi yashil strelka, papka belgisi
+va olib tashlangan `Type` ustuni.
+
+**Test vositasidagi xato:** `$(click ...)` subshell'da bajarilgani uchun sichqoncha o'rni
+yangilanmay qolardi. Buni kernel'ning `[mouse]` logidagi koordinatalar ko'rsatdi; tuzatildi.
+
+### Cheklovlar
+- **Faqat ASCII:** matn 8-bitli saqlanadi. "W" xabarlari UTF-16'ni aylantiradi, ASCII bo'lmagan
+  belgilar `?` bo'ladi.
+- **List view:** faqat report ko'rinishi — icon/small icon/list ko'rinishlari yo'q. Header
+  alohida control emas (`LVM_GETHEADER` → NULL). Ustun kengligini sichqoncha bilan o'zgartirib
+  bo'lmaydi. Sichqoncha bilan aylantirish (scroll) yo'q — faqat klaviatura va
+  `LVM_ENSUREVISIBLE`; o'ngda faqat ko'rsatkich chizig'i bor.
+- **Tree view:** checkbox'lar, matnni joyida tahrirlash, drag & drop yo'q.
+- **Yo'q:** tooltip'lar, rebar, tab control, up-down, trackbar, header control.
+- **Ikonlar:** standart toolbar ikonlari (`HINST_COMMCTRL`) va ikonlar (`HICON`,
+  `ImageList_ReplaceIcon`) yo'q — faqat bitmap'lar.
+- **Chizish tezligi:** rasmlar `SetPixel` bilan chiziladi (16x16 uchun yetarli).
+- **Bildirishnomalar:** control birinchi "W" xabarini olgach W kodlari bilan yuboriladi
+  (`WM_NOTIFYFORMAT` so'ralmaydi).
+

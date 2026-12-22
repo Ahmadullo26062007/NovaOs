@@ -218,6 +218,14 @@ MINGW_C_EXES   := $(if $(MINGW_CC),$(patsubst userspace/mingw/%.c,$(BUILD_DIR)/a
 MINGW_CXX_EXES := $(if $(MINGW_CXX),$(patsubst userspace/mingw/%.cpp,$(BUILD_DIR)/apps/%.exe,$(wildcard userspace/mingw/*.cpp)))
 MINGW_CFLAGS := -O2 -Wall -Wextra -Werror -s
 $(BUILD_DIR)/apps/mggui.exe: MINGW_LDFLAGS := -mwindows
+# mgexplore (Phase 9.11): comctl32 and bitmap resources drawn at build time.
+MINGW_WINDRES ?= $(shell command -v x86_64-w64-mingw32-windres 2>/dev/null)
+$(WIN_DIR)/mgexplore/res.o: userspace/mingw/mgexplore.rc userspace/mingw/mgexplore.h tools/mk-explore-bmp.py
+	@mkdir -p $(dir $@)
+	$(Q)python3 tools/mk-explore-bmp.py $(dir $@)
+	$(Q)$(MINGW_WINDRES) -I userspace/mingw -I $(dir $@) $< -o $@
+$(BUILD_DIR)/apps/mgexplore.exe: $(WIN_DIR)/mgexplore/res.o
+$(BUILD_DIR)/apps/mgexplore.exe: MINGW_LDFLAGS := -mwindows $(WIN_DIR)/mgexplore/res.o -lcomctl32
 
 $(MINGW_C_EXES): $(BUILD_DIR)/apps/%.exe: userspace/mingw/%.c
 	@mkdir -p $(dir $@)
@@ -292,7 +300,7 @@ WIN_EXES += $(PORT_EXES)
 
 # The NovaOS Windows DLLs (Phase 8.5): real PE32+ DLLs, no C runtime.
 # lld-link writes each DLL's import library next to its objects.
-WIN_DLL_NAMES := ntdll kernel32 gdi32 user32 wintest
+WIN_DLL_NAMES := ntdll kernel32 gdi32 user32 comctl32 wintest
 WIN_DLLS := $(if $(and $(LLD_LINK),$(DLLTOOL)),$(WIN_DLL_NAMES:%=$(BUILD_DIR)/apps/%.dll))
 
 $(WIN_DIR)/dll/%.obj: userspace/windll/%.c userspace/windll/nt.h kernel/include/nova/syscall.h
@@ -358,6 +366,16 @@ $(BUILD_DIR)/apps/user32.dll: $(WIN_DIR)/dll/user32.obj $(WIN_DIR)/gdi32.lib $(W
 	    $(WIN_DIR)/kernel32.lib
 	@echo "  DLL     $@"
 
+# The common controls (Phase 9.11), written against user32/gdi32 only.
+$(BUILD_DIR)/apps/comctl32.dll: $(WIN_DIR)/dll/comctl32.obj $(WIN_DIR)/user32.lib $(WIN_DIR)/gdi32.lib \
+                                $(WIN_DIR)/ntdll.lib
+	@mkdir -p $(dir $@)
+	$(Q)$(LLD_LINK) /nologo /dll /nodefaultlib /entry:DllMain /dynamicbase \
+	    /implib:$(WIN_DIR)/comctl32.lib /out:$@ $< $(WIN_DIR)/user32.lib $(WIN_DIR)/gdi32.lib \
+	    $(WIN_DIR)/ntdll.lib
+	@echo "  DLL     $@"
+
+$(WIN_DIR)/comctl32.lib: $(BUILD_DIR)/apps/comctl32.dll ;
 $(WIN_DIR)/gdi32.lib: $(BUILD_DIR)/apps/gdi32.dll ;
 $(WIN_DIR)/user32.lib: $(BUILD_DIR)/apps/user32.dll ;
 $(WIN_DIR)/ntdll.lib: $(BUILD_DIR)/apps/ntdll.dll ;
@@ -548,6 +566,7 @@ test: $(ISO)
 	tools/test-win32.sh $(ISO) $(BUILD_DIR)/test-win32
 	tools/test-fs.sh $(ISO) $(BUILD_DIR)/test-fs
 	tools/test-console.sh $(ISO) $(BUILD_DIR)/test-console
+	tools/test-comctl.sh $(ISO) $(BUILD_DIR)/test-comctl
 	tools/test-threads.sh $(ISO) $(BUILD_DIR)/test-threads
 	tools/test-libc.sh $(ISO) $(BUILD_DIR)/test-libc
 	@# Desktop: drag, close, start menu, taskbar focus/minimise, typing; a

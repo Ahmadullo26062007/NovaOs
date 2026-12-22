@@ -1,0 +1,5 @@
+/* mgexplore.exe resources: bitmaps drawn by tools/mk-explore-bmp.py */
+#include "mgexplore.h"
+
+IDB_TOOLBAR BITMAP "toolbar.bmp"
+IDB_ICONS   BITMAP "icons.bmp"
