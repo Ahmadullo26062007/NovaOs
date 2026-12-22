@@ -526,3 +526,213 @@ BOOL WINAPI ReleaseSemaphore(HANDLE h, LONG count, LONG *prev)
 {
     return status_ok(NtReleaseSemaphore(h, (ULONG)count, (ULONG *)prev));
 }
+
+/* ------------------------------------------------------------ file mappings
+ * (see the "sections" part of ntdll: a view of a file is a private copy
+ * written back by FlushViewOfFile / UnmapViewOfFile). */
+
+DLLIMPORT NTSTATUS NTAPI NtCreateSection(HANDLE *, ULONG, PVOID, LARGE_INTEGER *, ULONG, ULONG, HANDLE);
+DLLIMPORT NTSTATUS NTAPI NtMapViewOfSection(HANDLE, HANDLE, PVOID *, ULONG_PTR, SIZE_T, LARGE_INTEGER *,
+                                            SIZE_T *, ULONG, ULONG, ULONG);
+DLLIMPORT NTSTATUS NTAPI NtUnmapViewOfSection(HANDLE, PVOID);
+DLLIMPORT NTSTATUS NTAPI NtFlushVirtualMemory(HANDLE, PVOID *, SIZE_T *, IO_STATUS_BLOCK *);
+
+#define FILE_MAP_WRITE 0x0002
+#define FILE_MAP_ALL_ACCESS 0x000F001F
+#define FILE_MAP_COPY  0x0001
+#define INVALID_HANDLE_VALUE_ ((HANDLE)(LONG_PTR)-1)
+
+HANDLE WINAPI CreateFileMappingW(HANDLE file, PVOID sa, DWORD protect, DWORD size_hi, DWORD size_lo,
+                                 const WCHAR *name)
+{
+    (void)sa; (void)name;                    /* names: not shared (see sync objects) */
+    LARGE_INTEGER size;
+    size.QuadPart = ((int64_t)size_hi << 32) | size_lo;
+    HANDLE h = NULL;
+    NTSTATUS st = NtCreateSection(&h, 0, NULL, &size, protect & 0xFF, 0,
+                                  file == INVALID_HANDLE_VALUE_ ? NULL : file);
+    if (!status_ok(st))
+        return NULL;
+    RtlSetLastWin32Error(ERROR_SUCCESS);
+    return h;
+}
+
+HANDLE WINAPI CreateFileMappingA(HANDLE file, PVOID sa, DWORD protect, DWORD size_hi, DWORD size_lo,
+                                 const char *name)
+{
+    (void)name;
+    return CreateFileMappingW(file, sa, protect, size_hi, size_lo, NULL);
+}
+
+PVOID WINAPI MapViewOfFileEx(HANDLE map, DWORD access, DWORD off_hi, DWORD off_lo, SIZE_T bytes,
+                             PVOID at)
+{
+    LARGE_INTEGER off;
+    off.QuadPart = ((int64_t)off_hi << 32) | off_lo;
+    PVOID base = at;
+    SIZE_T size = bytes;
+    ULONG prot = (access & (FILE_MAP_WRITE | FILE_MAP_COPY)) || access == FILE_MAP_ALL_ACCESS
+                     ? PAGE_READWRITE : PAGE_READONLY;
+    if (!status_ok(NtMapViewOfSection(map, NtCurrentProcess(), &base, 0, 0, &off, &size, 1, 0, prot)))
+        return NULL;
+    return base;
+}
+
+PVOID WINAPI MapViewOfFile(HANDLE map, DWORD access, DWORD off_hi, DWORD off_lo, SIZE_T bytes)
+{
+    return MapViewOfFileEx(map, access, off_hi, off_lo, bytes, NULL);
+}
+
+BOOL WINAPI UnmapViewOfFile(const void *base)
+{
+    return status_ok(NtUnmapViewOfSection(NtCurrentProcess(), (PVOID)base));
+}
+
+BOOL WINAPI FlushViewOfFile(const void *base, SIZE_T bytes)
+{
+    PVOID b = (PVOID)base;
+    SIZE_T n = bytes;
+    IO_STATUS_BLOCK io;
+    return status_ok(NtFlushVirtualMemory(NtCurrentProcess(), &b, &n, &io));
+}
+
+/* ------------------------------------------------------------ system information */
+
+DLLIMPORT ULONG NTAPI NovaCpuCount(void);
+
+typedef struct {
+    WORD wProcessorArchitecture, wReserved;
+    DWORD dwPageSize;
+    PVOID lpMinimumApplicationAddress, lpMaximumApplicationAddress;
+    ULONG_PTR dwActiveProcessorMask;
+    DWORD dwNumberOfProcessors, dwProcessorType, dwAllocationGranularity;
+    WORD wProcessorLevel, wProcessorRevision;
+} SYSTEM_INFO;
+
+void WINAPI GetSystemInfo(SYSTEM_INFO *si)
+{
+    int64_t n = NovaCpuCount();
+    if (n < 1)
+        n = 1;
+    si->wProcessorArchitecture = 9;                  /* PROCESSOR_ARCHITECTURE_AMD64 */
+    si->wReserved = 0;
+    si->dwPageSize = 4096;
+    si->lpMinimumApplicationAddress = (PVOID)0x10000;
+    si->lpMaximumApplicationAddress = (PVOID)0x00007FFFFFFEFFFFull;
+    si->dwActiveProcessorMask = n >= 64 ? ~(ULONG_PTR)0 : (((ULONG_PTR)1 << n) - 1);
+    si->dwNumberOfProcessors = (DWORD)n;
+    si->dwProcessorType = 8664;                      /* PROCESSOR_AMD_X8664 */
+    si->dwAllocationGranularity = 65536;
+    si->wProcessorLevel = 6;
+    si->wProcessorRevision = 0;
+}
+
+void WINAPI GetNativeSystemInfo(SYSTEM_INFO *si) { GetSystemInfo(si); }
+
+/* Sector size and space of drive C: (the NovaOS VFS reports no free-space
+ * numbers yet: a fixed 1 GiB free is returned; sectors are 512 bytes). */
+BOOL WINAPI GetDiskFreeSpaceW(const WCHAR *root, DWORD *spc, DWORD *bps, DWORD *free_clusters,
+                              DWORD *total_clusters)
+{
+    (void)root;
+    if (spc) *spc = 8;
+    if (bps) *bps = 512;
+    if (free_clusters) *free_clusters = 262144;
+    if (total_clusters) *total_clusters = 524288;
+    return 1;
+}
+
+BOOL WINAPI GetDiskFreeSpaceA(const char *root, DWORD *spc, DWORD *bps, DWORD *free_clusters,
+                              DWORD *total_clusters)
+{
+    (void)root;
+    return GetDiskFreeSpaceW(NULL, spc, bps, free_clusters, total_clusters);
+}
+
+/* ------------------------------------------------------------ files: misc */
+
+/* Byte-range locks are NOT implemented: the kernel has no file locks, so
+ * these succeed without locking anything. Two processes writing one file
+ * at the same time (e.g. two sqlite3.exe on one database) are not
+ * protected from each other; within one process they are not needed. */
+BOOL WINAPI LockFileEx(HANDLE h, DWORD flags, DWORD reserved, DWORD lo, DWORD hi, PVOID ov)
+{
+    (void)h; (void)flags; (void)reserved; (void)lo; (void)hi; (void)ov;
+    return 1;
+}
+
+BOOL WINAPI UnlockFileEx(HANDLE h, DWORD reserved, DWORD lo, DWORD hi, PVOID ov)
+{
+    (void)h; (void)reserved; (void)lo; (void)hi; (void)ov;
+    return 1;
+}
+
+/* The NovaOS VFS keeps no file times: setting them is accepted and has no
+ * effect (GetFileTime-style queries report none). */
+BOOL WINAPI SetFileTime(HANDLE h, const void *created, const void *accessed, const void *written)
+{
+    (void)h; (void)created; (void)accessed; (void)written;
+    return 1;
+}
+
+BOOL WINAPI AreFileApisANSI(void) { return 1; }
+
+/* ------------------------------------------------------------ debug output, console */
+
+DLLIMPORT NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PVOID, PVOID, IO_STATUS_BLOCK *, const void *,
+                                     ULONG, LARGE_INTEGER *, PULONG);
+
+/* No debugger: the text goes to the console (standard error). */
+void WINAPI OutputDebugStringA(const char *s)
+{
+    if (!s)
+        return;
+    IO_STATUS_BLOCK io;
+    NtWriteFile(NOVA_HANDLE_STDERR, NULL, NULL, NULL, &io, s, (ULONG)strlen(s), NULL, NULL);
+}
+
+void WINAPI OutputDebugStringW(const WCHAR *s)
+{
+    char a[512];
+    int i = 0;
+    for (; s && s[i] && i < 511; i++)
+        a[i] = s[i] < 0x80 ? (char)s[i] : '?';
+    a[i] = 0;
+    OutputDebugStringA(a);
+}
+
+typedef struct { int16_t X, Y; } COORD;
+typedef struct { int16_t Left, Top, Right, Bottom; } SMALL_RECT;
+typedef struct {
+    COORD dwSize, dwCursorPosition;
+    WORD wAttributes;
+    SMALL_RECT srWindow;
+    COORD dwMaximumWindowSize;
+} CONSOLE_SCREEN_BUFFER_INFO;
+
+/* The NovaOS terminal: 80 columns as far as programs are concerned, no
+ * cursor position reporting (always 0,0) and no colour attributes. */
+BOOL WINAPI GetConsoleScreenBufferInfo(HANDLE h, CONSOLE_SCREEN_BUFFER_INFO *info)
+{
+    if (h != NOVA_HANDLE_STDOUT && h != NOVA_HANDLE_STDERR) {
+        RtlSetLastWin32Error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    info->dwSize = (COORD){ 80, 25 };
+    info->dwCursorPosition = (COORD){ 0, 0 };
+    info->wAttributes = 0x07;
+    info->srWindow = (SMALL_RECT){ 0, 0, 79, 24 };
+    info->dwMaximumWindowSize = (COORD){ 80, 25 };
+    return 1;
+}
+
+/* Colours are not supported by the terminal: accepted, no effect. */
+BOOL WINAPI SetConsoleTextAttribute(HANDLE h, WORD attr)
+{
+    (void)attr;
+    if (h != NOVA_HANDLE_STDOUT && h != NOVA_HANDLE_STDERR) {
+        RtlSetLastWin32Error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    return 1;
+}

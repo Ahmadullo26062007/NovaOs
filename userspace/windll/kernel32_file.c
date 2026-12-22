@@ -154,18 +154,66 @@ HANDLE WINAPI CreateFileA(const char *name, DWORD access, DWORD share, PVOID sa,
 }
 
 /* At the end of a file ReadFile succeeds with 0 bytes (Windows). */
+/* NovaOS file handles are synchronous: an OVERLAPPED structure gives the
+ * file offset (Offset/OffsetHigh) and receives the result, and the call
+ * completes before it returns, like on Windows for a handle opened
+ * without FILE_FLAG_OVERLAPPED. Its event, if any, is set. */
+typedef struct {
+    ULONG_PTR Internal, InternalHigh;
+    DWORD Offset, OffsetHigh;
+    HANDLE hEvent;
+} OVERLAPPED;
+
+DLLIMPORT NTSTATUS NTAPI NtSetEvent(HANDLE, LONG *);
+DLLIMPORT NTSTATUS NTAPI NtWriteFile(HANDLE, HANDLE, PVOID, PVOID, IO_STATUS_BLOCK *, const void *,
+                                     ULONG, LARGE_INTEGER *, PULONG);
+
+static LARGE_INTEGER *ov_offset(OVERLAPPED *ov, LARGE_INTEGER *at)
+{
+    if (!ov)
+        return NULL;
+    at->QuadPart = ((int64_t)ov->OffsetHigh << 32) | ov->Offset;
+    return at;
+}
+
+static void ov_done(OVERLAPPED *ov, NTSTATUS s, ULONG_PTR n)
+{
+    if (!ov)
+        return;
+    ov->Internal = (ULONG_PTR)(LONG)s;
+    ov->InternalHigh = n;
+    if (ov->hEvent)
+        NtSetEvent(ov->hEvent, NULL);
+}
+
 BOOL WINAPI ReadFile(HANDLE h, void *buf, DWORD n, DWORD *got, PVOID overlapped)
 {
     IO_STATUS_BLOCK io = { 0 };
-    if (overlapped) {
-        set_error(ERROR_NOT_SUPPORTED);
-        return 0;
-    }
-    NTSTATUS s = NtReadFile(h, NULL, NULL, NULL, &io, buf, n, NULL, NULL);
+    LARGE_INTEGER at;
+    NTSTATUS s = NtReadFile(h, NULL, NULL, NULL, &io, buf, n, ov_offset(overlapped, &at), NULL);
     if (got)
         *got = (DWORD)io.Information;
-    if (s == STATUS_END_OF_FILE)
+    ov_done(overlapped, s == STATUS_END_OF_FILE ? STATUS_SUCCESS : s, io.Information);
+    if (s == STATUS_END_OF_FILE) {
+        if (overlapped) {                            /* Windows: EOF at an offset is an error */
+            set_error(38);                           /* ERROR_HANDLE_EOF */
+            return 0;
+        }
         return 1;
+    }
+    return NT_SUCCESS(s) ? 1 : fail_status(s);
+}
+
+/* WriteFile with an OVERLAPPED offset; the plain form is in kernel32.c. */
+BOOL nova_write_overlapped(HANDLE h, const void *buf, DWORD n, DWORD *written, PVOID overlapped);
+BOOL nova_write_overlapped(HANDLE h, const void *buf, DWORD n, DWORD *written, PVOID overlapped)
+{
+    IO_STATUS_BLOCK io = { 0 };
+    LARGE_INTEGER at;
+    NTSTATUS s = NtWriteFile(h, NULL, NULL, NULL, &io, buf, n, ov_offset(overlapped, &at), NULL);
+    if (written)
+        *written = (DWORD)io.Information;
+    ov_done(overlapped, s, io.Information);
     return NT_SUCCESS(s) ? 1 : fail_status(s);
 }
 
@@ -376,26 +424,71 @@ BOOL WINAPI GetFileAttributesExA(const char *name, int level, WIN32_FILE_ATTRIBU
 }
 
 /* "x.txt" -> "C:\x.txt"; "\a\b" -> "C:\a\b"; "C:\a" unchanged. */
+DWORD WINAPI GetCurrentDirectoryW(DWORD, WCHAR *);
+
+/* "C:" + absolute path, relative names start at the current directory;
+ * "." and ".." are resolved (wildcards are kept, like on Windows). */
 DWORD WINAPI GetFullPathNameW(const WCHAR *name, DWORD size, WCHAR *buf, WCHAR **file_part)
 {
-    WCHAR tmp[260];
+    WCHAR tmp[520];
     size_t n = 0, i = 0, len = wlen(name);
     if (len >= 2 && name[1] == ':') {
         tmp[n++] = name[0] & ~0x20;
         tmp[n++] = ':';
         i = 2;
-    } else {
+        if (i >= len || (name[i] != '\\' && name[i] != '/'))
+            tmp[n++] = '\\';
+    } else if (len && (name[0] == '\\' || name[0] == '/')) {
         tmp[n++] = 'C';
         tmp[n++] = ':';
+    } else {
+        n = GetCurrentDirectoryW(260, tmp);
+        if (!n || n >= 260)
+            return 0;
+        if (tmp[n - 1] != '\\')
+            tmp[n++] = '\\';
     }
-    if (i >= len || (name[i] != '\\' && name[i] != '/'))
-        tmp[n++] = '\\';
-    for (; i < len && n < 259; i++)
+    for (; i < len && n < 519; i++)
         tmp[n++] = name[i] == '/' ? '\\' : name[i];
     tmp[n] = 0;
+    /* resolve "." and ".." after "C:" */
+    WCHAR res[520];
+    size_t r = 2;
+    res[0] = tmp[0];
+    res[1] = ':';
+    for (size_t k = 2; k < n;) {
+        while (k < n && tmp[k] == '\\')
+            k++;
+        size_t s0 = k;
+        while (k < n && tmp[k] != '\\')
+            k++;
+        size_t sl = k - s0;
+        bool last = k >= n;
+        if (sl == 1 && tmp[s0] == '.') {
+            if (last && r == 2) res[r++] = '\\';
+            continue;
+        }
+        if (sl == 2 && tmp[s0] == '.' && tmp[s0 + 1] == '.') {
+            while (r > 2 && res[--r] != '\\')
+                ;
+            if (last && r == 2) res[r++] = '\\';
+            continue;
+        }
+        if (!sl) {
+            if (r == 2 || last) res[r++] = '\\';     /* root or trailing backslash */
+            continue;
+        }
+        res[r++] = '\\';
+        for (size_t q = 0; q < sl && r < 519; q++)
+            res[r++] = tmp[s0 + q];
+    }
+    if (r == 2)
+        res[r++] = '\\';
+    res[r] = 0;
+    n = r;
     if (n + 1 > size)
         return (DWORD)n + 1;
-    memcpy(buf, tmp, (n + 1) * 2);
+    memcpy(buf, res, (n + 1) * 2);
     if (file_part) {
         *file_part = NULL;
         for (size_t k = 0; k < n; k++)
@@ -422,19 +515,31 @@ DWORD WINAPI GetFullPathNameA(const char *name, DWORD size, char *buf, char **fi
 }
 
 /* No rename in the VFS yet. */
+DLLIMPORT NTSTATUS NTAPI NovaMoveFile(const WCHAR *, ULONG, const WCHAR *, ULONG, BOOLEAN);
+
+#define MOVEFILE_REPLACE_EXISTING 0x1
+
+/* A rename within one volume (all of NovaOS's writable files live on the
+ * FAT disks; moving between two disks is ERROR_NOT_SAME_DEVICE, even with
+ * MOVEFILE_COPY_ALLOWED). */
 BOOL WINAPI MoveFileExW(const WCHAR *a, const WCHAR *b, DWORD flags)
 {
-    (void)a; (void)b; (void)flags;
-    set_error(ERROR_NOT_SUPPORTED);
-    return 0;
+    if (!a || !b)
+        return fail_status(STATUS_INVALID_PARAMETER);
+    NTSTATUS s = NovaMoveFile(a, (ULONG)wlen(a), b, (ULONG)wlen(b), (flags & MOVEFILE_REPLACE_EXISTING) != 0);
+    return NT_SUCCESS(s) ? 1 : fail_status(s);
 }
 
 BOOL WINAPI MoveFileExA(const char *a, const char *b, DWORD flags)
 {
-    (void)a; (void)b; (void)flags;
-    set_error(ERROR_NOT_SUPPORTED);
-    return 0;
+    WCHAR wa[260], wb[260];
+    if (!wide(a, wa, 260) || !wide(b, wb, 260))
+        return fail_status((NTSTATUS)0xC0000033);
+    return MoveFileExW(wa, wb, flags);
 }
+
+BOOL WINAPI MoveFileW(const WCHAR *a, const WCHAR *b) { return MoveFileExW(a, b, 0); }
+BOOL WINAPI MoveFileA(const char *a, const char *b) { return MoveFileExA(a, b, 0); }
 
 /* ------------------------------------------------------------ FindFirstFile */
 
@@ -600,7 +705,7 @@ BOOL WINAPI FindNextFileA(HANDLE h, WIN32_FIND_DATAA *a)
 BOOL WINAPI LockFile(HANDLE h, DWORD a, DWORD b, DWORD c, DWORD d)
 {
     (void)h; (void)a; (void)b; (void)c; (void)d;
-    return 1;                                        /* one process per file: nothing to lock */
+    return 1;      /* no byte-range locks (see LockFileEx in kernel32_misc.c) */
 }
 
 BOOL WINAPI UnlockFile(HANDLE h, DWORD a, DWORD b, DWORD c, DWORD d)

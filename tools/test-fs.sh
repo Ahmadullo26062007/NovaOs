@@ -31,6 +31,14 @@ M+=";$(type_cmd 'run /disk0/winhello.exe');wait ExitProcess"
 M+=";$(type_cmd 'run fstest');wait 'fstest' exited"
 M+=";$(type_cmd 'run winfile.exe');wait winfile: done"
 [ -f build/apps/msvcrt.dll ] && M+=";$(type_cmd 'run wincrtio.exe');wait wincrtio: done"
+# 9.8: real programs built with mingw-w64 (Lua, SQLite) on the FAT disk.
+PORTS=0
+[ -f build/apps/lua.exe ] && [ -f build/apps/sqlite3.exe ] && [ -f build/apps/msvcrt.dll ] && PORTS=1
+if [ $PORTS = 1 ]; then
+    M+=";$(type_cmd 'run lua.exe /apps/lua-test.lua alpha');wait lua: all;sleep 1"
+    M+=";$(type_cmd 'run sqlite3.exe -init /apps/sqltest.sql /disk0/TEST.DB');wait sqlite: done;sleep 1.5"
+    M+=";$(type_cmd 'run sqlite3.exe -init /apps/sqltest2.sql /disk0/TEST.DB');wait second run done;sleep 1.5"
+fi
 
 QEMU_EXTRA="-drive id=fat,file=$IMG,format=raw,if=none -device ide-hd,drive=fat,bus=ide.4" \
 MON_CMDS="$M" SETTLE=0.5 tools/qemu-test.sh uefi "$ISO" "$OUT" "mounted fat32 on /disk0"
@@ -49,6 +57,17 @@ check "Hello from a Windows PE executable!"
 check "fstest: all checks passed"
 check "winfile: all checks passed"
 [ -f build/apps/msvcrt.dll ] && check "wincrtio: all checks passed"
+if [ $PORTS = 1 ]; then
+    for want in "lua: Lua 5.4 on NovaOS" "lua: ok: io.open write + read back" "lua: ok: os.rename" \
+                "lua: all 19 checks passed" "sqlite: version 3.47.2" "sqlite: rows 5000, sum 41679167500" \
+                "sqlite: in transaction 10" "sqlite: after rollback 5000" "sqlite: best nova 9.50" \
+                "sqlite: avg 8.2500" 'sqlite: json {"n":5000,"max":5000}' "sqlite: integrity ok" \
+                "sqlite: done" "sqlite: reopened, t has 3 rows" "sqlite: big sum 41679167500" \
+                "sqlite: wal rows 4" "sqlite: second run done"; do
+        check "$want"
+    done
+    grep -q "Runtime error\|Error:" "$LOG" && { grep "Runtime error\|Error:" "$LOG" | sed 's/^/  /'; echo "  FAIL: sqlite reported an error"; fail=1; }
+fi
 grep -q "FAILED" "$LOG" && { grep "FAILED" "$LOG" | sed 's/^/  /'; echo "  FAIL: a check failed"; fail=1; }
 
 # Host side: the image NovaOS wrote must be readable and consistent.
@@ -75,6 +94,30 @@ if [ -f build/apps/msvcrt.dll ]; then
     else echo "  MISSING: host view of CRTIO.TXT"; fail=1; fi
 fi
 if mdir -i "$P" ::/ | grep -q "TMP      TXT"; then echo "  FAIL: deleted file still present"; fail=1; else echo "  ok: deleted file gone"; fi
+if mdir -i "$P" ::/ | grep -qi "New Long Name.txt" && mdir -i "$P" "::/WINDIR/moved dir" >/dev/null 2>&1 &&
+   [ "$(mtype -i "$P" "::/New Long Name.txt" | wc -c)" = 0 ]; then
+    echo "  ok: renamed file and moved directory seen by the host"
+else echo "  MISSING: MoveFileExA results on the host"; fail=1; fi
+if [ "$(mcopy -n -i "$P" ::/TRUNC.BIN - | wc -c)" = 9000 ]; then echo "  ok: TRUNC.BIN is 9000 bytes"
+else echo "  MISSING: TRUNC.BIN size"; fail=1; fi
+if [ $PORTS = 1 ]; then
+    mcopy -n -i "$P" ::/TEST.DB "$SCRATCH/test.db"
+    if python3 -I - "$SCRATCH/test.db" <<'PY'
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+rows = db.execute("select count(*) from t").fetchone()[0]
+total = db.execute("select sum(y) from big").fetchone()[0]
+ok = db.execute("pragma integrity_check").fetchone()[0]
+mode = db.execute("pragma journal_mode").fetchone()[0]
+print(f"  host sqlite3: t={rows} rows, sum={total}, integrity={ok}, journal={mode}")
+sys.exit(0 if (rows, total, ok, mode) == (4, 41679167500, "ok", "delete") else 1)
+PY
+    then echo "  ok: the host's SQLite reads TEST.DB written on NovaOS"
+    else echo "  MISSING: TEST.DB on the host"; fail=1; fi
+    if mdir -i "$P" ::/ | grep -qi "TEST.*DB-\|journal\|-wal\|-shm"; then
+        echo "  FAIL: SQLite left a journal/WAL file"; fail=1
+    else echo "  ok: no journal or WAL file left"; fi
+fi
 dd if="$IMG" of="$SCRATCH/part.img" bs=512 skip=2048 status=none
 if fsck.fat -n "$SCRATCH/part.img" >"$SCRATCH/fsck.txt" 2>&1; then
     echo "  ok: fsck.fat finds no errors"

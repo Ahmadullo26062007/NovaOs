@@ -46,7 +46,10 @@
                                     to entry(struct nova_exception *) (rdi)   */
 #define SYS_VMQUERY     34  /* vmquery(addr, struct nova_vmregion *): pages
                                     from addr with the same state           */
-#define SYS_COUNT    35
+#define SYS_CPUCOUNT    35  /* cpucount() -> CPUs online                  */
+#define SYS_RENAME      36  /* rename(from, to): same file system         */
+#define SYS_FTRUNCATE   37  /* ftruncate(fd, size)                        */
+#define SYS_COUNT    38
 
 /* SYS_VMQUERY result: the run of pages starting at the page of addr that
  * share one state (scanned up to NOVA_VMQUERY_MAX bytes). */
@@ -91,6 +94,7 @@ struct nova_exception {
 #define E_EXIST  17
 #define E_NODEV  19
 #define E_NOTDIR 20
+#define E_XDEV   18
 #define E_ISDIR  21
 #define E_MFILE  24
 #define E_NOSPC  28

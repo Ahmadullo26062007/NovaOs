@@ -52,6 +52,8 @@ struct fs_ops {
     int  (*stat)(struct fs *fs, const char *path, struct vfs_stat *out);
     int  (*mkdir)(struct fs *fs, const char *path);
     int  (*unlink)(struct fs *fs, const char *path);
+    int  (*rename)(struct fs *fs, const char *from, const char *to);   /* optional */
+    int  (*truncate)(struct fs *fs, void *h, uint64_t size);           /* optional */
 };
 
 struct fs {
@@ -77,10 +79,14 @@ long vfs_read(struct file *f, void *buf, size_t n);
 long vfs_write(struct file *f, const void *buf, size_t n);
 long vfs_seek(struct file *f, int64_t off, int whence);
 void vfs_close(struct file *f);
+/* Sets the file size (zeros are appended when it grows). */
+int  vfs_truncate(struct file *f, uint64_t size);
 int  vfs_readdir(const char *path, size_t index, struct vfs_dirent *out);
 int  vfs_stat(const char *path, struct vfs_stat *out);
 int  vfs_mkdir(const char *path);
 int  vfs_unlink(const char *path);
+/* Both paths on the same file system (-E_XDEV otherwise). */
+int  vfs_rename(const char *from, const char *to);
 
 /* Normalises an absolute path ("//a/./b/../c" -> "/a/c"). 0 or -errno. */
 int vfs_normalize(const char *in, char *out, size_t size);

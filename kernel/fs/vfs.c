@@ -159,6 +159,17 @@ long vfs_write(struct file *f, const void *buf, size_t n)
     return r;
 }
 
+int vfs_truncate(struct file *f, uint64_t size)
+{
+    if ((f->flags & O_ACCMODE) == O_RDONLY)
+        return -E_BADF;
+    mutex_lock(&vfs_lock);
+    int r = f->fs->readonly ? -E_ROFS
+          : f->fs->ops->truncate ? f->fs->ops->truncate(f->fs, f->handle, size) : -E_NOSYS;
+    mutex_unlock(&vfs_lock);
+    return r;
+}
+
 long vfs_seek(struct file *f, int64_t off, int whence)
 {
     mutex_lock(&vfs_lock);
@@ -242,3 +253,23 @@ static int modify(const char *path, bool mk)
 
 int vfs_mkdir(const char *path) { return modify(path, true); }
 int vfs_unlink(const char *path) { return modify(path, false); }
+
+int vfs_rename(const char *from, const char *to)
+{
+    struct fs *fs1, *fs2;
+    char r1[VFS_PATH_MAX], r2[VFS_PATH_MAX];
+    mutex_lock(&vfs_lock);
+    int r = resolve(from, &fs1, r1);
+    if (!r)
+        r = resolve(to, &fs2, r2);
+    if (!r && (!fs1 || !r1[0] || !fs2 || !r2[0]))
+        r = -E_EXIST;                            /* "/" or a mount root */
+    if (!r && fs1 != fs2)
+        r = -E_XDEV;
+    if (!r && fs1->readonly)
+        r = -E_ROFS;
+    if (!r)
+        r = fs1->ops->rename ? fs1->ops->rename(fs1, r1, r2) : -E_NOSYS;
+    mutex_unlock(&vfs_lock);
+    return r;
+}

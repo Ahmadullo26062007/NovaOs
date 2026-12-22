@@ -93,6 +93,45 @@ int main(void)
     check(DeleteFileA("C:\\disk0\\SCRATCH.TMP") && GetFileAttributesA("C:\\disk0\\SCRATCH.TMP") == 0xFFFFFFFF &&
           GetLastError() == 2, "DeleteFileA");
 
+    /* Phase 9.8: rename (also a directory into another one), current
+     * directory, truncation. */
+    h = CreateFileA("C:\\disk0\\OLDNAME.TXT", GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
+    check(h != INVALID_HANDLE_VALUE && WriteFile(h, "rename me", 9, &n, 0) && CloseHandle(h),
+          "file to rename");
+    check(MoveFileExA("C:\\disk0\\OLDNAME.TXT", "C:\\disk0\\New Long Name.txt", 0) &&
+          GetFileAttributesA("C:\\disk0\\OLDNAME.TXT") == 0xFFFFFFFF &&
+          GetFileAttributesA("C:\\disk0\\New Long Name.txt") != 0xFFFFFFFF, "MoveFileExA (rename)");
+    h = CreateFileA("C:\\disk0\\OTHER.TXT", GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
+    CloseHandle(h);
+    check(!MoveFileExA("C:\\disk0\\OTHER.TXT", "C:\\disk0\\New Long Name.txt", 0) && GetLastError() == 183,
+          "MoveFileExA onto an existing file -> ERROR_ALREADY_EXISTS");
+    check(MoveFileExA("C:\\disk0\\OTHER.TXT", "C:\\disk0\\New Long Name.txt", 1 /* REPLACE_EXISTING */) &&
+          GetFileAttributesA("C:\\disk0\\OTHER.TXT") == 0xFFFFFFFF, "MOVEFILE_REPLACE_EXISTING");
+    check(CreateDirectoryA("C:\\disk0\\MVDIR", 0) &&
+          MoveFileExA("C:\\disk0\\MVDIR", "C:\\disk0\\WINDIR\\moved dir", 0) &&
+          (GetFileAttributesA("C:\\disk0\\WINDIR\\moved dir") & FILE_ATTRIBUTE_DIRECTORY),
+          "MoveFileExA of a directory into another directory");
+    check(!MoveFileExA("C:\\disk0\\WINDIR", "C:\\disk0\\WINDIR\\moved dir\\x", 0),
+          "a directory cannot move into itself");
+    check(SetCurrentDirectoryA("C:\\disk0\\WINDIR") && GetCurrentDirectoryA(260, full) == 15 &&
+          same(full, "C:\\disk0\\WINDIR", 16), "SetCurrentDirectoryA / GetCurrentDirectoryA");
+    check(GetFileAttributesA("inner.txt") != 0xFFFFFFFF &&
+          GetFullPathNameA("..\\WINFILE.TXT", 260, full, &part) == 20 &&
+          same(full, "C:\\disk0\\WINFILE.TXT", 21), "relative paths and \"..\"");
+    check(!SetCurrentDirectoryA("C:\\disk0\\WINFILE.TXT") && SetCurrentDirectoryA("\\"),
+          "SetCurrentDirectoryA to a file fails");
+    h = CreateFileA("C:\\disk0\\TRUNC.BIN", GENERIC_READ | GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
+    static char block[20000];
+    for (int k = 0; k < 20000; k++)
+        block[k] = (char)('a' + k % 26);
+    long long sz = 0;
+    check(h != INVALID_HANDLE_VALUE && WriteFile(h, block, 20000, &n, 0) &&
+          SetFilePointer(h, 5000, 0, 0) == 5000 && SetEndOfFile(h) && GetFileSizeEx(h, &sz) && sz == 5000,
+          "SetEndOfFile shrinks to 5000 bytes");
+    check(SetFilePointer(h, 9000, 0, 0) == 9000 && SetEndOfFile(h) && GetFileSizeEx(h, &sz) && sz == 9000,
+          "SetEndOfFile grows to 9000 bytes");
+    CloseHandle(h);
+
     h = CreateFileA("C:\\apps\\x.txt", GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
     DWORD e = GetLastError();
     check(h == INVALID_HANDLE_VALUE && (e == 19 || e == 5), "C:\\apps is read-only");

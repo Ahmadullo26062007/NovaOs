@@ -231,6 +231,54 @@ $(MINGW_CXX_EXES): $(BUILD_DIR)/apps/%.exe: userspace/mingw/%.cpp
 
 WIN_EXES += $(if $(WIN_EXES),$(MINGW_C_EXES) $(MINGW_CXX_EXES))
 
+# Real open-source programs, unmodified, built for Windows with mingw-w64
+# (Phase 9.8): Lua 5.4 and the SQLite shell. tools/fetch-win-ports.sh
+# downloads the pinned sources into third_party/ (not in the repository).
+LUA_DIR    := third_party/lua-5.4.7/src
+SQLITE_DIR := third_party/sqlite-3470200
+PORT_DIR   := $(BUILD_DIR)/ports
+LUA_SRCS   := lapi lcode lctype ldebug ldo ldump lfunc lgc llex lmem lobject lopcodes lparser \
+    lstate lstring ltable ltm lundump lvm lzio lauxlib lbaselib lcorolib ldblib liolib lmathlib \
+    loadlib loslib lstrlib ltablib lutf8lib linit lua
+LUA_OBJS   := $(LUA_SRCS:%=$(PORT_DIR)/lua/%.o)
+PORT_SCRIPTS := lua-test.lua sqltest.sql sqltest2.sql
+PORT_EXES  := $(if $(and $(MINGW_CC),$(WIN_EXES)),$(BUILD_DIR)/apps/lua.exe $(BUILD_DIR)/apps/sqlite3.exe \
+    $(PORT_SCRIPTS:%=$(BUILD_DIR)/apps/%))
+
+$(LUA_DIR)/lua.c $(SQLITE_DIR)/sqlite3.c $(SQLITE_DIR)/shell.c: tools/fetch-win-ports.sh
+	tools/fetch-win-ports.sh
+	@touch $(LUA_DIR)/lua.c $(SQLITE_DIR)/sqlite3.c $(SQLITE_DIR)/shell.c
+
+$(PORT_DIR)/lua/%.o: $(LUA_DIR)/lua.c
+	@mkdir -p $(dir $@)
+	@echo "  CC      $(LUA_DIR)/$*.c (mingw)"
+	$(Q)$(MINGW_CC) -O2 -std=gnu99 -c $(LUA_DIR)/$*.c -o $@
+
+$(BUILD_DIR)/apps/lua.exe: $(LUA_OBJS)
+	@mkdir -p $(dir $@)
+	$(Q)$(MINGW_CC) -s $(LUA_OBJS) -o $@
+	@echo "  EXE     $@ (Lua 5.4.7, mingw)"
+
+$(PORT_DIR)/sqlite/%.o: $(SQLITE_DIR)/sqlite3.c
+	@mkdir -p $(dir $@)
+	@echo "  CC      $(SQLITE_DIR)/$*.c (mingw, slow)"
+	$(Q)$(MINGW_CC) -O2 -c $(SQLITE_DIR)/$*.c -o $@
+
+$(BUILD_DIR)/apps/sqlite3.exe: $(PORT_DIR)/sqlite/sqlite3.o $(PORT_DIR)/sqlite/shell.o
+	@mkdir -p $(dir $@)
+	$(Q)$(MINGW_CC) -s $^ -o $@
+	@echo "  EXE     $@ (SQLite 3.47.2, mingw)"
+
+$(BUILD_DIR)/apps/lua-test.lua: userspace/ports/lua-test.lua
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(BUILD_DIR)/apps/%.sql: userspace/ports/%.sql
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+WIN_EXES += $(PORT_EXES)
+
 # The NovaOS Windows DLLs (Phase 8.5): real PE32+ DLLs, no C runtime.
 # lld-link writes each DLL's import library next to its objects.
 WIN_DLL_NAMES := ntdll kernel32 gdi32 user32 wintest

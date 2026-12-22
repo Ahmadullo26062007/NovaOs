@@ -117,6 +117,7 @@ DLLEXPORT ULONG NTAPI RtlNtStatusToDosError(NTSTATUS s)
     case (NTSTATUS)0xC0000033:          return 123;  /* OBJECT_NAME_INVALID -> ERROR_INVALID_NAME */
     case (NTSTATUS)0xC0000034:          return 2;    /* -> ERROR_FILE_NOT_FOUND */
     case (NTSTATUS)0xC0000035:          return 183;  /* COLLISION -> ERROR_ALREADY_EXISTS */
+    case (NTSTATUS)0xC00000D4:          return 17;   /* NOT_SAME_DEVICE */
     case (NTSTATUS)0xC000003A:          return 3;    /* -> ERROR_PATH_NOT_FOUND */
     case (NTSTATUS)0xC000007F:          return 112;  /* DISK_FULL */
     case (NTSTATUS)0xC00000A2:          return 19;   /* MEDIA_WRITE_PROTECTED -> ERROR_WRITE_PROTECT */
@@ -663,7 +664,7 @@ DLLEXPORT PVOID NTAPI RtlDestroyHeap(HANDLE handle)
 
 #define MAX_HANDLES 256
 #define HANDLE_BASE 0x2000u
-enum { H_FREE, H_THREAD, H_FILE, H_EVENT, H_MUTEX, H_SEMAPHORE };
+enum { H_FREE, H_THREAD, H_FILE, H_EVENT, H_MUTEX, H_SEMAPHORE, H_SECTION };
 static struct { int type; void *obj; } handles[MAX_HANDLES];
 static volatile int handle_lock;
 
@@ -1337,6 +1338,10 @@ DLLEXPORT NTSTATUS NTAPI NtClose(HANDLE h)
     }
     if (type == H_EVENT || type == H_MUTEX || type == H_SEMAPHORE)
         RtlFreeHeap(peb->ProcessHeap, 0, obj);
+    if (type == H_SECTION) {
+        extern void nova_section_close(void *);
+        nova_section_close(obj);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1890,7 +1895,40 @@ static NTSTATUS file_status(int64_t r)
     }
 }
 
-/* DOS or NT path (UTF-16) -> NovaOS path. */
+/* The current directory as a NovaOS path ("/" = C:\). */
+static char cwd[256] = "/";
+static volatile int cwd_lock;
+
+/* Removes "." and ".." components of an absolute NovaOS path in place. */
+static void normalize_path(char *p)
+{
+    char *out = p;
+    const char *in = p;
+    while (*in) {
+        while (*in == '/')
+            in++;
+        const char *seg = in;
+        while (*in && *in != '/')
+            in++;
+        size_t len = (size_t)(in - seg);
+        if (!len || (len == 1 && seg[0] == '.'))
+            continue;
+        if (len == 2 && seg[0] == '.' && seg[1] == '.') {
+            while (out > p && *--out != '/')
+                ;
+            continue;
+        }
+        *out++ = '/';
+        for (size_t k = 0; k < len; k++)
+            *out++ = seg[k];
+    }
+    if (out == p)
+        *out++ = '/';
+    *out = 0;
+}
+
+/* DOS or NT path (UTF-16) -> NovaOS path. Relative paths start at the
+ * current directory; "." and ".." are resolved. */
 DLLEXPORT NTSTATUS NTAPI NovaDosPathToNova(const uint16_t *w, ULONG wlen, char *out, ULONG size)
 {
     ULONG i = 0, n = 0;
@@ -1901,8 +1939,14 @@ DLLEXPORT NTSTATUS NTAPI NovaDosPathToNova(const uint16_t *w, ULONG wlen, char *
             return STATUS_OBJECT_PATH_NOT_FOUND;     /* only drive C: exists */
         i += 2;
     }
-    if (i >= wlen || (w[i] != '\\' && w[i] != '/'))
-        out[n++] = '/';                              /* relative: current dir is C:\ */
+    if (i >= wlen || (w[i] != '\\' && w[i] != '/')) {   /* relative to the current dir */
+        lock(&cwd_lock);
+        for (const char *c = cwd; *c && n + 2 < size; c++)
+            out[n++] = *c;
+        unlock(&cwd_lock);
+        if (out[n - 1] != '/')
+            out[n++] = '/';
+    }
     for (; i < wlen && w[i]; i++) {
         if (n + 2 >= size)
             return STATUS_OBJECT_NAME_INVALID;
@@ -1918,7 +1962,44 @@ DLLEXPORT NTSTATUS NTAPI NovaDosPathToNova(const uint16_t *w, ULONG wlen, char *
     while (n > 1 && out[n - 1] == '/')
         n--;
     out[n] = 0;
+    normalize_path(out);
     return STATUS_SUCCESS;
+}
+
+DLLEXPORT NTSTATUS NTAPI NovaSetCurrentDirectory(const uint16_t *w, ULONG wlen)
+{
+    char path[256];
+    NTSTATUS st = NovaDosPathToNova(w, wlen, path, sizeof(path));
+    if (st)
+        return st;
+    struct nova_stat_k ks;
+    int64_t r = sc(SYS_STAT, (int64_t)path, (int64_t)&ks, 0, 0);
+    if (r < 0)
+        return file_status(r);
+    if (!ks.is_dir)
+        return STATUS_NOT_A_DIRECTORY;
+    lock(&cwd_lock);
+    memcpy(cwd, path, strlen(path) + 1);
+    unlock(&cwd_lock);
+    return STATUS_SUCCESS;
+}
+
+/* The current directory as "C:\dir" (no trailing backslash, except C:\). */
+DLLEXPORT ULONG NTAPI NovaGetCurrentDirectory(uint16_t *buf, ULONG size)
+{
+    char c[256];
+    lock(&cwd_lock);
+    memcpy(c, cwd, strlen(cwd) + 1);
+    unlock(&cwd_lock);
+    ULONG n = (ULONG)strlen(c) + 2;                  /* "C:" + path */
+    if (size < n + 1)
+        return n + 1;
+    buf[0] = 'C';
+    buf[1] = ':';
+    for (ULONG i = 0; c[i]; i++)
+        buf[2 + i] = c[i] == '/' ? '\\' : (uint16_t)c[i];
+    buf[n] = 0;
+    return n;
 }
 
 static NTSTATUS oa_path(OBJECT_ATTRIBUTES *oa, char *out)
@@ -2196,13 +2277,13 @@ DLLEXPORT NTSTATUS NTAPI NtSetInformationFile(HANDLE h, IO_STATUS_BLOCK *io, PVO
         int64_t r = sc(SYS_SEEK, f->fd, ((LARGE_INTEGER *)info)->QuadPart, 0, 0);
         return io->u.Status = r < 0 ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
     }
+    case 19:                                         /* FileAllocationInformation */
+        return io->u.Status = STATUS_SUCCESS;        /* FAT allocates on write */
     case 20: {                                       /* FileEndOfFileInformation */
-        /* The NovaOS VFS has no truncate yet: only "no change" works. */
-        struct nova_stat_k ks;
-        if (len < 8 || sc(SYS_STAT, (int64_t)f->path, (int64_t)&ks, 0, 0) < 0)
+        if (len < 8 || f->fd < 0 || ((LARGE_INTEGER *)info)->QuadPart < 0)
             return io->u.Status = STATUS_INVALID_PARAMETER;
-        return io->u.Status = (uint64_t)((LARGE_INTEGER *)info)->QuadPart == ks.size
-                                  ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+        int64_t r = sc(SYS_FTRUNCATE, f->fd, ((LARGE_INTEGER *)info)->QuadPart, 0, 0);
+        return io->u.Status = r < 0 ? file_status(r) : STATUS_SUCCESS;
     }
     default:
         return io->u.Status = STATUS_NOT_IMPLEMENTED;
@@ -2246,4 +2327,289 @@ DLLEXPORT NTSTATUS NTAPI NovaQueryAttributes(const char *path, ULONG *attrs, uin
     *attrs = attributes_of(&ks);
     *size = ks.size;
     return STATUS_SUCCESS;
+}
+
+/* ------------------------------------------------------------ sections
+ *
+ * File mappings (CreateFileMapping / MapViewOfFile). NovaOS has no shared
+ * file mappings in the kernel, so a view of a file is a private copy: it
+ * is read from the file when mapped and written back by
+ * FlushViewOfFile / UnmapViewOfFile (writable views). Two views of one
+ * file, or a view and ReadFile/WriteFile, do not see each other's changes
+ * until then. A section without a file (pagefile-backed) is one block of
+ * memory that every view shares, as on Windows. */
+
+#define SEC_PAGE_RW(p) ((p) == PAGE_READWRITE || (p) == PAGE_EXECUTE_READWRITE || \
+                        (p) == PAGE_WRITECOPY || (p) == PAGE_EXECUTE_WRITECOPY)
+
+struct nova_section {
+    int fd;                              /* own descriptor of the file, or -1 */
+    uint64_t size;
+    ULONG protect;
+    uint8_t *anon;                       /* memory of a pagefile-backed section */
+    int views;
+    bool closed;
+};
+
+#define MAX_VIEWS 64
+static struct { uint8_t *base; SIZE_T size; struct nova_section *s; uint64_t offset; bool writable; } views[MAX_VIEWS];
+static volatile int view_lock;
+
+static void section_free_if_unused(struct nova_section *sec)
+{
+    if (!sec->closed || sec->views)
+        return;
+    if (sec->fd >= 0)
+        sc(SYS_CLOSE, sec->fd, 0, 0, 0);
+    if (sec->anon)
+        vm_free(sec->anon);
+    RtlFreeHeap(peb->ProcessHeap, 0, sec);
+}
+
+void nova_section_close(void *obj);
+void nova_section_close(void *obj)
+{
+    struct nova_section *sec = obj;
+    lock(&view_lock);
+    sec->closed = true;
+    section_free_if_unused(sec);
+    unlock(&view_lock);
+}
+
+static int64_t fd_size(int fd)
+{
+    int64_t cur = sc(SYS_SEEK, fd, 0, 1, 0);
+    int64_t end = sc(SYS_SEEK, fd, 0, 2, 0);
+    if (cur >= 0)
+        sc(SYS_SEEK, fd, cur, 0, 0);
+    return end;
+}
+
+DLLEXPORT NTSTATUS NTAPI NtCreateSection(HANDLE *out, ULONG access, PVOID oa, LARGE_INTEGER *max_size,
+                                         ULONG protect, ULONG attributes, HANDLE file)
+{
+    (void)access; (void)oa; (void)attributes;
+    if (protect != PAGE_READONLY && protect != PAGE_EXECUTE_READ && !SEC_PAGE_RW(protect))
+        return STATUS_INVALID_PAGE_PROTECTION;
+    struct nova_section *sec = RtlAllocateHeap(peb->ProcessHeap, HEAP_ZERO_MEMORY, sizeof(*sec));
+    if (!sec)
+        return STATUS_NO_MEMORY;
+    sec->fd = -1;
+    sec->protect = protect;
+    uint64_t want = max_size ? (uint64_t)max_size->QuadPart : 0;
+    if (file) {
+        struct nova_file *f = file_of(file);
+        if (!f || f->fd < 0) {
+            RtlFreeHeap(peb->ProcessHeap, 0, sec);
+            return STATUS_INVALID_HANDLE;
+        }
+        bool rw = SEC_PAGE_RW(protect) && protect != PAGE_WRITECOPY && protect != PAGE_EXECUTE_WRITECOPY;
+        int64_t fd = sc(SYS_OPEN, (int64_t)f->path, rw ? 2 : 0, 0, 0);
+        if (fd < 0) {
+            RtlFreeHeap(peb->ProcessHeap, 0, sec);
+            return file_status(fd);
+        }
+        sec->fd = (int)fd;
+        int64_t have = fd_size(sec->fd);
+        if (!want)
+            want = have > 0 ? (uint64_t)have : 0;
+        if (!want) {                                  /* Windows: an empty file cannot be mapped */
+            sc(SYS_CLOSE, sec->fd, 0, 0, 0);
+            RtlFreeHeap(peb->ProcessHeap, 0, sec);
+            return (NTSTATUS)0xC000011FL;            /* STATUS_MAPPED_FILE_SIZE_ZERO */
+        }
+        if (have >= 0 && want > (uint64_t)have) {
+            if (!rw) {
+                sc(SYS_CLOSE, sec->fd, 0, 0, 0);
+                RtlFreeHeap(peb->ProcessHeap, 0, sec);
+                return (NTSTATUS)0xC0000087L;        /* STATUS_SECTION_TOO_BIG */
+            }
+            static const uint8_t zeros[512];          /* the file grows to the section size */
+            sc(SYS_SEEK, sec->fd, have, 0, 0);
+            for (uint64_t left = want - (uint64_t)have; left;) {
+                uint64_t k = left > sizeof(zeros) ? sizeof(zeros) : left;
+                if (sc(SYS_WRITE, sec->fd, (int64_t)zeros, (int64_t)k, 0) != (int64_t)k)
+                    break;
+                left -= k;
+            }
+        }
+    } else {
+        if (!want) {
+            RtlFreeHeap(peb->ProcessHeap, 0, sec);
+            return STATUS_INVALID_PARAMETER;
+        }
+        sec->anon = vm_alloc(want);
+        if (!sec->anon) {
+            RtlFreeHeap(peb->ProcessHeap, 0, sec);
+            return STATUS_NO_MEMORY;
+        }
+    }
+    sec->size = want;
+    *out = handle_new(H_SECTION, sec);
+    if (!*out) {
+        sec->closed = true;
+        section_free_if_unused(sec);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return STATUS_SUCCESS;
+}
+
+static void view_write_back(int i, uint64_t from, SIZE_T len)
+{
+    struct nova_section *s = views[i].s;
+    if (!views[i].writable || s->fd < 0)
+        return;
+    if (from > views[i].size)
+        return;
+    if (from + len > views[i].size)
+        len = views[i].size - from;
+    uint64_t file_off = views[i].offset + from;
+    if (file_off >= s->size)
+        return;
+    if (file_off + len > s->size)
+        len = (SIZE_T)(s->size - file_off);
+    sc(SYS_SEEK, s->fd, (int64_t)file_off, 0, 0);
+    sc(SYS_WRITE, s->fd, (int64_t)(views[i].base + from), (int64_t)len, 0);
+}
+
+DLLEXPORT NTSTATUS NTAPI NtMapViewOfSection(HANDLE section, HANDLE process, PVOID *base, ULONG_PTR zero_bits,
+                                            SIZE_T commit, LARGE_INTEGER *offset, SIZE_T *view_size,
+                                            ULONG inherit, ULONG alloc_type, ULONG protect)
+{
+    (void)zero_bits; (void)commit; (void)inherit; (void)alloc_type;
+    if (process != NtCurrentProcess())
+        return STATUS_INVALID_HANDLE;
+    struct nova_section *sec = handle_get(section, H_SECTION);
+    if (!sec)
+        return STATUS_INVALID_HANDLE;
+    uint64_t off = offset ? (uint64_t)offset->QuadPart : 0;
+    if (off & 0xFFFF)
+        return (NTSTATUS)0xC0000220L;                /* STATUS_MAPPED_ALIGNMENT */
+    if (off >= sec->size)
+        return STATUS_INVALID_PARAMETER;
+    SIZE_T len = view_size && *view_size ? *view_size : (SIZE_T)(sec->size - off);
+    if (off + len > sec->size)
+        return STATUS_INVALID_PARAMETER;
+    if (*base)
+        return STATUS_CONFLICTING_ADDRESSES;         /* MapViewOfFileEx at an address: no */
+    bool writable = SEC_PAGE_RW(protect);
+    uint8_t *p;
+    if (sec->anon) {
+        p = sec->anon + off;                          /* every view shares the memory */
+    } else {
+        p = vm_alloc(len);
+        if (!p)
+            return STATUS_NO_MEMORY;
+        sc(SYS_SEEK, sec->fd, (int64_t)off, 0, 0);
+        for (SIZE_T got = 0; got < len;) {
+            int64_t r = sc(SYS_READ, sec->fd, (int64_t)(p + got), (int64_t)(len - got), 0);
+            if (r <= 0)
+                break;                                /* the rest stays zero */
+            got += (SIZE_T)r;
+        }
+        if (!writable)
+            sc(SYS_MPROTECT, (int64_t)p, (int64_t)((len + PAGE - 1) & ~(PAGE - 1)), PROT_R, 0);
+    }
+    lock(&view_lock);
+    int i = 0;
+    while (i < MAX_VIEWS && views[i].base)
+        i++;
+    if (i == MAX_VIEWS) {
+        unlock(&view_lock);
+        if (!sec->anon)
+            vm_free(p);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    views[i].base = p;
+    views[i].size = len;
+    views[i].s = sec;
+    views[i].offset = off;
+    views[i].writable = writable && !sec->anon;
+    sec->views++;
+    unlock(&view_lock);
+    *base = p;
+    if (view_size)
+        *view_size = len;
+    return STATUS_SUCCESS;
+}
+
+static int view_index(const void *addr)
+{
+    for (int i = 0; i < MAX_VIEWS; i++)
+        if (views[i].base && (const uint8_t *)addr >= views[i].base &&
+            (const uint8_t *)addr < views[i].base + views[i].size)
+            return i;
+    return -1;
+}
+
+DLLEXPORT NTSTATUS NTAPI NtUnmapViewOfSection(HANDLE process, PVOID base)
+{
+    if (process != NtCurrentProcess())
+        return STATUS_INVALID_HANDLE;
+    lock(&view_lock);
+    int i = view_index(base);
+    if (i < 0 || views[i].base != base) {
+        unlock(&view_lock);
+        return (NTSTATUS)0xC0000019L;                /* STATUS_NOT_MAPPED_VIEW */
+    }
+    view_write_back(i, 0, views[i].size);
+    struct nova_section *sec = views[i].s;
+    if (!sec->anon)
+        vm_free(views[i].base);
+    views[i].base = NULL;
+    sec->views--;
+    section_free_if_unused(sec);
+    unlock(&view_lock);
+    return STATUS_SUCCESS;
+}
+
+DLLEXPORT NTSTATUS NTAPI NtFlushVirtualMemory(HANDLE process, PVOID *base, SIZE_T *size,
+                                              IO_STATUS_BLOCK *io)
+{
+    if (process != NtCurrentProcess())
+        return STATUS_INVALID_HANDLE;
+    lock(&view_lock);
+    int i = view_index(*base);
+    if (i < 0) {
+        unlock(&view_lock);
+        return (NTSTATUS)0xC0000019L;
+    }
+    uint64_t from = (uint64_t)((uint8_t *)*base - views[i].base);
+    SIZE_T len = size && *size ? *size : views[i].size - from;
+    view_write_back(i, from, len);
+    unlock(&view_lock);
+    if (io) {
+        io->u.Status = STATUS_SUCCESS;
+        io->Information = len;
+    }
+    return STATUS_SUCCESS;
+}
+
+/* Number of CPUs online (GetSystemInfo). */
+DLLEXPORT ULONG NTAPI NovaCpuCount(void)
+{
+    int64_t n = sc(SYS_CPUCOUNT, 0, 0, 0, 0);
+    return n > 0 ? (ULONG)n : 1;
+}
+
+/* MoveFile(Ex): a rename inside one file system (SYS_RENAME). Without
+ * `replace`, an existing target is an error, as on Windows. */
+DLLEXPORT NTSTATUS NTAPI NovaMoveFile(const uint16_t *from, ULONG from_len, const uint16_t *to,
+                                      ULONG to_len, BOOLEAN replace)
+{
+    char a[256], b[256];
+    NTSTATUS st = NovaDosPathToNova(from, from_len, a, sizeof(a));
+    if (!st)
+        st = NovaDosPathToNova(to, to_len, b, sizeof(b));
+    if (st)
+        return st;
+    struct nova_stat_k ks;
+    if (sc(SYS_STAT, (int64_t)a, (int64_t)&ks, 0, 0) < 0)
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (!replace && sc(SYS_STAT, (int64_t)b, (int64_t)&ks, 0, 0) == 0)
+        return STATUS_OBJECT_NAME_COLLISION;
+    int64_t r = sc(SYS_RENAME, (int64_t)a, (int64_t)b, 0, 0);
+    if (r == -18)
+        return (NTSTATUS)0xC00000D4L;                /* STATUS_NOT_SAME_DEVICE */
+    return r < 0 ? file_status(r) : STATUS_SUCCESS;
 }

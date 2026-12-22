@@ -62,11 +62,13 @@ struct fat {
     uint8_t  *clus_buf;         /* scratch cluster for file data */
     uint32_t alloc_hint;
     bool     fsinfo_done;
+    struct fat_file *open_files;  /* rename moves their directory entry */
 };
 
 struct fat_file {
     uint32_t first, size;
     uint32_t dir, index;        /* location of the short entry */
+    struct fat_file *next;      /* struct fat's open_files */
 };
 
 /* Result of a directory search. */
@@ -627,6 +629,8 @@ static int f_open(struct fs *fs, const char *path, int flags, void **h)
     ff->size = l.e.size;
     ff->dir = l.dir;
     ff->index = l.index;
+    ff->next = f->open_files;
+    f->open_files = ff;
     *h = ff;
     return 0;
 }
@@ -658,8 +662,19 @@ static long f_read(struct fs *fs, void *h, uint64_t off, void *buf, size_t n)
     return (long)done;
 }
 
+/* Other handles of the same file see its new first cluster and size. */
+static void sync_open(struct fat *f, struct fat_file *ff)
+{
+    for (struct fat_file *o = f->open_files; o; o = o->next)
+        if (o != ff && o->dir == ff->dir && o->index == ff->index) {
+            o->first = ff->first;
+            o->size = ff->size;
+        }
+}
+
 static int update_entry(struct fat *f, struct fat_file *ff)
 {
+    sync_open(f, ff);
     struct fat_dirent e;
     int r = read_entry(f, ff->dir, ff->index, &e);
     if (r)
@@ -709,6 +724,50 @@ static long f_write(struct fs *fs, void *h, uint64_t off, const void *buf, size_
     return r ? r : r2;
 }
 
+/* New file size: clusters past it are freed, or zeros are appended. */
+static int f_truncate(struct fs *fs, void *h, uint64_t size)
+{
+    struct fat *f = fs->priv;
+    struct fat_file *ff = h;
+    if (size > 0xFFFFFFFFull)
+        return -E_NOSPC;
+    if (size > ff->size) {
+        uint8_t *zeros = kcalloc(1, 4096);
+        if (!zeros)
+            return -E_NOMEM;
+        int r = 0;
+        while (ff->size < size) {
+            uint64_t k = size - ff->size > 4096 ? 4096 : size - ff->size;
+            long w = f_write(fs, h, ff->size, zeros, (size_t)k);
+            if (w <= 0) {
+                r = w ? (int)w : -E_IO;
+                break;
+            }
+        }
+        kfree(zeros);
+        return r;
+    }
+    if (size == ff->size)
+        return 0;
+    uint32_t keep = (uint32_t)((size + f->cluster_bytes - 1) / f->cluster_bytes);
+    int r;
+    if (keep == 0) {
+        if (ff->first && (r = free_chain(f, ff->first)))
+            return r;
+        ff->first = 0;
+    } else {
+        uint32_t last, next;
+        if ((r = chain_at(f, ff->first, keep - 1, false, &last)) || (r = fat_get(f, last, &next)))
+            return r;
+        if (next < FAT_EOC && valid_cluster(f, next) && (r = free_chain(f, next)))
+            return r;
+        if ((r = fat_set(f, last, FAT_EOC_MARK)))
+            return r;
+    }
+    ff->size = (uint32_t)size;
+    return update_entry(f, ff);
+}
+
 static uint64_t f_size(struct fs *fs, void *h)
 {
     (void)fs;
@@ -717,7 +776,12 @@ static uint64_t f_size(struct fs *fs, void *h)
 
 static void f_close(struct fs *fs, void *h)
 {
-    (void)fs;
+    struct fat *f = fs->priv;
+    for (struct fat_file **pp = &f->open_files; *pp; pp = &(*pp)->next)
+        if (*pp == h) {
+            *pp = ((struct fat_file *)h)->next;
+            break;
+        }
     kfree(h);
 }
 
@@ -837,9 +901,85 @@ static int f_unlink(struct fs *fs, const char *path)
     return 0;
 }
 
+/* Moves a file or directory to a new name / directory of the same volume.
+ * An existing file at `to` is replaced (POSIX rename; Windows' MoveFileEx
+ * checks MOVEFILE_REPLACE_EXISTING itself); a directory there is not.
+ * The new entry is written before the old one is freed, so a failure
+ * leaves the old name in place. Open files follow their entry. A rename
+ * that only changes letter case is refused (FAT names are case-blind). */
+static int f_rename(struct fs *fs, const char *from, const char *to)
+{
+    struct fat *f = fs->priv;
+    struct loc src, dst;
+    uint32_t parent = 0;
+    const char *leaf = NULL;
+    int r = lookup(f, from, &src, NULL, NULL);
+    if (r)
+        return r;
+    if (src.root)
+        return -E_INVAL;
+    bool is_dir = (src.e.attr & ATTR_DIR) != 0;
+    size_t fl = strlen(from);
+    if (is_dir && strlen(to) > fl && !memcmp(to, from, fl) && to[fl] == '/')
+        return -E_INVAL;                           /* into its own subtree */
+    r = lookup(f, to, &dst, &parent, &leaf);
+    if (!r) {
+        if (dst.root || (dst.dir == src.dir && dst.index == src.index))
+            return strcmp(from, to) ? -E_EXIST : 0;
+        if (is_dir || (dst.e.attr & ATTR_DIR))
+            return -E_EXIST;
+        for (struct fat_file *o = f->open_files; o; o = o->next)
+            if (o->dir == dst.dir && o->index == dst.index)
+                return -E_EXIST;                   /* the file to replace is open */
+        if ((r = f_unlink(fs, to)))
+            return r;
+        r = lookup(f, to, &dst, &parent, &leaf);
+        if (r != -E_NOENT)
+            return r ? r : -E_EXIST;
+    } else if (r != -E_NOENT || !leaf) {
+        return r;
+    }
+    uint32_t c = first_cluster(&src.e);
+    struct loc nl;
+    if ((r = create_entry(f, parent, leaf, src.e.attr, c, &nl)))
+        return r;
+    nl.e.size = src.e.size;
+    nl.e.crt_tenth = src.e.crt_tenth;
+    nl.e.crt_time = src.e.crt_time;
+    nl.e.crt_date = src.e.crt_date;
+    nl.e.wrt_time = src.e.wrt_time;
+    nl.e.wrt_date = src.e.wrt_date;
+    if ((r = write_entry(f, nl.dir, nl.index, &nl.e)))
+        return r;
+    for (uint32_t i = src.first_slot; i <= src.index; i++) {
+        uint8_t raw[32];
+        if ((r = read_entry(f, src.dir, i, raw)))
+            return r;
+        raw[0] = NAME_FREE;
+        if ((r = write_entry(f, src.dir, i, raw)))
+            return r;
+    }
+    if (is_dir && c && parent != src.dir) {        /* ".." points at the new parent */
+        struct fat_dirent dotdot;
+        if (!(r = read_entry(f, c, 1, &dotdot))) {
+            set_first_cluster(&dotdot, parent == f->root ? 0 : parent);
+            r = write_entry(f, c, 1, &dotdot);
+        }
+        if (r)
+            return r;
+    }
+    for (struct fat_file *o = f->open_files; o; o = o->next)
+        if (o->dir == src.dir && o->index == src.index) {
+            o->dir = nl.dir;
+            o->index = nl.index;
+        }
+    return 0;
+}
+
 static const struct fs_ops fat_ops = {
     .open = f_open, .read = f_read, .write = f_write, .size = f_size, .close = f_close,
     .readdir = f_readdir, .stat = f_stat, .mkdir = f_mkdir, .unlink = f_unlink,
+    .rename = f_rename, .truncate = f_truncate,
 };
 
 /* ------------------------------------------------------------ mount */

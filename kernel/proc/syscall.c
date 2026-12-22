@@ -479,6 +479,23 @@ uint64_t syscall_dispatch(struct syscall_frame *f)
     case SYS_GETCPU:
         r = this_cpu()->index;
         break;
+    case SYS_FTRUNCATE: {
+        struct file *file = fd_get(p, f->rdi);
+        r = file ? vfs_truncate(file, f->rsi) : -E_BADF;
+        break;
+    }
+    case SYS_RENAME: {
+        char from[VFS_PATH_MAX], to[VFS_PATH_MAX];
+        r = user_path(p, f->rdi, from);
+        if (!r)
+            r = user_path(p, f->rsi, to);
+        if (!r)
+            r = vfs_rename(from, to);
+        break;
+    }
+    case SYS_CPUCOUNT:
+        r = smp_online_count();
+        break;
     case SYS_SET_EXC_HANDLER:
         if (f->rdi >= VMM_USER_TOP) {
             r = -E_INVAL;

@@ -63,6 +63,11 @@ IMPORT BOOL WINAPI CreateDirectoryA(const char *, void *);
 IMPORT BOOL WINAPI RemoveDirectoryA(const char *);
 IMPORT DWORD WINAPI GetFileAttributesA(const char *);
 IMPORT DWORD WINAPI GetFullPathNameA(const char *, DWORD, char *, char **);
+IMPORT BOOL WINAPI MoveFileExA(const char *, const char *, DWORD);
+IMPORT BOOL WINAPI SetCurrentDirectoryA(const char *);
+IMPORT DWORD WINAPI GetCurrentDirectoryA(DWORD, char *);
+IMPORT BOOL WINAPI SetEndOfFile(HANDLE);
+IMPORT BOOL WINAPI GetFileSizeEx(HANDLE, long long *);
 typedef struct {
     DWORD dwFileAttributes;
     DWORD ft[6];

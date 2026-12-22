@@ -431,3 +431,111 @@ combo ro'yxati tekshirildi.
 - **`WS_VSCROLL`/`WS_HSCROLL`:** faqat top-level oyna va LISTBOX'da ishlaydi. Boshqa child
   oynalarda bar chizilmaydi.
 - **Sichqoncha g'ildiragi:** yo'q, kernel g'ildirak hodisalarini bermaydi.
+
+## 9.8 Haqiqiy dasturlar: Lua 5.4 va SQLite 3
+
+Ikki mashhur ochiq kodli dastur Windows uchun mingw-w64 bilan yig'ildi va NovaOS'da
+o'zgarishsiz ishlaydi:
+
+| Dastur | Versiya | Litsenziya | Ichida |
+|---|---|---|---|
+| `lua.exe` | Lua 5.4.7 | MIT | interpretator |
+| `sqlite3.exe` | SQLite 3.47.2 | public domain | ma'lumotlar bazasi shell'i |
+
+Manbalar `tools/fetch-win-ports.sh` orqali SHA-256 bo'yicha qotirilgan holda
+`third_party/` ga yuklanadi. Ular repozitoriyaga kirmaydi va o'zgartirilmaydi. Makefile
+ularni o'zi chaqiradi.
+
+### Ularga kerak bo'lgan va qo'shilgan qismlar
+
+**Kernel**
+- `SYS_RENAME` (36):
+  - VFS'da `vfs_rename`, FAT32'da `f_rename`;
+  - yangi yozuv eskisi o'chirilishidan oldin yoziladi;
+  - mavjud fayl almashtiriladi;
+  - papka boshqa papkaga ko'chsa, uning `..` yozuvi tuzatiladi;
+  - papkani o'z ichiga ko'chirish rad etiladi;
+  - ochiq handle'lar yangi joyga ergashadi.
+- `SYS_FTRUNCATE` (37): `vfs_truncate`, FAT32'da `f_truncate`. Kichraytirishda
+  cluster'lar bo'shatiladi, kattalashtirishda nollar qo'shiladi.
+- **FAT32: bir faylning bir nechta ochiq handle'i.** Bu oldindan bor xato edi: ochiq
+  handle'lar endi ro'yxatda turadi va hajm/birinchi cluster o'zgarsa, hammasi
+  yangilanadi. Oldin ikkinchi handle eskirgan hajmni yozib yuborardi.
+- `SYS_CPUCOUNT` (35) — `GetSystemInfo` uchun.
+
+**ntdll / kernel32**
+- `ReadFile`/`WriteFile` `OVERLAPPED` bilan: offset bo'yicha sinxron I/O. Natija
+  OVERLAPPED'ga yoziladi, event set qilinadi. SQLite fayl offset'ini shu yo'l bilan beradi.
+- `SetEndOfFile` endi haqiqatan kesadi va kattalashtiradi
+  (`FileEndOfFileInformation`).
+- `MoveFileA/W`, `MoveFileExA/W`: rename, `MOVEFILE_REPLACE_EXISTING`. Ikki xil disk
+  orasida → `ERROR_NOT_SAME_DEVICE`.
+- **Joriy papka:** `SetCurrentDirectoryA/W`, `GetCurrentDirectory`. Nisbiy yo'llar,
+  `.` va `..` ntdll'da va `GetFullPathName` da hal qilinadi.
+- **File mapping:** `CreateFileMappingA/W`, `MapViewOfFile(Ex)`, `UnmapViewOfFile`,
+  `FlushViewOfFile` (`NtCreateSection` / `NtMapViewOfSection`).
+  - Faylning view'i — xususiy nusxa: `Flush`/`Unmap` qilinganda faylga qayta yoziladi.
+  - Pagefile mapping — barcha view'lar uchun umumiy xotira.
+  - SQLite'ning WAL `-shm` fayli shu bilan ishlaydi.
+- **Boshqalar:** `GetSystemInfo`, `GetNativeSystemInfo`, `GetDiskFreeSpaceA/W`,
+  `GetTempPathW`, `AreFileApisANSI`, `OutputDebugStringA/W` (stderr'ga),
+  `GetConsoleScreenBufferInfo`, `SetConsoleTextAttribute`, `LockFileEx`/`UnlockFileEx`,
+  `SetFileTime` — oxirgi uchtasi cheklovlar bo'limiga qarang.
+
+### Test (`tools/test-fs.sh`, FAT disk bilan)
+
+**Lua** — `run lua.exe /apps/lua-test.lua alpha`, 19/19:
+- `arg`, `string.format`, butun va kasr sonlar, pattern'lar, `table.sort`;
+- closure'lar, coroutine'lar, `pcall` + xato obyekti, metatable'lar, `utf8`, `string.pack`;
+- GC 100 000 jadvalni bo'shatadi;
+- fayl operatsiyalari: `io.open` bilan yozish va o'qish (5000 baytli qator), append +
+  `io.lines`, `os.rename`, `os.remove`;
+- `fib(24)`.
+
+**SQLite** — `run sqlite3.exe -init /apps/sqltest.sql /disk0/TEST.DB`:
+- jadvallar; recursive CTE bilan 5000 qator, indeks; yig'indi 41679167500;
+- tranzaksiya va `ROLLBACK` — journal faylidan tiklanadi, fayl kesiladi;
+- `printf`, `avg`, `json_object`, `integrity_check`.
+
+Ikkinchi ishga tushirish (`sqltest2.sql`):
+- bazani qayta ochadi;
+- WAL rejimiga o'tadi (`-shm` file mapping), qator qo'shadi, checkpoint qiladi va
+  `DELETE` rejimiga qaytadi.
+
+**Host'da tekshiruv:**
+- Python'ning `sqlite3` moduli `TEST.DB` ni o'qiydi: 4 qator, yig'indi, integrity `ok`,
+  journal rejimi `delete`.
+- Journal yoki WAL fayli qolmagan.
+- `fsck.fat` xato topmaydi.
+
+**`winfile.exe` ga qo'shilgan tekshiruvlar:**
+- `MoveFileExA` (uzun nomga, mavjud faylga — xato, `REPLACE_EXISTING`, papkani boshqa
+  papkaga, papkani o'z ichiga — rad);
+- `Set/GetCurrentDirectoryA`, nisbiy yo'l va `..`;
+- `SetEndOfFile` bilan 20000 → 5000 → 9000 bayt.
+
+Host bularni mtools orqali ko'radi.
+
+### Topilgan va tuzatilgan xatolar
+- **USB klaviatura:** Esc tugmasini yo'qotardi (9.7).
+- **`MoveFileEx`:** oldin ishlamas edi (`ERROR_NOT_SUPPORTED`) — Lua'ning `os.rename` i
+  shundan yiqildi.
+- **SQLite "disk I/O error":** bazani ocholmasdi. Sabab: `ReadFile` `OVERLAPPED` ni rad
+  etardi. Keyin `ROLLBACK` va WAL ham "disk I/O error" berdi — `SetEndOfFile` fayl
+  hajmini o'zgartira olmasdi.
+- **Testdagi xato:** birinchi variantda test ikkinchi `sqlite3.exe` ni birinchisi tugashidan
+  oldin ishga tushirdi. Bu NovaOS'da fayl qulflari yo'qligini ko'rsatdi (pastga qarang).
+  Test endi ketma-ket ishlaydi.
+
+### Cheklovlar
+- **Fayl qulflari:** byte-range lock'lar yo'q. `LockFile(Ex)` hech narsani qulflamay muvaffaqiyat
+  qaytaradi. Ikki jarayon bir bazaga bir vaqtda yozsa, himoya yo'q.
+- **File mapping:** kogerent emas. View — nusxa, shuning uchun SQLite'ning `mmap_size`
+  (default 0) yoqilsa, eski ma'lumot ko'rinishi mumkin.
+- **Fayl vaqtlari:** VFS'da yo'q. `SetFileTime` hech narsa qilmaydi.
+- **`GetDiskFreeSpace`:** qat'iy qiymat qaytaradi: 512 baytli sektorlar, 1 GiB bo'sh joy.
+- **Konsol:** ranglar yo'q — `SetConsoleTextAttribute` hech narsa qilmaydi. Konsol kiritish
+  hali yo'q: `sqlite3.exe` interaktiv rejimda darhol EOF oladi.
+- **Rename:** faqat harflar katta-kichikligi o'zgaradigan rename rad etiladi.
+- **Diskni ishlatish:** sqlite3 test'i SATA/AHCI orqali FAT32 disk'da o'tadi; boshqa
+  disklarda sinalmagan.

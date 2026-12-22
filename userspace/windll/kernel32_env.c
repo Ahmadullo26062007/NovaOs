@@ -33,6 +33,7 @@ typedef uint16_t WCHAR;
 
 static HANDLE heap(void) { return nova_teb()->ProcessEnvironmentBlock->ProcessHeap; }
 static void set_error(DWORD e) { RtlSetLastWin32Error(e); }
+DLLIMPORT ULONG NTAPI RtlNtStatusToDosError(NTSTATUS);
 
 #define ERROR_INSUFFICIENT_BUFFER 122
 #define ERROR_INVALID_FLAGS       1004
@@ -1143,24 +1144,69 @@ BOOL WINAPI FlsSetValue(DWORD i, PVOID v) { return TlsSetValue(i, v); }
 PVOID WINAPI EncodePointer(PVOID p) { return p; }
 PVOID WINAPI DecodePointer(PVOID p) { return p; }
 
+DLLIMPORT ULONG NTAPI NovaGetCurrentDirectory(WCHAR *, ULONG);
+DLLIMPORT NTSTATUS NTAPI NovaSetCurrentDirectory(const WCHAR *, ULONG);
+
+/* Like Windows: the length without the terminator, or the size needed. */
 DWORD WINAPI GetCurrentDirectoryW(DWORD size, WCHAR *buf)
 {
-    if (size < 4)
-        return 4;
-    buf[0] = 'C'; buf[1] = ':'; buf[2] = '\\'; buf[3] = 0;
-    return 3;
+    WCHAR tmp[260];
+    ULONG n = NovaGetCurrentDirectory(tmp, 260);
+    if (n >= 260)
+        return 0;
+    if (!buf || size < n + 1)
+        return n + 1;
+    memcpy(buf, tmp, (n + 1) * sizeof(WCHAR));
+    return n;
 }
 
 DWORD WINAPI GetCurrentDirectoryA(DWORD size, char *buf)
 {
-    if (size < 4)
-        return 4;
-    memcpy(buf, "C:\\", 4);
-    return 3;
+    WCHAR tmp[260];
+    ULONG n = NovaGetCurrentDirectory(tmp, 260);
+    if (n >= 260)
+        return 0;
+    if (!buf || size < n + 1)
+        return n + 1;
+    for (ULONG i = 0; i <= n; i++)
+        buf[i] = (char)tmp[i];
+    return n;
+}
+
+BOOL WINAPI SetCurrentDirectoryW(const WCHAR *path)
+{
+    ULONG n = 0;
+    while (path && path[n])
+        n++;
+    NTSTATUS st = path ? NovaSetCurrentDirectory(path, n) : STATUS_INVALID_PARAMETER;
+    if (NT_SUCCESS(st))
+        return 1;
+    set_error(RtlNtStatusToDosError(st));
+    return 0;
+}
+
+BOOL WINAPI SetCurrentDirectoryA(const char *path)
+{
+    WCHAR w[260];
+    int i = 0;
+    for (; path && path[i] && i < 259; i++)
+        w[i] = (unsigned char)path[i];
+    w[i] = 0;
+    return SetCurrentDirectoryW(w);
 }
 
 unsigned WINAPI GetSystemDirectoryA(char *buf, unsigned size) { int n = out_a("C:\\windows\\system32", buf, (int)size); return n ? (unsigned)n - 1 : 20; }
 unsigned WINAPI GetWindowsDirectoryA(char *buf, unsigned size) { int n = out_a("C:\\windows", buf, (int)size); return n ? (unsigned)n - 1 : 11; }
 DWORD WINAPI GetTempPathA(DWORD size, char *buf) { int n = out_a("C:\\temp\\", buf, (int)size); return n ? (DWORD)n - 1 : 9; }
+
+DWORD WINAPI GetTempPathW(DWORD size, WCHAR *buf)
+{
+    static const char t[] = "C:\\temp\\";
+    if (!buf || size < sizeof(t))
+        return sizeof(t);
+    for (unsigned i = 0; i < sizeof(t); i++)
+        buf[i] = (unsigned char)t[i];
+    return sizeof(t) - 1;
+}
 
 BOOL WINAPI VerifyConsoleIoHandle(HANDLE h) { return is_console(h); }

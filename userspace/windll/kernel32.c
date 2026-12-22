@@ -74,9 +74,12 @@ HANDLE WINAPI GetStdHandle(DWORD which)
     }
 }
 
+BOOL nova_write_overlapped(HANDLE h, const void *buf, DWORD n, DWORD *written, PVOID overlapped);
+
 BOOL WINAPI WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, PVOID overlapped)
 {
-    (void)overlapped;
+    if (overlapped)
+        return nova_write_overlapped(h, buf, n, written, overlapped);   /* kernel32_file.c */
     IO_STATUS_BLOCK io = { 0 };
     NTSTATUS s = NtWriteFile(h, NULL, NULL, NULL, &io, buf, n, NULL, NULL);
     if (written)
